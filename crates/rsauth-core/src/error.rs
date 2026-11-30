@@ -2,8 +2,9 @@
 //!
 //! Variants carry human-readable messages and stable codes (`INVALID_CREDENTIALS`,
 //! `ACCOUNT_LOCKED`, ...). Only `Internal` uses a dotted key (`rsauth.users.insert.failed`),
-//! which is for logs; clients only ever see a generic message for it. HTTP status mapping lives in
-//! `rsauth-axum`, not here.
+//! which is for logs; clients only ever see a generic message for it ([`AuthError::public_message`]).
+//! [`AuthError::status`] gives the HTTP status code as a plain number, so applications on any
+//! framework answer the way the axum adapter does; this crate still depends on no HTTP crate.
 
 /// A boxed error from infrastructure code (database driver, hasher, and so on).
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -80,6 +81,9 @@ impl AuthError {
     /// The message every service uses when a role check fails.
     pub const FORBIDDEN: &'static str = "You do not have permission to do this.";
 
+    /// What clients see instead of a server error's key and source.
+    pub const INTERNAL_MESSAGE: &'static str = "An unexpected error occurred.";
+
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::Forbidden {
             message: message.into(),
@@ -141,6 +145,31 @@ impl AuthError {
                 Some(*retry_after_secs)
             }
             _ => None,
+        }
+    }
+
+    /// The HTTP status code to answer with. `401` answers also carry `WWW-Authenticate: Bearer`,
+    /// and `429` answers `Retry-After` ([`AuthError::retry_after_secs`]).
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::InvalidCredentials | Self::Unauthorized => 401,
+            Self::Forbidden { .. } | Self::SetupRequired | Self::RegistrationClosed => 403,
+            Self::Validation { .. } => 400,
+            Self::NotFound { .. } => 404,
+            Self::UsernameTaken | Self::UserInUse => 409,
+            Self::LastAdministrator => 422,
+            Self::RateLimited { .. } | Self::AccountLocked { .. } => 429,
+            Self::Internal { .. } => 500,
+        }
+    }
+
+    /// The message to show clients: the human-readable message, or a generic one for a server
+    /// error, whose dotted key and source belong in the log only.
+    pub fn public_message(&self) -> String {
+        if self.status() >= 500 {
+            Self::INTERNAL_MESSAGE.to_owned()
+        } else {
+            self.to_string()
         }
     }
 }
@@ -262,6 +291,51 @@ mod tests {
         assert!(matches!(error, AuthError::Validation { field, .. } if field == "new"));
         let other = AuthError::Unauthorized.with_field("new");
         assert!(matches!(other, AuthError::Unauthorized));
+    }
+
+    #[test]
+    fn statuses_are_stable() {
+        let cases = [
+            (AuthError::InvalidCredentials, 401),
+            (AuthError::Unauthorized, 401),
+            (AuthError::forbidden("No."), 403),
+            (AuthError::SetupRequired, 403),
+            (AuthError::RegistrationClosed, 403),
+            (AuthError::validation("username", "Bad."), 400),
+            (AuthError::not_found("User"), 404),
+            (AuthError::UsernameTaken, 409),
+            (AuthError::UserInUse, 409),
+            (AuthError::LastAdministrator, 422),
+            (
+                AuthError::RateLimited {
+                    retry_after_secs: 1,
+                },
+                429,
+            ),
+            (
+                AuthError::AccountLocked {
+                    retry_after_secs: 1,
+                },
+                429,
+            ),
+            (
+                AuthError::internal("rsauth.users.insert.failed", "boom"),
+                500,
+            ),
+        ];
+        for (error, status) in cases {
+            assert_eq!(error.status(), status, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn public_messages_hide_internal_keys() {
+        let error = AuthError::internal("rsauth.users.insert.failed", "connection reset");
+        assert_eq!(error.public_message(), AuthError::INTERNAL_MESSAGE);
+        assert_eq!(
+            AuthError::UsernameTaken.public_message(),
+            AuthError::UsernameTaken.to_string()
+        );
     }
 
     #[test]

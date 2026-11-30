@@ -1,23 +1,32 @@
-//! RsAuth: reusable authentication and authorization for axum + sqlx + Postgres applications.
+//! RsAuth: reusable authentication and authorization for Rust applications on sqlx and Postgres.
 //!
 //! This facade is the only supported Rust surface; the inner crates (`rsauth-core`,
 //! `rsauth-crypto`, `rsauth-postgres`, `rsauth-contracts`, `rsauth-axum`) may change in
 //! any release. It holds [`RsAuth::builder()`], which wires the crypto and Postgres adapters
 //! into the core services, [`migrate`], and the types applications use, re-exported by name.
 //!
+//! The library is functions first: [`AuthService`] (`auth.service()`) and [`AdminService`]
+//! (`auth.admin()`) hold every operation, and [`bearer`], [`client_ip`], [`AuthError::status`],
+//! and [`AuthError::public_message`] read and answer requests on plain strings, so any HTTP
+//! framework (or none) can use them. The axum adapter (routes, guard layer, extractors) is the
+//! opt-in `axum` feature; see the README and `docs/integration.md` for it.
+//!
 //! ```no_run
 //! use std::collections::HashMap;
-//! use std::net::SocketAddr;
+//! use std::net::IpAddr;
 //!
-//! use rsauth::{AuthConfig, AuthUser, HttpError, Role, RsAuth};
-//! use utoipa_axum::router::OpenApiRouter;
+//! use rsauth::{AuthConfig, AuthError, ClientInfo, Principal, RsAuth, bearer, client_ip};
 //!
-//! #[derive(Clone)]
-//! struct AppState;
+//! /// Your framework's middleware: the caller of a request, from its `Authorization` header.
+//! async fn caller(auth: &RsAuth, authorization: Option<&str>) -> Result<Principal, AuthError> {
+//!     let token = authorization.and_then(bearer).ok_or(AuthError::Unauthorized)?;
+//!     auth.service().verify(token).await
+//! }
 //!
-//! async fn delete_widget(user: AuthUser) -> Result<&'static str, HttpError> {
-//!     user.require(Role::Manager)?; // 403 below manager
-//!     Ok("deleted")
+//! /// Your framework's error response: the status, a message safe to show, and the stable code.
+//! /// `401` answers add `WWW-Authenticate: Bearer`, and `429` answers `Retry-After`.
+//! fn answer(error: &AuthError) -> (u16, String, &'static str) {
+//!     (error.status(), error.public_message(), error.code())
 //! }
 //!
 //! # async fn example(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -31,26 +40,32 @@
 //!     .build()
 //!     .await?;
 //!
-//! let widgets = OpenApiRouter::<AppState>::new()
-//!     .route("/widgets/{id}", axum::routing::delete(delete_widget))
-//!     .layer(auth.guard());
-//! let (router, _openapi) = OpenApiRouter::<AppState>::new()
-//!     .nest("/api", auth.router().merge(widgets))
-//!     .split_for_parts();
-//! let app = router.with_state(AppState);
+//! // Sign in. A handler reads these from its request: the connection's address, the
+//! // `X-Forwarded-For` values, and the `User-Agent`.
+//! let peer: Option<IpAddr> = Some("203.0.113.9".parse()?);
+//! let ip = client_ip(peer, Vec::<&str>::new(), auth.config().trusted_proxies());
+//! let client = ClientInfo::new(ip, "example-agent/1.0");
+//! auth.limiter().check(client.ip())?; // per-IP request limit of the public operations
+//! let signed = auth
+//!     .service()
+//!     .login("alice", "correct horse battery".to_owned(), &client)
+//!     .await?;
+//! let header = format!("Bearer {}", signed.token.expose()); // what the client sends back
 //!
-//! // The peer address feeds the per-IP limits and `AUTH_TRUSTED_PROXIES`.
-//! let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-//! axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+//! // Every later request: verify the token (`principal.require(Role::Manager)` checks a role),
+//! // and answer a failure with `answer(&error)`.
+//! let principal = caller(&auth, Some(&header)).await?;
+//! auth.service().logout(&principal).await?;
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! Features:
 //!
-//! - `axum` (default): HTTP routes, guard layer, and extractors; turns on `contracts`.
 //! - `postgres` (default): Postgres storage and the schema check at startup; turns on `migrate`
 //!   and `crypto`.
+//! - `axum` (opt-in): HTTP routes, guard layer, and extractors for axum applications; turns on
+//!   `contracts`.
 //! - `migrate`: only `migrate` and `schema_status`, for a crate that runs the migrate step
 //!   (`default-features = false, features = ["migrate"]` pulls in no HTTP, OpenAPI, or hashing
 //!   crates).
@@ -68,13 +83,13 @@ pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
     AuthService, ClientInfo, ConfigError, DisplayName, IpRange, Lockout, NewAccount, Page,
     Password, Principal, RateLimiter, Registration, Role, Session, SessionId, SessionToken,
-    SetupStatus, SignedIn, User, UserChanges, UserId, Username,
+    SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
 
 #[cfg(feature = "axum")]
 pub use rsauth_axum::{
     ADMIN_TAG, AUTH_TAG, AuthUser, Guard, GuardService, HttpError, JsonBody, OptionalAuthUser,
-    QueryParams, REQUEST_ID_HEADER, SECURITY_SCHEME, client_ip, request_scope,
+    QueryParams, REQUEST_ID_HEADER, SECURITY_SCHEME, request_scope,
 };
 
 #[cfg(feature = "migrate")]
@@ -114,10 +129,13 @@ pub mod testing {
     pub use rsauth_core::testing::{FakeClock, FakeHasher, FakeTokens, Fakes, MemoryStore};
 }
 
+#[cfg(test)]
+mod plain;
 #[cfg(all(test, feature = "axum"))]
 mod tests;
 
-/// The README's Rust example, compiled as a doctest so it cannot drift from the facade.
-#[cfg(doctest)]
+/// The README's Rust examples, compiled as doctests so they cannot drift from the facade. One of
+/// them uses the axum adapter.
+#[cfg(all(doctest, feature = "axum"))]
 #[doc = include_str!("../../../README.md")]
 struct ReadmeExample;

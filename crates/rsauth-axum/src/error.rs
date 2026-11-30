@@ -1,5 +1,7 @@
 //! `AuthError` to HTTP: status code, `Retry-After` where it applies, and the `ErrorResponse` body
-//! with the request id from `X-Request-Id`.
+//! with the request id from `X-Request-Id`. The status codes and the client-safe messages come from
+//! `AuthError::status` and `AuthError::public_message` in the core, which applications on other
+//! frameworks use too.
 //!
 //! | `AuthError` | Status | Code |
 //! | --- | --- | --- |
@@ -28,9 +30,6 @@ use rsauth_core::AuthError;
 use serde_json::Value;
 
 use crate::request_id::current;
-
-/// What clients see instead of an internal error's key and source.
-const INTERNAL_MESSAGE: &str = "An unexpected error occurred.";
 
 /// The error type of every auth route, extractor, and the guard: an [`AuthError`] (or a
 /// transport rejection such as an oversized body) that answers with the shared error body.
@@ -136,32 +135,18 @@ impl IntoResponse for HttpError {
     }
 }
 
-/// The status code for `error`. Variants added in later releases map to `500` until this crate
-/// learns them.
+/// The status code for `error` ([`AuthError::status`]).
 pub fn status(error: &AuthError) -> StatusCode {
-    match error {
-        AuthError::InvalidCredentials | AuthError::Unauthorized => StatusCode::UNAUTHORIZED,
-        AuthError::Forbidden { .. } | AuthError::SetupRequired | AuthError::RegistrationClosed => {
-            StatusCode::FORBIDDEN
-        }
-        AuthError::Validation { .. } => StatusCode::BAD_REQUEST,
-        AuthError::NotFound { .. } => StatusCode::NOT_FOUND,
-        AuthError::UsernameTaken | AuthError::UserInUse => StatusCode::CONFLICT,
-        AuthError::LastAdministrator => StatusCode::UNPROCESSABLE_ENTITY,
-        AuthError::RateLimited { .. } | AuthError::AccountLocked { .. } => {
-            StatusCode::TOO_MANY_REQUESTS
-        }
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// The error body for `error`, without `requestId`. Server errors get a generic message, so the
-/// internal key and source never reach clients.
+/// The error body for `error`, without `requestId`. Server errors get a generic message
+/// ([`AuthError::public_message`]), so the internal key and source never reach clients.
 pub fn body(error: &AuthError) -> ErrorResponse {
     if status(error).is_server_error() {
-        return ErrorResponse::new(INTERNAL_MESSAGE, "INTERNAL_ERROR");
+        return ErrorResponse::new(error.public_message(), "INTERNAL_ERROR");
     }
-    let mut body = ErrorResponse::new(error.to_string(), error.code());
+    let mut body = ErrorResponse::new(error.public_message(), error.code());
     match error {
         AuthError::Validation { field, .. } => body.field = Some(field.clone()),
         AuthError::NotFound { entity } => {

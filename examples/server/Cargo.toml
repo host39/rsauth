@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-rsauth = { workspace = true }
+rsauth = { workspace = true, features = ["axum", "postgres"] }
 serde = { workspace = true }
 # The application owns the pool, so it picks the TLS backend (rustls with ring, like the template).
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }

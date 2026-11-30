@@ -12,15 +12,12 @@ use axum::extract::Request;
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::response::{IntoResponse, Response};
-use rsauth_core::{AuthError, AuthResult, AuthService, Role};
+use rsauth_core::{AuthError, AuthResult, AuthService, Role, bearer};
 use tower::{Layer, Service};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Guarded};
 use crate::request_id::{request_id, within};
-
-/// Longest bearer token read; issued tokens have 43 characters.
-const MAX_TOKEN_CHARS: usize = 512;
 
 /// A `tower` layer that admits requests with a valid bearer token.
 ///
@@ -93,7 +90,7 @@ impl Guard {
     }
 
     async fn verify(&self, headers: &HeaderMap) -> AuthResult<Option<AuthUser>> {
-        let Some(token) = bearer(headers) else {
+        let Some(token) = token(headers) else {
             return if self.optional {
                 Ok(None)
             } else {
@@ -175,17 +172,10 @@ where
     }
 }
 
-/// The token of an `Authorization: Bearer <token>` header (scheme in any letter case), or `None`
-/// when the header is missing, uses another scheme, or holds no plausible token.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.trim().split_once(' ')?;
-    let token = token.trim();
-    (scheme.eq_ignore_ascii_case("bearer")
-        && !token.is_empty()
-        && token.len() <= MAX_TOKEN_CHARS
-        && !token.contains(char::is_whitespace))
-    .then_some(token)
+/// The token of the `Authorization` header ([`bearer`]), or `None` when the header is missing,
+/// not text, uses another scheme, or holds no plausible token.
+fn token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(AUTHORIZATION)?.to_str().ok().and_then(bearer)
 }
 
 #[cfg(test)]
@@ -203,25 +193,21 @@ mod tests {
         headers
     }
 
+    // The token rules themselves are tested with `rsauth_core::bearer`.
     #[test]
-    fn reads_bearer_tokens() {
-        assert_eq!(bearer(&headers("Bearer abc")), Some("abc"));
-        assert_eq!(bearer(&headers("bearer  abc ")), Some("abc"));
-        assert_eq!(bearer(&headers("BEARER abc")), Some("abc"));
+    fn reads_the_token_of_the_authorization_header() {
+        assert_eq!(token(&headers("Bearer abc")), Some("abc"));
+        assert_eq!(token(&headers("Basic YWxpY2U6c2VjcmV0")), None);
+        assert_eq!(token(&HeaderMap::new()), None);
     }
 
     #[test]
-    fn rejects_other_schemes_and_malformed_tokens() {
-        assert_eq!(bearer(&HeaderMap::new()), None);
-        assert_eq!(bearer(&headers("Basic YWxpY2U6c2VjcmV0")), None);
-        assert_eq!(bearer(&headers("Bearer")), None);
-        assert_eq!(bearer(&headers("Bearer ")), None);
-        assert_eq!(bearer(&headers("Bearer a b")), None);
-        assert_eq!(bearer(&headers("abc")), None);
-        assert_eq!(
-            bearer(&headers(&format!("Bearer {}", "a".repeat(513)))),
-            None
+    fn ignores_a_header_that_is_not_text() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(b"Bearer \xff").expect("opaque header"),
         );
-        assert!(bearer(&headers(&format!("Bearer {}", "a".repeat(512)))).is_some());
+        assert_eq!(token(&headers), None);
     }
 }
