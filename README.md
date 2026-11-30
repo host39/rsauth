@@ -6,8 +6,10 @@ Reusable authentication and authorization for Rust applications built on axum, s
 
 **v0.1 in progress.** The domain, Postgres storage, crypto, HTTP routes, guard, the `rustauth` facade, the `@rustauth/contracts` TypeScript package, and the [integration guide](./docs/integration.md) are in place and tested (unit tests with in-memory fakes, route tests, end-to-end tests against Postgres, Zod tests on captured responses, and a scratch application that installs the package from git). Still to come before `v0.1.0`: the first release tag. Until then, pin a `rev`. What each release adds and how to upgrade to it: [CHANGELOG.md](./CHANGELOG.md).
 
-## What v0.1 Covers
+## What It Covers
 
+- Sign-in methods chosen at startup (`AUTH_METHODS=password,microsoft`, or one of them). A method that is off has no routes, no service, and no token checks, so its code cannot be reached.
+- Microsoft Entra ID sign-in: the access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys, issuer, tenant, audience, scope, lifetime). The first sign-in of a person creates a pending account that the application or an administrator approves.
 - Username and password sign-in, with Argon2id password hashes.
 - Opaque bearer session tokens, stored only as SHA-256 hashes, so they are revocable immediately and need no signing keys.
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -17,7 +19,7 @@ Reusable authentication and authorization for Rust applications built on axum, s
 - Brute-force protection: temporary account lockout, per-IP failure limits, and rate limits on the public routes, with trusted-proxy handling.
 - Postgres storage in its own schema, `auth`, with its own migration history and a schema check at startup.
 
-Two-factor (TOTP), passkeys, SSO, email recovery, and fine-grained permissions are designed for and will arrive in later releases without changing the v0.1 tables except by adding columns.
+Two-factor (TOTP), passkeys, other identity providers, email recovery, and fine-grained permissions are designed for and will arrive in later releases without changing the existing tables except by adding columns.
 
 ## Quick Integration
 
@@ -101,28 +103,37 @@ Relative to where you mount the router (for example `/api`). Full request and re
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /auth/setup` | public | `{ needsSetup, registrationOpen }` |
-| `POST /auth/register` | public | First account with `setupToken`; later ones while registration is open |
-| `POST /auth/login` | public | Username and password; returns token, expiry, and user |
-| `POST /auth/logout` | user | Revokes the current session |
-| `GET`, `PATCH /auth/me` | user | The caller's account; change the display name |
-| `POST /auth/password` | user | `current`, `new`; revokes other sessions |
-| `GET /auth/sessions` | user | Own sessions, the current one flagged |
-| `DELETE /auth/sessions/{id}` | user | Revoke one |
-| `POST /auth/sessions/revoke-others` | user | Revoke all but the current one |
-| `GET`, `POST /admin/users` | administrator | List (paged) and create |
-| `GET`, `PATCH`, `DELETE /admin/users/{id}` | administrator | Read, change (role, disabled, display name, password reset), delete |
-| `POST /admin/users/{id}/unlock` | administrator | Clear a lockout |
+Only the routes of the enabled sign-in methods exist (the Method column).
+
+| Route | Method | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods }` |
+| `GET`, `PATCH /auth/me` | any | user, pending too | The caller's account (`pending` says whether it waits for approval); change the display name |
+| `GET /admin/users` | any | administrator | List (paged) |
+| `GET`, `PATCH`, `DELETE /admin/users/{id}` | any | administrator | Read, change (role, disabled, display name, password reset), delete |
+| `POST /admin/users/{id}/approve` | any | administrator | Approve a pending account |
+| `POST /auth/register` | password | public | First account with `setupToken`; later ones while registration is open |
+| `POST /auth/login` | password | public | Username and password; returns token, expiry, and user |
+| `POST /auth/logout` | password | user, pending too | Revokes the current session |
+| `POST /auth/password` | password | user | `current`, `new`; revokes other sessions |
+| `GET /auth/sessions` | password | user | Own sessions, the current one flagged |
+| `DELETE /auth/sessions/{id}` | password | user | Revoke one |
+| `POST /auth/sessions/revoke-others` | password | user | Revoke all but the current one |
+| `POST /admin/users` | password | administrator | Create with a temporary password |
+| `POST /admin/users/{id}/unlock` | password | administrator | Clear a lockout |
+| `POST /auth/microsoft/setup` | microsoft | Microsoft user, pending too | First administrator with `setupToken` |
+
+With Microsoft sign-in, clients send the Microsoft access token as `Authorization: Bearer` on every request; there is no sign-in route.
 
 Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...], "total": n }`, and on failure `{ "error", "code", "field"?, "details"?, "requestId"? }`. `429` responses carry `Retry-After` (and `details.retryAfterSecs`); `requestId` echoes the `X-Request-Id` request header.
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rustauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rustauth.md#configuration).
 
 ## Example Server
 
-[`examples/server`](./examples/server/src/main.rs) is a small axum application that uses the facade the way an application should: it reads `DATABASE_URL` and the `AUTH_*` variables, runs `rustauth::migrate`, builds `RustAuth`, mounts the auth routes and a guarded `GET /api/widgets` under `/api`, serves the merged OpenAPI document at `/api/openapi.json`, and listens with `ConnectInfo` on `EXAMPLE_ADDR` (default `127.0.0.1:3100`).
+[`examples/server`](./examples/server/src/main.rs) is a small axum application that uses the facade the way an application should: it reads `DATABASE_URL` and the `AUTH_*` variables, runs `rustauth::migrate`, builds `RustAuth`, mounts the auth routes, a guarded `GET /api/widgets`, and `GET /api/welcome` (which pending accounts may call) under `/api`, serves the merged OpenAPI document at `/api/openapi.json`, and listens with `ConnectInfo` on `EXAMPLE_ADDR` (default `127.0.0.1:3100`).
 
 ```sh
 pnpm db:start   # local Postgres on port 5433 (or point EXAMPLE_DATABASE_URL elsewhere)
@@ -145,9 +156,10 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rustauth` | Facade: the only supported Rust surface; features `axum`, `postgres`, `testing`, `ts` |
+| `crates/rustauth` | Facade: the only supported Rust surface; features `axum`, `postgres`, `microsoft`, `migrate`, `contracts`, `crypto`, `testing`, `ts` |
 | `crates/rustauth-core` | Domain: value objects, entities, ports, services, `AuthError` |
 | `crates/rustauth-crypto` | Argon2id hasher and session token issuer |
+| `crates/rustauth-microsoft` | Microsoft Entra ID access token verifier and the HTTPS fetch of the tenant's signing keys |
 | `crates/rustauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
 | `crates/rustauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |
 | `crates/rustauth-axum` | Router, guard layer, extractors, HTTP error mapping |

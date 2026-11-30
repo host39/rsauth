@@ -1,6 +1,6 @@
 # Integration Guide
 
-How an axum + sqlx + Postgres application adopts RustAuth, step by step: the Rust dependency, the migrate step, the router and guard, error mapping, the database contract, configuration, tests, and the web client. The design behind each step is in [design/rustauth.md](./design/rustauth.md).
+How an axum + sqlx + Postgres application adopts RustAuth, step by step: the Rust dependency, the migrate step, the router and guard, error mapping, the database contract, configuration, tests, the web client, and Microsoft sign-in. The design behind each step is in [design/rustauth.md](./design/rustauth.md).
 
 Two rules make upgrades cheap:
 
@@ -107,7 +107,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_REGISTRATION_OPEN` | `false` | Allow sign-ups after the first (administrator) account |
+| `AUTH_METHODS` | `password` | Enabled sign-in methods: `password`, `microsoft`, or `password,microsoft`. A method that is off has no routes and its tokens are refused unread |
+| `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
 | `AUTH_SESSION_MAX_DAYS` | `90` | Absolute session lifetime (at least the TTL) |
@@ -118,7 +119,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
-- While no account exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rustauth.setup.token-issued`); the operator copies it into the first registration. Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
+- The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#10-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`.
+- While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rustauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
 - Behind a reverse proxy, list the proxy in `AUTH_TRUSTED_PROXIES`, or every client shares the proxy's address in the per-IP limits.
 - Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
 - Document the `AUTH_*` variables with the application's own environment variables.
@@ -439,7 +441,117 @@ export function describe(error: unknown): { message: string; field?: string; wai
 
 The token is a bearer credential: whoever holds it acts as the user until it expires (sliding 30 days, at most 90 by default) or is revoked. Keeping it in memory loses it on reload; `sessionStorage` keeps it per tab; `localStorage` keeps it across restarts. Any script running on the page can read the two storages, so pair them with a strict Content Security Policy and no untrusted scripts. Signing out calls `POST /auth/logout`, which revokes the session on the server, not only in the browser.
 
-## 10. Upgrade
+## 10. Microsoft Sign-In
+
+With `microsoft` in `AUTH_METHODS`, the web app signs people in with Microsoft Entra ID (for example with MSAL) and sends the Microsoft access token for the API as `Authorization: Bearer` on every request. The guard checks the token each time; there is no sign-in route and no RustAuth session for these callers. Password sign-in can stay on beside it or be turned off (`AUTH_METHODS=microsoft`), in which case none of its routes exist and session tokens are refused without a lookup.
+
+### Register the Application in Entra ID
+
+One single-tenant app registration serves both the web app and the API:
+
+1. **App registrations, New registration**: accounts in this organizational directory only. Note the Application (client) id and the Directory (tenant) id.
+2. **Authentication**: add a **Single-page application** redirect URI for each web origin. Leave implicit grant (access and ID tokens) off; MSAL uses the authorization code flow with PKCE.
+3. **Expose an API**: Application ID URI `api://<client-id>`, and a scope `access_as_user` (or another name, then set `AUTH_MICROSOFT_SCOPE`).
+4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RustAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
+5. **Token configuration** (optional): add the `email` optional claim if `preferred_username` does not hold an address in your tenant. The username of a new account comes from the email's local part, the display name from `name`.
+6. To limit who may sign in, turn on **Assignment required** on the enterprise application and assign users or groups. Everyone else gets no token for the API.
+
+### Configure the Server
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_MICROSOFT_TENANT_ID` | required | Directory (tenant) id, a GUID; `common` and `organizations` are refused |
+| `AUTH_MICROSOFT_CLIENT_ID` | required | Application (client) id, a GUID |
+| `AUTH_MICROSOFT_CLOUD` | `global` | `global` (`login.microsoftonline.com`), `us-government` (`login.microsoftonline.us`), or `china` |
+| `AUTH_MICROSOFT_AUDIENCES` | empty | Extra accepted `aud` values besides the client id and `api://<client-id>` |
+| `AUTH_MICROSOFT_SCOPE` | `access_as_user` | The scope every token must list in `scp` |
+| `AUTH_MICROSOFT_NEW_ACCOUNTS` | `pending` | `pending`: a first sign-in creates an account that waits for approval; `active`: it can use the application at once |
+
+The server fetches the tenant's signing keys from the cloud's sign-in host on the first Microsoft token and refreshes them daily, so it needs outbound HTTPS to that host. It honours `HTTPS_PROXY` and `NO_PROXY` (an `http://` proxy) and the platform's root certificates (or `SSL_CERT_FILE`). If the application must fetch the keys with its own client, pass a `rustauth::microsoft::KeySource` to `RustAuth::builder().microsoft_keys(...)`.
+
+The facade feature `microsoft` (on by default) holds the verifier. A crate that only runs migrations with `default-features = false, features = ["migrate"]` does not compile it.
+
+### Call the API From the Web App
+
+```ts
+import { PublicClientApplication } from "@azure/msal-browser";
+import { authRoutes, setupStatusBodySchema, userBodySchema } from "@rustauth/contracts";
+
+const msal = new PublicClientApplication({
+  auth: {
+    clientId: "<client-id>",
+    authority: "https://login.microsoftonline.com/<tenant-id>",
+    redirectUri: window.location.origin,
+  },
+});
+await msal.initialize();
+const scopes = ["api://<client-id>/access_as_user"];
+
+async function accessToken(): Promise<string> {
+  const account = msal.getActiveAccount() ?? msal.getAllAccounts()[0];
+  if (!account) {
+    await msal.loginRedirect({ scopes });
+    throw new Error("Redirecting to Microsoft sign-in.");
+  }
+  return (await msal.acquireTokenSilent({ scopes, account })).accessToken;
+}
+
+const status = setupStatusBodySchema.parse(await (await fetch(`/api${authRoutes.setup}`)).json());
+// status.data.methods lists the enabled methods: offer "Sign in with Microsoft" when it holds "microsoft".
+const me = await fetch(`/api${authRoutes.me}`, {
+  headers: { authorization: `Bearer ${await accessToken()}` },
+});
+const user = userBodySchema.parse(await me.json()).data;
+// user.pending: the account waits for approval.
+```
+
+Get a fresh token from MSAL for each request (it caches and renews them); never store the Microsoft token in `localStorage` yourself.
+
+### New People and Pending Accounts
+
+The first request of someone without an account creates one (role `user`), linked to their tenant and object id, so a changed email or name never moves them to another account. With `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` (the default), the account waits for approval, and the application decides what happens:
+
+- Every route behind `auth.guard()` answers `403 ACCOUNT_PENDING`. `GET` and `PATCH /auth/me` answer, with `pending: true`, so the web app can show "Your account is waiting for approval" (or "No account exists for you").
+- Routes the application mounts behind `auth.guard().admit_pending()` answer pending accounts too (`user.pending` tells). Use them for a form that collects details the application needs, stored in its own tables that reference `auth.users (id)`, then approve in code:
+
+  ```rust,ignore
+  async fn complete_registration(user: AuthUser, /* the application's own form */) -> Result<(), AppError> {
+      // ... store the extra details in the application's tables ...
+      auth.service().approve(user.user_id).await?;
+      Ok(())
+  }
+  ```
+
+- Or an administrator approves in the admin screens: `GET /admin/users` lists accounts with `pending`, and `POST /admin/users/{id}/approve` (`authRoutes.approveUser(id)`) approves one.
+- With `AUTH_MICROSOFT_NEW_ACCOUNTS=active`, new accounts can use the application at once; restrict who may sign in in Entra ID instead.
+
+Disabling an account (`PATCH /admin/users/{id}` with `disabled: true`) refuses its next request with `403`, even while its Microsoft token is still valid.
+
+### First Administrator
+
+While no active administrator exists, `GET /auth/setup` answers `needsSetup: true`. With Microsoft sign-in only, the operator signs in with Microsoft and calls `POST /auth/microsoft/setup` (`authRoutes.microsoftSetup`) with `{ "setupToken": "..." }` (the configured `AUTH_SETUP_TOKEN`, or the one logged at startup): their account becomes an approved administrator. With password sign-in on as well, password registration with the setup token works the same way; whichever comes first ends setup.
+
+### Test Without Microsoft
+
+The `testing` feature has `FakeVerifier`, which accepts tokens a test registers (give them a `.`, like real ones):
+
+```rust,ignore
+use rustauth::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use rustauth::{AuthConfig, AuthMethod, MicrosoftConfig, RustAuth};
+
+let fakes = Fakes::new();
+fakes.verifier.accept("jwt.jane", FakeVerifier::identity("oid-jane", Some("jane@example.com"), None));
+let config = AuthConfig::builder()
+    .methods(vec![AuthMethod::Microsoft])
+    .microsoft(MicrosoftConfig::builder(FAKE_TENANT, "<any client GUID>").build()?)
+    .build()?;
+let auth = RustAuth::builder().ports(fakes.ports()).config(config).build().await?;
+// Requests with `Authorization: Bearer jwt.jane` now sign in as jane.
+```
+
+Against a real database, pass a verifier of your own to `RustAuth::builder().pool(pool).microsoft_verifier(...)`. Never use one that skips signature checks in production.
+
+## 11. Upgrade
 
 1. Bump the `rev` or `tag` of `rustauth` in `Cargo.toml` and of `@rustauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -451,7 +563,8 @@ The token is a bearer credential: whoever holds it acts as the user until it exp
 - [ ] `rustauth` from git, pinned by `rev` or `tag`, with only the needed features; one copy of `axum`, `sqlx`, and `utoipa` in `cargo tree -d`.
 - [ ] Migrate step runs `rustauth::migrate` before the application's migrations, in deployments and in database tests.
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
-- [ ] `AUTH_*` variables documented; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
+- [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
+- [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
 - [ ] `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and `AuthUser` into the application's own types.
 - [ ] Expired sessions and stale failure records purged periodically (`auth.service().purge()`).

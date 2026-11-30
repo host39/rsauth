@@ -1,6 +1,6 @@
 # RustAuth Design
 
-Status: draft v1 (2026-11-26). Working spec for `v0.1.0`.
+Status: draft v2 (2026-11-30). Working spec for `v0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)).
 
 ## Goal
 
@@ -12,8 +12,10 @@ RustAuth knows nothing about the applications that use it. Code, docs, examples,
 
 The design follows the same clean/DDD layering as the RustInit template (`host39/template-rust-init`): domain logic in a pure core crate, adapters in their own crates, and dependency rules checked by a script.
 
-### Scope of v0.1
+### Scope
 
+- Sign-in methods chosen at startup (`AUTH_METHODS`): `password`, `microsoft`, or both. A method that is off has no service, no routes, and no token checks. See [Sign-In Methods](#sign-in-methods).
+- Microsoft Entra ID sign-in: access tokens checked on every request against the tenant's signing keys; accounts linked by tenant and object id; the first sign-in creates a pending account that the application or an administrator approves.
 - Username and password sign-in.
 - Opaque bearer session tokens stored as SHA-256 hashes (immediately revocable, no signing keys to manage).
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -30,12 +32,13 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 | --- | --- |
 | TOTP two-factor | `auth.totp_factors` table; sessions already record `methods` and `assurance` |
 | Passkeys (WebAuthn) | `auth.passkeys` table; a `Credential` port per method |
-| SSO (OIDC) | `auth.identities` (provider, subject, user id); users may exist without a password credential |
+| Other identity providers (OIDC) | Another `IdentityVerifier` adapter and `Provider` value; `auth.identities` already links (provider, tenant, subject) to accounts |
+| Microsoft sign-in with RustAuth sessions | A route that exchanges a verified Microsoft token for a session (`methods` `{microsoft}`), for revocable sessions |
 | Email and recovery | Optional `email` column with verification; recovery tokens table |
 | Fine-grained permissions | `Permission` values checked through `Policy`; roles map to permission sets |
 | JWT access tokens for other services | A token issuer port beside opaque sessions (the owner's GoAuth uses Ed25519 JWTs + JWKS) |
 
-Each later feature adds tables and services; none changes the v0.1 tables except by adding columns.
+Each later feature adds tables and services; none changes the existing tables except by adding columns.
 
 ## Repository Layout
 
@@ -45,10 +48,11 @@ lib-rustauth/
   crates/
     rustauth-core/            domain: entities, value objects, ports, services, AuthError
     rustauth-crypto/          Argon2id hasher, token issuer (implements core ports)
+    rustauth-microsoft/       Microsoft access token verifier + HTTPS fetch of the tenant's keys
     rustauth-postgres/        sqlx repositories + migrations in schema `auth`
     rustauth-contracts/       DTOs (serde + utoipa; optional ts-rs under the `ts` feature)
     rustauth-axum/            router, guard layer, extractors, HTTP error mapping
-    rustauth/                 facade: re-exports + `RustAuth::builder()`; features `axum`, `postgres`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
+    rustauth/                 facade: re-exports + `RustAuth::builder()`; features `axum`, `postgres`, `microsoft`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
   packages/contracts/         npm package `@rustauth/contracts`: generated TS types + Zod schemas
   examples/server/            minimal axum app using the facade (docs and smoke tests)
   docs/                       design, ADRs, integration guide
@@ -60,11 +64,13 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 | --- | --- |
 | `rustauth-core` | `axum`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, any other rustauth crate |
 | `rustauth-crypto` | `axum`, `sqlx`, `rustauth-postgres`, `rustauth-axum` |
-| `rustauth-postgres` | `axum`, `utoipa`, `rustauth-axum`, `rustauth-crypto` |
+| `rustauth-microsoft` | `axum`, `sqlx`, `argon2`, `rustauth-postgres`, `rustauth-axum`, `rustauth-crypto` |
+| `rustauth-postgres` | `axum`, `utoipa`, `rustauth-axum`, `rustauth-crypto`, `rustauth-microsoft` |
 | `rustauth-contracts` | `sqlx`, `axum`, `rustauth-postgres` |
-| `rustauth-axum` | `sqlx`, `rustauth-postgres` (it talks to core services only) |
+| `rustauth-axum` | `sqlx`, `rustauth-postgres`, `rustauth-microsoft` (it talks to core services only) |
+| every library crate but `rustauth-microsoft` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
 
-Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the library makes no outbound HTTP calls in v0.1.
+Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rustauth-microsoft`'s fetch of the tenant's signing keys, with hyper, hyper-util, hyper-rustls, and rustls on ring (all already in the tree through axum and sqlx).
 
 ## Domain Model (`rustauth-core`)
 
@@ -80,7 +86,9 @@ Versions match the RustInit template so applications get one copy of each crate:
 | `SessionToken` | 32 random bytes, base64url without padding; shown once; `Debug` redacted |
 | `TokenHash` | SHA-256 of the token string |
 | `ClientInfo` | client IP (after trusted-proxy resolution) and the first 256 characters of the user agent |
-| `AuthMethod` | `password` now; `totp`, `passkey`, `sso` later |
+| `AuthMethod` | `password`, `microsoft`; `totp`, `passkey` later. The enabled ones come from `AUTH_METHODS` |
+| `Provider` | Identity provider of a linked identity: `microsoft` |
+| `IdentityKey` | (provider, tenant, subject): for Microsoft the tenant id (`tid`) and object id (`oid`), never the email |
 | `Assurance` | `aal1` now; `aal2` once a second factor exists |
 
 ### Entities
@@ -90,6 +98,7 @@ struct User {
     id: UserId, username: Username, display_name: DisplayName, role: Role,
     disabled_at: Option<DateTime<Utc>>, created_at, updated_at,
     lockout: Lockout,
+    pending_since: Option<DateTime<Utc>>,   // created by a provider sign-in, waits for approval
 }
 struct Lockout { failed_count: u32, lockouts: u32, last_failed_at: Option<DateTime<Utc>>, locked_until: Option<DateTime<Utc>> }
 struct PasswordCredential { user_id: UserId, hash: String, changed_at: DateTime<Utc> }
@@ -105,7 +114,11 @@ struct Session {
 What a verified request carries, built from the database on every request (never from a cached claim):
 
 ```rust
-struct Principal { user_id: UserId, username: Username, role: Role, session_id: SessionId, assurance: Assurance }
+struct Principal {
+    user_id: UserId, username: Username, role: Role,
+    session_id: Option<SessionId>,   // None for a caller verified by a provider token
+    assurance: Assurance, method: AuthMethod, pending: bool,
+}
 impl Principal {
     fn has_role(&self, minimum: Role) -> bool;   // role >= minimum
     fn require(&self, minimum: Role) -> Result<(), AuthError>; // Forbidden otherwise
@@ -141,6 +154,7 @@ trait UserRepository {
     async fn update(&self, id: UserId, patch: &UserPatch, at: DateTime<Utc>) -> Result<User>;
     async fn delete(&self, id: UserId) -> Result<bool>;  // same guard; UserInUse while referenced
     async fn count(&self) -> Result<u64>;
+    async fn administrators(&self) -> Result<u64>; // active: approved, enabled; first-run setup while 0
     async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> Result<()>;
     // Lockout state (see Brute-Force Protection). `Subject` is an account (`User(UserId)`) or a
     // username without one (`Name(Username)`, stored by its lowercase form).
@@ -159,9 +173,20 @@ trait SessionRepository {
     async fn delete_all(&self, user: UserId, except: Option<SessionId>) -> Result<u64>;
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64>;
 }
+// Microsoft sign-in only (optional fields of `Ports`, required while `microsoft` is enabled).
+trait IdentityVerifier { async fn verify(&self, token: &str, now) -> Result<Identity>; } // Unauthorized for any invalid token
+trait IdentityRepository {
+    async fn find(&self, key: &IdentityKey) -> Result<Option<User>>;
+    /// One transaction: insert the user (pending when asked) and the link; a concurrent link of
+    /// the same identity wins and its account is returned with `false`.
+    async fn link(&self, key: &IdentityKey, user: NewUser, pending: bool) -> Result<(User, bool)>;
+    /// First-run setup: under the `register` lock, while no active administrator exists, the
+    /// user becomes an approved administrator; Forbidden otherwise.
+    async fn claim(&self, user: UserId, at) -> Result<User>;
+}
 ```
 
-`RegisterPolicy` holds what the service decided before the lock (`registration_open`, the setup token check result); the repository repeats the count check inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed.
+`RegisterPolicy` holds what the service decided before the lock (`registration_open`, the setup token check result); the repository repeats the count of active administrators inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed. `UserPatch::approve` clears `pending_since`. `administrators()` has a default (any account counts as one) so implementations written for 0.1 keep compiling.
 
 The rules the repositories apply inside their transactions are defined in core so every implementation shares them: `RegisterPolicy::decide(count)` (first administrator), `User::ensure_admin_remains(next, others)` (last-administrator guard), and `Lockout::reserve` / `Lockout::lock` / `Lockout::holds` / `Lockout::is_stale` (the lockout steps). The services receive their adapters bundled as `Ports`.
 
@@ -169,8 +194,10 @@ The rules the repositories apply inside their transactions are defined in core s
 
 | Service | Operations |
 | --- | --- |
-| `AuthService` | `setup_status()` (needs setup, registration open), `register(input, setup_token, client)`, `login(username, password, client)`, `logout(principal)`, `user(id)` and `users(ids)` (account reads without a caller, for background work), `verify(bearer)` (hash, load session plus user, reject expired, disabled, or deleted; slide `last_used_at` at most hourly), `me`, `update_profile(display_name)`, `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `sessions`, `revoke(session_id)`, `revoke_others`, `purge` (deletes expired sessions and the failure records of unknown usernames that no longer count) |
-| `AdminService` | `list`, `get`, `create` (temporary password, role), `update` (role, disabled, display name, password reset; every change revokes that user's sessions), `unlock`, `delete`; refuses to remove, disable, or demote the last enabled administrator; caller must be `administrator` |
+| `AuthService` | Holds the services of the enabled methods (`password()`, `microsoft()`) and what they share: `setup_status()` (needs setup, registration open, methods), `verify(bearer)` (a token with `.` goes to Microsoft sign-in, any other to the session lookup, each only while its method is on), `me`, `update_profile(display_name)`, `approve(id)` (the application's approval of a pending account), `user(id)` and `users(ids)` (account reads without a caller, for background work), `purge`. The 0.1 password operations remain as deprecated delegates |
+| `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)`, `logout(principal)`, `verify(token)` (hash, load session plus user, reject expired, disabled, or deleted; slide `last_used_at` at most hourly), `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `sessions`, `revoke(session_id)`, `revoke_others`, `purge` (deletes expired sessions and the failure records of unknown usernames that no longer count) |
+| `MicrosoftService` | Built only while `microsoft` is enabled: `verify(token)` (the verifier checks the token; the linked account is loaded, or created on the first sign-in; a disabled account is refused), `setup(principal, setup_token)` (first administrator) |
+| `AdminService` | `list`, `get`, `update` (role, disabled, display name, password reset; every change revokes that user's sessions), `approve`, `delete`, and while password sign-in is on `create` (temporary password, role) and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
 | `LoginGuard` | Brute-force protection; see [Brute-Force Protection](#brute-force-protection) |
 | `RateLimiter` | In-memory token buckets per client IP for the public routes |
 
@@ -179,7 +206,18 @@ Rules:
 - Unknown usernames verify against a fixed dummy hash and return the same "Invalid username or password." error, so timing and messages do not reveal accounts.
 - Disabled users cannot sign in and their sessions stop verifying immediately.
 - Sessions slide for `session_ttl` (30 days) up to `session_max` (90 days) from creation.
-- While no user exists, registration needs the setup token (configured, or 32 random bytes generated at startup and logged once). Comparison is constant-time. The first user becomes `administrator`. After that, registration follows `registration_open` and creates `user` accounts only.
+- While no active administrator exists (approved and enabled), the first one needs the setup token (configured, or 32 random bytes generated at startup and logged once), with password registration or the Microsoft setup route. Comparison is constant-time. After that, registration follows `registration_open` and creates `user` accounts only. Pending accounts do not end setup.
+
+### Sign-In Methods
+
+`AUTH_METHODS` (default `password`) decides at startup which methods run; [ADR-003](../adr/003-sign-in-methods.md) records why.
+
+- **Isolation.** A method that is off has no service object (so no Argon2 dummy hash, no verifier, no key fetch), no routes (its paths answer like any unknown path), and no token checks: `AuthService::verify` refuses its kind of token before reading it. Turning password sign-in off ends every session at once. Administration keeps the password operations (create with a temporary password, reset, unlock) only while password sign-in is on; a reset otherwise fails validation on `password` before anything changes. Core tests seal the ports of a disabled method and fail if any is called.
+- **Token kinds.** Session tokens are base64url without `.`; Microsoft access tokens are JSON Web Tokens (`header.payload.signature`). The guard reads up to 16 KiB.
+- **Microsoft tokens** are checked on every request by `rustauth-microsoft`: RS256 only, a key from the tenant's key set by `kid` (keys fresh for a day; an unknown `kid` refreshes at most once per five minutes with one fetch for concurrent requests; stored keys are used up to three days while refreshes fail), then `ver` `2.0`, `iss` `https://<host>/<tenant-id>/v2.0`, `tid`, `aud` (client id, `api://<client-id>`, extras), `exp` and `nbf` with 60 seconds of skew, `scp` containing the configured scope (app-only tokens fail), and a GUID `oid`. Claims are read only after the signature checks out. Any failure is `Unauthorized`, logged at debug level as `rustauth.microsoft.token-rejected` with a reason. Keys that cannot be fetched at all are an internal error (`rustauth.microsoft.keys.unavailable`).
+- **Accounts.** `auth.identities` links (provider, tenant, object id) to an account. The first token of a person without one creates an account with role `user`: the username from the email's local part (`jane.doe@...` becomes `jane_doe`, then `jane_doe_2` and so on, then random suffixes while taken) and the display name from `name`. It is pending unless `AUTH_MICROSOFT_NEW_ACCOUNTS=active`. Email and name never select an account.
+- **Pending accounts.** The guard answers them `403 ACCOUNT_PENDING`, except `GET` and `PATCH /auth/me`, `POST /auth/logout`, the Microsoft setup route, and application routes behind `guard().admit_pending()` (`AuthUser::pending` tells). `guard().optional()` treats them as anonymous. The application approves with `AuthService::approve`; an administrator with `POST /admin/users/{id}/approve`. Pending administrators do not count as administrators.
+- **First administrator with Microsoft.** `POST /auth/microsoft/setup` with the setup token, while no active administrator exists, makes the caller an approved administrator (`IdentityRepository::claim`, under the same advisory lock as registration).
 
 ### Brute-Force Protection
 
@@ -212,6 +250,8 @@ Tradeoff: lockout lets an attacker who knows a username lock that person out tem
 | `LastAdministrator` | 422 | `LAST_ADMINISTRATOR` |
 | `RateLimited { retry_after_secs }` | 429 + `Retry-After` | `RATE_LIMITED` |
 | `AccountLocked { retry_after_secs }` | 429 + `Retry-After` | `ACCOUNT_LOCKED` |
+| `AccountPending` (waits for approval) | 403 | `ACCOUNT_PENDING` |
+| `MethodDisabled { method }` (Rust calls into a method that is off) | 403 | `METHOD_DISABLED` |
 | `Internal { key, source }` | 500 | `INTERNAL_ERROR` |
 
 Applications that have their own error type map `AuthError` with a `From` impl in their adapter layer.
@@ -241,6 +281,7 @@ The repositories (`SqlxUserRepository`, `SqlxSessionRepository`) use runtime-che
 | `username` | `text` | not null; unique index on `lower(username)` |
 | `display_name` | `text` | not null |
 | `role` | `text` | not null, `CHECK (role IN ('administrator','manager','user'))` |
+| `pending_since` | `timestamptz` | null; set while an account a provider sign-in created waits for approval (added later, so it follows the other columns) |
 
 ### `auth.password_credentials`
 
@@ -263,6 +304,18 @@ The lockout state of usernames without an account (see [Brute-Force Protection](
 | `failed_login_count` | `integer` | not null, default 0 |
 | `lockout_count` | `integer` | not null, default 0 |
 | `username` | `text` | primary key; the lowercase username |
+
+### `auth.identities`
+
+Links between identity provider accounts and `auth.users`, by the provider's stable ids.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `user_id` | `uuid` | not null, references `auth.users` on delete cascade; index |
+| `provider` | `text` | `CHECK (provider IN ('microsoft'))`; primary key with `tenant` and `subject` |
+| `tenant` | `text` | Microsoft tenant id (`tid`) |
+| `subject` | `text` | Microsoft object id (`oid`) |
 
 ### `auth.sessions`
 
@@ -303,7 +356,7 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 ```
 
 - `auth.router::<S>()` returns a `utoipa_axum::router::OpenApiRouter<S>` for any application state `S`: the routes run on their own state (applied with `with_state`), so applications merge them into their own router and OpenAPI document without adding the auth services to their state. Schemas are named `rustauth.*` and operation ids `rustauth_*`, so they cannot collide with the application's; the signed-in routes use the `bearerAuth` security scheme.
-- `auth.guard()` is a `tower` layer: it reads `Authorization: Bearer`, calls `AuthService::verify`, and inserts `AuthUser` (wrapping `Principal`) into request extensions; otherwise it answers `401` with the error body. `auth.guard().require(Role::Manager)` answers `403` below a role; `auth.guard().optional()` also admits anonymous requests and stale tokens (but not storage failures). A request an outer guard verified is not verified again.
+- `auth.guard()` is a `tower` layer: it reads `Authorization: Bearer`, calls `AuthService::verify`, and inserts `AuthUser` (wrapping `Principal`) into request extensions; otherwise it answers `401` with the error body. A pending account gets `403 ACCOUNT_PENDING` unless `auth.guard().admit_pending()`. `auth.guard().require(Role::Manager)` answers `403` below a role; `auth.guard().optional()` also admits anonymous requests and stale tokens (but not storage failures), and treats pending accounts as anonymous. A request an outer guard verified is not verified again.
 - `AuthUser` and `OptionalAuthUser` are extractors; `AuthUser::require(role)` checks a role in a handler. Used on a route without a guard in front, they answer `500` and log `rustauth.guard.missing`. (`RequireRole<const R>` would need const generics over an enum, which stable Rust lacks; the guard's `require` covers it.)
 - Client IP: the peer address from `ConnectInfo<SocketAddr>` (so the server must run with `into_make_service_with_connect_info`; without it per-IP limits are off and `rustauth.client.peer-unknown` is logged once). When the peer is in `trusted_proxies`, the `X-Forwarded-For` hops are read from the right (nearest proxy first) while they are trusted proxies too; the first untrusted hop is the client, or the left-most hop when all are trusted. Hops left of the first untrusted one are ignored, because the client could have written them.
 
@@ -313,22 +366,28 @@ Relative to where the application mounts the router (for example `/api`):
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /auth/setup` | public | `{ needsSetup, registrationOpen }` for first-run screens |
-| `POST /auth/register` | public | `username`, `password`, `displayName`, `setupToken` (while no user exists); returns token, expiry, and user |
-| `POST /auth/login` | public | `username`, `password`; returns token, expiry, and user |
-| `POST /auth/logout` | user | revokes the current session; `204` |
-| `GET /auth/me` | user | current user |
-| `PATCH /auth/me` | user | `displayName` |
-| `POST /auth/password` | user | `current`, `new`; revokes other sessions |
-| `GET /auth/sessions` | user | own sessions (current one flagged) |
-| `DELETE /auth/sessions/{id}` | user | revoke one; `204` |
-| `POST /auth/sessions/revoke-others` | user | `204` |
-| `GET /admin/users` | administrator | paginated list |
-| `POST /admin/users` | administrator | `username`, `displayName`, `temporaryPassword`, `role` |
-| `GET /admin/users/{id}` | administrator | one account |
-| `PATCH /admin/users/{id}` | administrator | `displayName`, `role`, `disabled`, `password` (a reset also unlocks) |
-| `POST /admin/users/{id}/unlock` | administrator | clears the lockout; `204` |
-| `DELETE /admin/users/{id}` | administrator | `204` |
+Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted).
+
+| Route | Method | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods }` for first-run and sign-in screens |
+| `GET /auth/me` | any | user, pending too | current user (`pending` tells) |
+| `PATCH /auth/me` | any | user, pending too | `displayName` |
+| `GET /admin/users` | any | administrator | paginated list |
+| `GET /admin/users/{id}` | any | administrator | one account |
+| `PATCH /admin/users/{id}` | any | administrator | `displayName`, `role`, `disabled`, `password` (a reset also unlocks; refused while password sign-in is off) |
+| `POST /admin/users/{id}/approve` | any | administrator | approves a pending account; returns it |
+| `DELETE /admin/users/{id}` | any | administrator | `204` |
+| `POST /auth/register` | password | public | `username`, `password`, `displayName`, `setupToken` (while no active administrator exists); returns token, expiry, and user |
+| `POST /auth/login` | password | public | `username`, `password`; returns token, expiry, and user |
+| `POST /auth/logout` | password | user, pending too | revokes the current session; `204` (`403` for a caller without a session) |
+| `POST /auth/password` | password | user | `current`, `new`; revokes other sessions |
+| `GET /auth/sessions` | password | user | own sessions (current one flagged) |
+| `DELETE /auth/sessions/{id}` | password | user | revoke one; `204` |
+| `POST /auth/sessions/revoke-others` | password | user | `204` |
+| `POST /admin/users` | password | administrator | `username`, `displayName`, `temporaryPassword`, `role` |
+| `POST /admin/users/{id}/unlock` | password | administrator | clears the lockout; `204` |
+| `POST /auth/microsoft/setup` | microsoft | Microsoft user, pending too; rate limited | `setupToken`; the caller becomes the first administrator |
 
 Bodies use the same envelopes as the RustInit template so applications parse one shape: `{ "data": ... }` for single results (`201` for register and admin create), `{ "items": [...], "total": n }` for lists, an empty `204` for revocations, unlock, and delete. Error bodies: `{ "error": "<message>", "code": "<CODE>", "field": "<name>", "details": {...}, "requestId": "<id>" }`, where `field` names the invalid input on `400`, `details.retryAfterSecs` repeats `Retry-After` on `429` (browsers cannot read that header across origins unless it is exposed), `details.entityName` names what was not found on `404`, and `401` responses carry `WWW-Authenticate: Bearer`. `requestId` comes from the `X-Request-Id` request header when present, in the auth routes, the guard, and the handlers behind the guard (and behind `rustauth::request_scope`); an application middleware that generates ids writes them into that header. Tags are `rustauth.auth` and `rustauth.admin`, so they never merge with an application's own tags. Malformed JSON answers `400 VALIDATION_ERROR` (field `body`), an oversized body `413 PAYLOAD_TOO_LARGE`, and a missing JSON content type `415 UNSUPPORTED_MEDIA_TYPE`.
 
@@ -338,7 +397,14 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_REGISTRATION_OPEN` | `false` | Allow sign-ups after the first (administrator) account |
+| `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft` |
+| `AUTH_MICROSOFT_TENANT_ID` | required for `microsoft` | Directory (tenant) id, a GUID (single tenant only) |
+| `AUTH_MICROSOFT_CLIENT_ID` | required for `microsoft` | Application (client) id of the API's registration, a GUID |
+| `AUTH_MICROSOFT_CLOUD` | `global` | `global`, `us-government`, or `china`: the sign-in host keys are fetched from |
+| `AUTH_MICROSOFT_AUDIENCES` | empty | Extra accepted `aud` values besides the client id and `api://<client-id>` |
+| `AUTH_MICROSOFT_SCOPE` | `access_as_user` | The scope every token must list in `scp` |
+| `AUTH_MICROSOFT_NEW_ACCOUNTS` | `pending` | `pending` or `active`: what a first Microsoft sign-in creates |
+| `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
 | `AUTH_SESSION_MAX_DAYS` | `90` | Absolute session lifetime |
@@ -349,7 +415,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
-Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; blank values count as unset. One `ConfigError` (`rustauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
+Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled. One `ConfigError` (`rustauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
 
 ## Contracts
 
@@ -362,10 +428,13 @@ Validation: numbers are whole and at least 1; session lifetimes are at most 3650
 - Every admin change to a user and every password change revokes that user's sessions (password change keeps the current session). A sign-in that verified a password which was changed or reset while it ran re-reads the credential after storing its session and withdraws it (`rustauth.login.superseded`, answered `INVALID_CREDENTIALS`), so no session made with a replaced password survives the revocation.
 - Logs use dotted keys (`rustauth.login.failed`, `rustauth.setup.token-issued`) and never include passwords, tokens, or hashes.
 - No `unsafe`; Clippy denies `print_*` and `dbg!`.
+- Microsoft sign-in: RS256 only with keys from the tenant's key set (2048 to 8192-bit), fetched only from the configured cloud's sign-in host over TLS (platform roots, `HTTPS_PROXY` honoured, no redirects, at most 256 KiB); every claim check in [Sign-In Methods](#sign-in-methods); accounts selected by tenant and object id only; tokens never logged.
+- A disabled sign-in method's code never runs: no service, no routes, no token parsing.
 
 ## Testing
 
-- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes.
+- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test). The fakes include `FakeVerifier` for Microsoft tokens.
+- Microsoft: the verifier against tokens signed with a test key (every claim rule, the pinned algorithm, tampering), the key cache with paused time (refresh, cooldown, single fetch, stale keys), and an ignored live test of the key fetch.
 - Postgres: `#[sqlx::test]` tests (ignored unless Postgres is available, `make test-db`) for the repositories, including two concurrent first registrations where exactly one becomes administrator.
 - Axum: route tests with `tower::ServiceExt::oneshot` against an in-memory service stack, and end-to-end tests against Postgres through the facade.
 - Applications: the facade's `testing` feature re-exports the in-memory fakes, so `RustAuth::builder().ports(Fakes::new().ports())` builds the real router and guard without a database.
