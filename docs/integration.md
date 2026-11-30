@@ -17,7 +17,7 @@ Pin a commit with `rev` until the first release tag exists, then a tag. Cargo re
 # Cargo.toml (workspace root)
 [workspace.dependencies]
 rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>", default-features = false }
-# Once its tag is on GitHub: tag = "v0.2.0" instead of rev (v0.1.0 shipped as `rustauth`).
+# Once a release tag is on GitHub: tag = "<release>" instead of rev.
 
 # Same versions as rsauth, so Cargo builds one copy of each.
 sqlx = { version = "0.9.1", default-features = false }
