@@ -1,6 +1,6 @@
 // Dependency boundaries between workspace crates, checked by `make boundaries`
 // (scripts/boundaries.mjs). Cargo already limits a crate to what its Cargo.toml lists; these
-// rules stop the wrong entries from being added there. The table in docs/design/rustauth.md
+// rules stop the wrong entries from being added there. The table in docs/design/rsauth.md
 // ("Repository Layout") is the source for these rules.
 //
 // `from` is a crate name; `to` lists crates it must not depend on directly (normal or build
@@ -8,16 +8,16 @@
 
 /** Crates that ship in the library (everything except the example application). */
 const LIBRARY_CRATES = [
-  "rustauth",
-  "rustauth-axum",
-  "rustauth-contracts",
-  "rustauth-core",
-  "rustauth-crypto",
-  "rustauth-microsoft",
-  "rustauth-postgres",
+  "rsauth",
+  "rsauth-axum",
+  "rsauth-contracts",
+  "rsauth-core",
+  "rsauth-crypto",
+  "rsauth-microsoft",
+  "rsauth-postgres",
 ];
 
-/** HTTP client crates. Only `rustauth-microsoft` makes outbound requests (the tenant's keys). */
+/** HTTP client crates. Only `rsauth-microsoft` makes outbound requests (the tenant's keys). */
 const HTTP_CLIENTS = ["hyper-rustls", "hyper-util", "reqwest", "rustls-native-certs"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
@@ -27,15 +27,15 @@ export default {
       name: "core-is-pure",
       severity: "error",
       comment:
-        "rustauth-core is the domain: no HTTP, database, OpenAPI, TypeScript, or hashing crates, and no other rustauth crate",
-      from: "rustauth-core",
+        "rsauth-core is the domain: no HTTP, database, OpenAPI, TypeScript, or hashing crates, and no other rsauth crate",
+      from: "rsauth-core",
       to: [
-        "rustauth",
-        "rustauth-axum",
-        "rustauth-contracts",
-        "rustauth-crypto",
-        "rustauth-microsoft",
-        "rustauth-postgres",
+        "rsauth",
+        "rsauth-axum",
+        "rsauth-contracts",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-postgres",
         "argon2",
         "axum",
         "hyper",
@@ -53,60 +53,60 @@ export default {
     {
       name: "crypto-no-infrastructure",
       severity: "error",
-      comment: "rustauth-crypto implements core ports only: no HTTP or database crates",
-      from: "rustauth-crypto",
-      to: ["rustauth-axum", "rustauth-postgres", "axum", "sqlx"],
+      comment: "rsauth-crypto implements core ports only: no HTTP or database crates",
+      from: "rsauth-crypto",
+      to: ["rsauth-axum", "rsauth-postgres", "axum", "sqlx"],
     },
     {
       name: "microsoft-no-infrastructure",
       severity: "error",
       comment:
-        "rustauth-microsoft implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
-      from: "rustauth-microsoft",
-      to: ["rustauth-axum", "rustauth-crypto", "rustauth-postgres", "axum", "sqlx", "argon2"],
+        "rsauth-microsoft implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
+      from: "rsauth-microsoft",
+      to: ["rsauth-axum", "rsauth-crypto", "rsauth-postgres", "axum", "sqlx", "argon2"],
     },
     {
       name: "postgres-no-http",
       severity: "error",
-      comment: "rustauth-postgres implements core ports only: no HTTP, OpenAPI, or crypto crates",
-      from: "rustauth-postgres",
-      to: ["rustauth-axum", "rustauth-crypto", "rustauth-microsoft", "axum", "utoipa"],
+      comment: "rsauth-postgres implements core ports only: no HTTP, OpenAPI, or crypto crates",
+      from: "rsauth-postgres",
+      to: ["rsauth-axum", "rsauth-crypto", "rsauth-microsoft", "axum", "utoipa"],
     },
     {
       name: "contracts-transport-only",
       severity: "error",
-      comment: "rustauth-contracts holds DTOs only: no database or HTTP framework crates",
-      from: "rustauth-contracts",
-      to: ["rustauth-postgres", "axum", "sqlx"],
+      comment: "rsauth-contracts holds DTOs only: no database or HTTP framework crates",
+      from: "rsauth-contracts",
+      to: ["rsauth-postgres", "axum", "sqlx"],
     },
     {
       name: "axum-talks-to-core",
       severity: "error",
       comment:
-        "rustauth-axum talks to core services only; the facade wires the storage and crypto adapters",
-      from: "rustauth-axum",
-      to: ["rustauth-crypto", "rustauth-microsoft", "rustauth-postgres", "sqlx"],
+        "rsauth-axum talks to core services only; the facade wires the storage and crypto adapters",
+      from: "rsauth-axum",
+      to: ["rsauth-crypto", "rsauth-microsoft", "rsauth-postgres", "sqlx"],
     },
     {
       name: "example-uses-facade",
       severity: "error",
       comment:
-        "examples/server shows the supported integration: the rustauth facade, never the inner crates",
+        "examples/server shows the supported integration: the rsauth facade, never the inner crates",
       from: "example-server",
       to: [
-        "rustauth-axum",
-        "rustauth-contracts",
-        "rustauth-core",
-        "rustauth-crypto",
-        "rustauth-microsoft",
-        "rustauth-postgres",
+        "rsauth-axum",
+        "rsauth-contracts",
+        "rsauth-core",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-postgres",
       ],
     },
-    ...LIBRARY_CRATES.filter((from) => from !== "rustauth-microsoft").map((from) => ({
+    ...LIBRARY_CRATES.filter((from) => from !== "rsauth-microsoft").map((from) => ({
       name: "no-outbound-http",
       severity: "error",
       comment:
-        "only rustauth-microsoft makes outbound HTTP calls (the tenant's signing keys); everything else stays client-free",
+        "only rsauth-microsoft makes outbound HTTP calls (the tenant's signing keys); everything else stays client-free",
       from,
       to: HTTP_CLIENTS,
     })),
@@ -115,7 +115,7 @@ export default {
       severity: "error",
       comment:
         "the key fetch uses hyper and rustls, which the stack already has; keep it reqwest-free",
-      from: "rustauth-microsoft",
+      from: "rsauth-microsoft",
       to: ["reqwest"],
     },
   ],

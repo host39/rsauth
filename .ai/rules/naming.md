@@ -1,6 +1,6 @@
 # Naming
 
-Applies to new code and to code you touch. Do not mass-rename existing code unless asked. Never rename contract-bound names: API/JSON fields, error codes, DB columns, env vars, route params, serialized or snapshot keys. Those are part of the compatibility promise in `docs/design/rustauth.md`.
+Applies to new code and to code you touch. Do not mass-rename existing code unless asked. Never rename contract-bound names: API/JSON fields, error codes, DB columns, env vars, route params, serialized or snapshot keys. Those are part of the compatibility promise in `docs/design/rsauth.md`.
 
 ## No "From" or "Of" in Function Names
 
@@ -32,7 +32,7 @@ Trait methods that std defines (`From::from`, `FromStr::from_str`, `TryFrom::try
 
 - Aim for 1 to 3 words. Four only when genuinely needed; more than four is always too long.
 - Rely on the surrounding module, type, and parameter types for context instead of repeating it in the name.
-- Drop words the module or type already makes clear (`SessionRepository::delete_session` becomes `SessionRepository::delete`; `RustAuth::builder`, not `create_rust_auth_builder`).
+- Drop words the module or type already makes clear (`SessionRepository::delete_session` becomes `SessionRepository::delete`; `RsAuth::builder`, not `create_rs_auth_builder`).
 - No type suffixes the type already says (`users_vec`, `config_struct`, `sessionsArray`).
 - Prefer a precise verb over a verb plus qualifiers (`revoke`, `parse`, `to_x`).
 - Short does not mean cryptic: whole words, no invented abbreviations, no single letters except loop indexes and very short closures.

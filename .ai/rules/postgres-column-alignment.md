@@ -1,6 +1,6 @@
 # PostgreSQL Column Alignment
 
-PostgreSQL pads fixed-width columns to their alignment boundary, so mixing widths wastes space in every row. Order columns in each `CREATE TABLE` in a new migration under `crates/rustauth-postgres/migrations/`.
+PostgreSQL pads fixed-width columns to their alignment boundary, so mixing widths wastes space in every row. Order columns in each `CREATE TABLE` in a new migration under `crates/rsauth-postgres/migrations/`.
 
 ## Rule
 
@@ -20,7 +20,7 @@ The Rust row structs (`sqlx::FromRow`) map columns by name, so their field order
 
 - Every table lives in the `auth` schema and is created with a schema-qualified name (`auth.widgets`).
 - Use `text` plus a `CHECK` constraint instead of enum types, so adding a value later is a plain migration.
-- Committed migrations are append-only once a release tag includes them (sqlx checksums applied files). Breaking changes ship as expand, then contract, across two releases; see "Upgrades and Compatibility" in `docs/design/rustauth.md`.
+- Committed migrations are append-only once a release tag includes them (sqlx checksums applied files). Breaking changes ship as expand, then contract, across two releases; see "Upgrades and Compatibility" in `docs/design/rsauth.md`.
 - `auth.users (id uuid primary key)` is the one stable contract applications reference. Never rename, retype, or drop it.
 
 ## Example

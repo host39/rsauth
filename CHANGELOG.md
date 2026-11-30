@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to RustAuth are recorded here. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with tags `vMAJOR.MINOR.PATCH`. The `rustauth` crate and the npm package `@rustauth/contracts` share one version.
+All notable changes to RsAuth are recorded here. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with tags `vMAJOR.MINOR.PATCH`. The `rsauth` crate and the npm package `@rsauth/contracts` share one version.
 
-Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rustauth.md#upgrades-and-compatibility).
+Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rsauth.md#upgrades-and-compatibility).
 
 ## [Unreleased]
 
@@ -11,16 +11,16 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 ### Added
 
 - `AUTH_METHODS` (default `password`): the sign-in methods a server accepts, `password`, `microsoft`, or both. A method that is off gets no service, no routes, and no token checks: its routes answer like unknown paths, and its kind of bearer token is refused before it is read (so while password sign-in is off, no session verifies). `AuthConfig::methods`, `AuthConfig::enabled`, and `AuthConfigBuilder::methods`.
-- Microsoft sign-in: the Entra ID v2.0 access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys; `iss`, `tid`, `aud`, `azp`, `scp`, `exp`, `nbf`, `oid`). Settings: `AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS` (allowed client apps), `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS` (`MicrosoftConfig::builder`, `AuthConfigBuilder::microsoft`). The new crate `rustauth-microsoft` fetches the keys over HTTPS (hyper and rustls on ring, `HTTPS_PROXY` honoured) from the cloud's sign-in host; the facade feature `microsoft` (on by default) holds it, and `rustauth::microsoft` exposes `MicrosoftVerifier`, `HttpsKeys`, and `KeySource`.
+- Microsoft sign-in: the Entra ID v2.0 access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys; `iss`, `tid`, `aud`, `azp`, `scp`, `exp`, `nbf`, `oid`). Settings: `AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS` (allowed client apps), `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS` (`MicrosoftConfig::builder`, `AuthConfigBuilder::microsoft`). The new crate `rsauth-microsoft` fetches the keys over HTTPS (hyper and rustls on ring, `HTTPS_PROXY` honoured) from the cloud's sign-in host; the facade feature `microsoft` (on by default) holds it, and `rsauth::microsoft` exposes `MicrosoftVerifier`, `HttpsKeys`, and `KeySource`.
 - Pending accounts: the first Microsoft sign-in of a person creates an account (role `user`) linked to their tenant and object id, waiting for approval unless `AUTH_MICROSOFT_NEW_ACCOUNTS=active`. The guard answers pending accounts `403 ACCOUNT_PENDING`, except on `GET /auth/me`, `POST /auth/logout`, and routes behind the new `guard().admit_pending()`; `guard().optional()` treats them, and disabled Microsoft accounts, as anonymous. `AuthService::identify` returns pending callers for code that decides itself. `User::pending_since`, `User::is_pending`, `Principal::pending`, `AuthService::approve` (for the application's own decision), `AdminService::approve`, and `POST /admin/users/{id}/approve`.
 - `POST /auth/microsoft/setup`: first-run setup with Microsoft sign-in; with the setup token, the caller becomes the first administrator.
-- One service per sign-in method: `PasswordService` and `MicrosoftService`, reached through `RustAuth::password()`, `RustAuth::microsoft()`, `AuthService::password()`, and `AuthService::microsoft()` (each `None` while the method is off).
-- `RustAuthBuilder::microsoft_keys` (fetch the tenant's keys with the application's own client) and, with the `testing` feature, `RustAuthBuilder::microsoft_verifier` (tests against a real database).
+- One service per sign-in method: `PasswordService` and `MicrosoftService`, reached through `RsAuth::password()`, `RsAuth::microsoft()`, `AuthService::password()`, and `AuthService::microsoft()` (each `None` while the method is off).
+- `RsAuthBuilder::microsoft_keys` (fetch the tenant's keys with the application's own client) and, with the `testing` feature, `RsAuthBuilder::microsoft_verifier` (tests against a real database).
 - Ports for Microsoft sign-in: `IdentityVerifier`, `IdentityRepository` (`Ports::identities`, `Ports::microsoft`), `Identity`, `IdentityKey`, `Provider`, and `UserRepository::administrators`. The `testing` feature adds `FakeVerifier` and `FAKE_TENANT`.
 - `AuthMethod::Microsoft`; error codes `ACCOUNT_PENDING` and `METHOD_DISABLED` (`AuthError::AccountPending`, `AuthError::MethodDisabled`); `BuildError::MethodUnavailable`.
-- Contracts: `SetupStatusResponse.methods` (`SignInMethod`), `UserResponse.pending`, and `MicrosoftSetupRequest`. `@rustauth/contracts` adds `SIGN_IN_METHODS`, `signInMethodSchema`, `microsoftSetupRequestSchema`, `authRoutes.approveUser`, and `authRoutes.microsoftSetup`; its schemas read an older server's setup status as password only and its users as approved.
+- Contracts: `SetupStatusResponse.methods` (`SignInMethod`), `UserResponse.pending`, and `MicrosoftSetupRequest`. `@rsauth/contracts` adds `SIGN_IN_METHODS`, `signInMethodSchema`, `microsoftSetupRequestSchema`, `authRoutes.approveUser`, and `authRoutes.microsoftSetup`; its schemas read an older server's setup status as password only and its users as approved.
 - Storage: `auth.identities` and `auth.users.pending_since` (migration `20261130120000_create_identities`).
-- Logs: `rustauth.microsoft.account-created`, `rustauth.microsoft.token-rejected` (debug, with a reason, never the token), `rustauth.microsoft.keys.fetched`, `rustauth.microsoft.keys.fetch-failed`, `rustauth.setup.claimed`, `rustauth.user.approved`, `rustauth.admin.user-approved`.
+- Logs: `rsauth.microsoft.account-created`, `rsauth.microsoft.token-rejected` (debug, with a reason, never the token), `rsauth.microsoft.keys.fetched`, `rsauth.microsoft.keys.fetch-failed`, `rsauth.setup.claimed`, `rsauth.user.approved`, `rsauth.admin.user-approved`.
 
 ### Changed
 
@@ -31,25 +31,25 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - `AuthService::verify` refuses pending accounts (`ACCOUNT_PENDING`); the guard calls the new `AuthService::identify`. Code that calls `verify` itself keeps refusing callers that may not use the application.
 - Administration revokes sessions only while password sign-in is on; approving an account that is not pending changes nothing.
 - Administration keeps the password operations only while password sign-in is on: `POST /admin/users` and `POST /admin/users/{id}/unlock` are not mounted otherwise, a password reset in `PATCH /admin/users/{id}` fails validation on `password`, and `AdminService::create` and `unlock` fail with `METHOD_DISABLED`.
-- The library now makes one kind of outbound request: `rustauth-microsoft`'s fetch of the tenant's signing keys, only while Microsoft sign-in is on. `make boundaries` keeps HTTP clients out of every other crate.
+- The library now makes one kind of outbound request: `rsauth-microsoft`'s fetch of the tenant's signing keys, only while Microsoft sign-in is on. `make boundaries` keeps HTTP clients out of every other crate.
 
 ### Deprecated
 
-- `AuthService::register`, `login`, `logout`, `change_password`, `sessions`, `revoke`, and `revoke_others`: use the same methods on `RustAuth::password()` (or `AuthService::password()`). They still work while password sign-in is on and fail with `METHOD_DISABLED` otherwise.
+- `AuthService::register`, `login`, `logout`, `change_password`, `sessions`, `revoke`, and `revoke_others`: use the same methods on `RsAuth::password()` (or `AuthService::password()`). They still work while password sign-in is on and fail with `METHOD_DISABLED` otherwise.
 
 ### Upgrade Notes
 
 - Schema: expand only. Adds `auth.identities` and the nullable `auth.users.pending_since`; rolling back to 0.1.0 with `allow_newer_schema(true)` is safe. Version 0.1.0 does not know pending accounts: it shows them as plain accounts, and they cannot sign in there (they have no password). This release may be skipped.
 - Nothing changes for a server that keeps the default `AUTH_METHODS=password`, apart from the Rust API changes below and one build change: the default `microsoft` feature turns on rustls's `ring` provider. An application that also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself must install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or turn the feature off (`default-features = false, features = ["axum", "postgres"]`) if it never uses Microsoft sign-in. Applications whose rustls already uses ring (the RustInit template's sqlx setup) need nothing.
 - Microsoft-linked accounts: delete removes the link, and the person's next token creates a new account. Disable accounts to keep people out.
-- Rust API changes for code that uses these directly (an application that only builds `RustAuth`, mounts its router and guard, and reads `AuthUser` needs none of them):
+- Rust API changes for code that uses these directly (an application that only builds `RsAuth`, mounts its router and guard, and reads `AuthUser` needs none of them):
   - `Principal::session_id` is an `Option<SessionId>` (`None` for Microsoft callers); compare with `Some(id)`. `Principal` gained `method` and `pending`; `Principal::new` is unchanged and `Principal::external` builds a caller without a session.
   - Move password calls from `auth.service()` to `auth.password()` (the old ones are deprecated, see above).
   - `AdminService::new(ports)` became `AdminService::new(ports, &config)`.
   - `SetupStatus` gained `methods`, is `#[non_exhaustive]`, and is no longer `Copy`.
   - Custom storage: `User` gained `pending_since` (set it to `None`), `UserPatch` gained `approve` (clear `pending_since` when set), and `UserRepository::administrators` has a default that counts any account as one, which is right only while no pending accounts exist. Microsoft sign-in also needs an `IdentityRepository` (`Ports::identities`). A custom `TokenIssuer` must issue tokens without `.`, which now marks Microsoft tokens.
   - Code that builds the contract structs by hand (tests, mostly): `UserResponse` gained `pending`, `SetupStatusResponse` gained `methods` and is no longer `Copy`.
-- Web clients: regenerate nothing; `@rustauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
+- Web clients: regenerate nothing; `@rsauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
 - To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#10-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
 - The upgrade harness writes manifest format 2 (with Microsoft-linked accounts) and needs the `testing` feature (`scripts/check-upgrade.sh` passes it); its `check` still reads format 1.
 
@@ -144,7 +144,7 @@ Every table lives in the Postgres schema `auth`, which the migrations create. Th
 
 #### Documentation
 
-- The [design](./docs/design/rustauth.md), the [integration guide](./docs/integration.md), [ADRs](./docs/adr/README.md), and the example server (`examples/server`).
+- The [design](./docs/design/rsauth.md), the [integration guide](./docs/integration.md), [ADRs](./docs/adr/README.md), and the example server (`examples/server`).
 
 ### Upgrade Notes
 
@@ -165,5 +165,5 @@ Every table lives in the Postgres schema `auth`, which the migrations create. Th
 - Schema: expand only. Creates the `auth` schema with the two migrations listed above.
 - Applications that pinned a pre-release `rev`: the auth migrations were only ever added, never edited, so the migrate step brings the schema up to date (it adds `auth.login_failures` when missing). Rust names may have changed before the first tag; the integration guide shows the released ones.
 
-[Unreleased]: https://github.com/host39/lib-rustauth/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/host39/lib-rustauth/releases/tag/v0.1.0
+[Unreleased]: https://github.com/host39/rsauth/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/host39/rsauth/releases/tag/v0.1.0

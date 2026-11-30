@@ -1,0 +1,387 @@
+//! `AuthService` rules: only the enabled sign-in methods are built, each bearer token reaches
+//! only the method that issues its kind, and the code of a method that is off never runs (its
+//! ports are sealed here: any call to them fails the test).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use crate::config::{AuthConfig, MicrosoftConfig};
+use crate::entities::{Identity, IdentityKey, NewUser, Principal, Session, User};
+use crate::error::{AuthError, AuthResult};
+use crate::ports::{
+    IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
+};
+use crate::services::fixture::{PASSWORD, SETUP, client, registration};
+use crate::services::{AdminService, AuthService, NewAccount, UserChanges};
+use crate::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use crate::values::{AuthMethod, Password, Role, SessionId, TokenHash, UserId, Username};
+
+const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+/// Ports of a sign-in method that must stay untouched: every call panics.
+struct Sealed(&'static str);
+
+impl Sealed {
+    fn touched(&self) -> ! {
+        panic!(
+            "the {} port of a disabled sign-in method was called",
+            self.0
+        )
+    }
+}
+
+#[async_trait]
+impl PasswordHasher for Sealed {
+    async fn hash(&self, _password: &Password) -> AuthResult<String> {
+        self.touched()
+    }
+
+    async fn verify(&self, _password: &Password, _hash: &str) -> AuthResult<bool> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for Sealed {
+    async fn verify(&self, _token: &str, _now: DateTime<Utc>) -> AuthResult<Identity> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl IdentityRepository for Sealed {
+    async fn find(&self, _key: &IdentityKey) -> AuthResult<Option<User>> {
+        self.touched()
+    }
+
+    async fn link(
+        &self,
+        _key: &IdentityKey,
+        _user: NewUser,
+        _pending: bool,
+    ) -> AuthResult<(User, bool)> {
+        self.touched()
+    }
+
+    async fn claim(&self, _user: UserId, _at: DateTime<Utc>) -> AuthResult<User> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl SessionRepository for Sealed {
+    async fn insert(&self, _session: &Session) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn find(&self, _hash: &TokenHash) -> AuthResult<Option<(Session, User)>> {
+        self.touched()
+    }
+
+    async fn touch(
+        &self,
+        _id: SessionId,
+        _last_used_at: DateTime<Utc>,
+        _expires_at: DateTime<Utc>,
+    ) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn list(&self, _user: UserId) -> AuthResult<Vec<Session>> {
+        self.touched()
+    }
+
+    async fn delete(&self, _user: UserId, _id: SessionId) -> AuthResult<bool> {
+        self.touched()
+    }
+
+    async fn delete_all(&self, _user: UserId, _except: Option<SessionId>) -> AuthResult<u64> {
+        self.touched()
+    }
+
+    async fn purge_expired(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
+        self.touched()
+    }
+}
+
+fn microsoft() -> MicrosoftConfig {
+    MicrosoftConfig::builder(FAKE_TENANT, CLIENT)
+        .build()
+        .expect("valid")
+}
+
+fn config(methods: &[AuthMethod]) -> AuthConfig {
+    AuthConfig::builder()
+        .methods(methods.to_vec())
+        .microsoft(microsoft())
+        .setup_token(SETUP)
+        .build()
+        .expect("valid config")
+}
+
+/// Fakes for the methods that are on; the password ports (hasher, sessions) are sealed.
+fn microsoft_only(fakes: &Fakes) -> Ports {
+    Ports {
+        hasher: Arc::new(Sealed("password hasher")),
+        sessions: Arc::new(Sealed("session")),
+        ..fakes.ports()
+    }
+}
+
+/// Fakes for password sign-in; the Microsoft ports are sealed.
+fn password_only(fakes: &Fakes) -> Ports {
+    fakes
+        .ports()
+        .microsoft(Arc::new(Sealed("Microsoft verifier")))
+        .identities(Arc::new(Sealed("identity")))
+}
+
+fn alice() -> Identity {
+    FakeVerifier::identity(
+        "oid-alice",
+        Some("alice@example.com"),
+        Some("Alice Example"),
+    )
+}
+
+#[tokio::test]
+async fn builds_only_the_enabled_methods() {
+    let fakes = Fakes::new();
+    let both = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Microsoft]),
+    )
+    .await
+    .expect("starts");
+    assert!(both.password().is_some() && both.microsoft().is_some());
+    let password = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    assert!(password.password().is_some() && password.microsoft().is_none());
+    let microsoft = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
+        .await
+        .expect("starts without hashing anything");
+    assert!(microsoft.password().is_none() && microsoft.microsoft().is_some());
+}
+
+#[tokio::test]
+async fn microsoft_sign_in_needs_its_ports() {
+    let fakes = Fakes::new();
+    let ports = Ports::new(
+        fakes.store.clone(),
+        fakes.store.clone(),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    );
+    let error = AuthService::new(ports, config(&[AuthMethod::Microsoft]))
+        .await
+        .err()
+        .expect("missing ports");
+    assert!(
+        matches!(&error, AuthError::Internal { key, .. } if key == "rsauth.microsoft.ports-missing"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_password_only_web_tokens_are_refused_unread() {
+    let fakes = Fakes::new();
+    let auth = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    for token in ["jwt.alice", "a.b.c", "."] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    // Session tokens still work.
+    let signed = auth
+        .password()
+        .expect("password")
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect("registered");
+    let principal = auth.verify(signed.token.expose()).await.expect("verified");
+    assert_eq!(principal.method, AuthMethod::Password);
+    assert_eq!(principal.session_id, Some(signed.session.id));
+}
+
+#[tokio::test]
+async fn with_microsoft_only_password_code_never_runs() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let config = config(&[AuthMethod::Microsoft]);
+    let auth = AuthService::new(microsoft_only(&fakes), config.clone())
+        .await
+        .expect("starts");
+    let admin = AdminService::new(microsoft_only(&fakes), &config);
+    // Session tokens are refused before any lookup (the sealed session port would panic).
+    for token in ["token-1", "anything-without-a-dot"] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    let principal = auth.identify("jwt.alice").await.expect("verified");
+    assert_eq!(principal.method, AuthMethod::Microsoft);
+    assert_eq!(principal.session_id, None);
+    // The password operations of administration fail before hashing.
+    let root = auth
+        .microsoft()
+        .expect("microsoft")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("first administrator");
+    let actor = Principal::external(
+        root.id,
+        root.username,
+        Role::Administrator,
+        AuthMethod::Microsoft,
+    );
+    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
+    let error = admin.create(&actor, account).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    let reset = Password::new("a brand new password".to_owned()).expect("valid");
+    let error = admin
+        .update(&actor, root.id, UserChanges::new().password(reset))
+        .await
+        .expect_err("disabled");
+    assert!(matches!(&error, AuthError::Validation { field, .. } if field == "password"));
+    let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    // Changes that belong to no method still work.
+    let renamed = admin
+        .update(
+            &actor,
+            root.id,
+            UserChanges::new()
+                .display_name(crate::values::DisplayName::new("Root").expect("valid")),
+        )
+        .await
+        .expect("renamed");
+    assert_eq!(renamed.display_name.as_str(), "Root");
+    assert_eq!(auth.purge().await.expect("nothing to purge"), 0);
+    assert_eq!(fakes.hasher.hashes(), 0);
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn deprecated_password_calls_fail_while_password_is_off() {
+    let fakes = Fakes::new();
+    let auth = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
+        .await
+        .expect("starts");
+    let error = auth
+        .login("alice", PASSWORD.to_owned(), &client())
+        .await
+        .expect_err("disabled");
+    assert!(matches!(
+        error,
+        AuthError::MethodDisabled { method: "password" }
+    ));
+    let error = auth
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+}
+
+#[tokio::test]
+async fn each_token_kind_reaches_its_own_method_when_both_are_on() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Microsoft]),
+    )
+    .await
+    .expect("starts");
+    let signed = auth
+        .password()
+        .expect("password")
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect("registered");
+    assert_eq!(
+        auth.verify(signed.token.expose())
+            .await
+            .expect("session")
+            .method,
+        AuthMethod::Password
+    );
+    assert_eq!(fakes.verifier.calls(), 0);
+    assert_eq!(
+        auth.identify("jwt.alice").await.expect("token").method,
+        AuthMethod::Microsoft
+    );
+    assert_eq!(fakes.verifier.calls(), 1);
+    // A session token that happens to be unknown never reaches the verifier.
+    assert!(auth.verify("token-404").await.is_err());
+    assert_eq!(fakes.verifier.calls(), 1);
+    assert!(auth.verify("").await.is_err());
+}
+
+#[tokio::test]
+async fn setup_status_reports_the_methods_and_active_administrators() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(
+        fakes.ports(),
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Microsoft])
+            .microsoft(microsoft())
+            .registration_open(true)
+            .setup_token(SETUP)
+            .build()
+            .expect("valid"),
+    )
+    .await
+    .expect("starts");
+    let status = auth.setup_status().await.expect("status");
+    assert!(status.needs_setup);
+    assert!(
+        !status.registration_open,
+        "password sign-ups need password sign-in"
+    );
+    assert_eq!(status.methods, [AuthMethod::Microsoft]);
+    // A pending account is no administrator: setup stays open.
+    let principal = auth.identify("jwt.alice").await.expect("verified");
+    assert!(principal.pending);
+    assert!(auth.setup_status().await.expect("status").needs_setup);
+    auth.microsoft()
+        .expect("microsoft")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("claimed");
+    assert!(!auth.setup_status().await.expect("status").needs_setup);
+}
+
+#[tokio::test]
+async fn the_application_approves_pending_accounts() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(fakes.ports(), config(&[AuthMethod::Microsoft]))
+        .await
+        .expect("starts");
+    let pending = auth.identify("jwt.alice").await.expect("verified");
+    assert!(pending.pending);
+    // `verify` is for callers that may use the application: pending ones fail.
+    let error = auth.verify("jwt.alice").await.expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+    let user = auth.approve(pending.user_id).await.expect("approved");
+    assert!(!user.is_pending());
+    assert!(auth.verify("jwt.alice").await.is_ok());
+    assert!(!auth.identify("jwt.alice").await.expect("verified").pending);
+    // Approving again changes nothing; a missing account is not found.
+    assert!(
+        !auth
+            .approve(pending.user_id)
+            .await
+            .expect("approved")
+            .is_pending()
+    );
+    let error = auth.approve(UserId::generate()).await.expect_err("missing");
+    assert_eq!(error.code(), "ENTITY_NOT_FOUND");
+    let me = auth.me(&pending).await.expect("found");
+    assert_eq!(me.username, Username::new("alice").expect("valid"));
+}

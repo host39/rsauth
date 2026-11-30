@@ -61,13 +61,13 @@ jobs:
       postgres:
         image: postgres:18.1
         env:
-          POSTGRES_DB: rustauth
+          POSTGRES_DB: rsauth
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d rustauth"
+          --health-cmd "pg_isready -U postgres -d rsauth"
           --health-interval 2s
           --health-retries 10
     steps:
@@ -113,7 +113,7 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- packages/contracts/ts/generated)"
 
   upgrade:
-    # "Upgrade Testing" in docs/design/rustauth.md: the previous release tag seeds a fresh
+    # "Upgrade Testing" in docs/design/rsauth.md: the previous release tag seeds a fresh
     # database through its own code, then this commit migrates it and checks the sample data,
     # and runs the Postgres test suite on throwaway databases next to it. Before the first tag
     # it tests the harness alone and passes with a notice. See scripts/check-upgrade.sh.
@@ -121,19 +121,19 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
-      # The maintenance database; the check creates `rustauth_upgrade` next to it.
+      # The maintenance database; the check creates `rsauth_upgrade` next to it.
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     services:
       postgres:
         image: postgres:18.1
         env:
-          POSTGRES_DB: rustauth
+          POSTGRES_DB: rsauth
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d rustauth"
+          --health-cmd "pg_isready -U postgres -d rsauth"
           --health-interval 2s
           --health-retries 10
     steps:

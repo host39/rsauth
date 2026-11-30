@@ -6,7 +6,7 @@ Accepted
 
 ## Context
 
-Two properties of RustAuth outweigh most others: it must stop password guessing, and applications must be able to upgrade it without fear. Both are decided once in the library and inherited by every application, so they are recorded together here.
+Two properties of RsAuth outweigh most others: it must stop password guessing, and applications must be able to upgrade it without fear. Both are decided once in the library and inherited by every application, so they are recorded together here.
 
 **Brute-force protection.** Username and password is the only sign-in method in v0.1, so online guessing is the main threat. The forces:
 
@@ -37,7 +37,7 @@ Three layers, all on by default and configurable:
 
 ### Upgrade Policy
 
-1. **Versions.** Semantic version tags; before `1.0` a minor release may break. The `rustauth` crate and `@rustauth/contracts` share one version, and applications pin a tag.
+1. **Versions.** Semantic version tags; before `1.0` a minor release may break. The `rsauth` crate and `@rsauth/contracts` share one version, and applications pin a tag.
 2. **One supported Rust surface.** Only the facade is stable; inner crates may change in any release. Enums that may grow are `#[non_exhaustive]`, configuration and inputs use builders or constructors, and removals go through `#[deprecated]` for at least one minor release.
 3. **Additive HTTP API.** Within a major version, routes, response fields, and error codes are only added and new request fields are optional. Clients handle unknown codes generically and unknown fields and roles leniently.
 4. **The library owns its schema.** Every table is in `auth`, with its own migration history. `auth.users (id uuid primary key)` is the one stable database contract applications may reference. Applications never read or write `auth` tables directly.
@@ -90,7 +90,7 @@ Three layers, all on by default and configurable:
 ## References
 
 - [ADR-001: Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
-- [RustAuth design spec](../design/rustauth.md): "Brute-Force Protection" and "Upgrades and Compatibility"
+- [RsAuth design spec](../design/rsauth.md): "Brute-Force Protection" and "Upgrades and Compatibility"
 - [Changelog](../../CHANGELOG.md): "Upgrade Notes"
 - [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
 - [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)

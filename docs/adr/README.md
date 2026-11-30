@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-This directory captures significant technical decisions for RustAuth. Each ADR records **why** a choice was made, not how it is implemented today. The working spec is [docs/design/rustauth.md](../design/rustauth.md).
+This directory captures significant technical decisions for RsAuth. Each ADR records **why** a choice was made, not how it is implemented today. The working spec is [docs/design/rsauth.md](../design/rsauth.md).
 
 To add a new ADR:
 

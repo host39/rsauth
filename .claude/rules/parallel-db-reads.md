@@ -1,7 +1,7 @@
 ---
 paths:
-  - "crates/rustauth-postgres/**/*.rs"
-  - "crates/rustauth-core/src/services/**/*.rs"
+  - "crates/rsauth-postgres/**/*.rs"
+  - "crates/rsauth-core/src/services/**/*.rs"
 ---
 
 # Claude Rule

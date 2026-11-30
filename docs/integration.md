@@ -1,11 +1,11 @@
 # Integration Guide
 
-How an axum + sqlx + Postgres application adopts RustAuth, step by step: the Rust dependency, the migrate step, the router and guard, error mapping, the database contract, configuration, tests, the web client, and Microsoft sign-in. The design behind each step is in [design/rustauth.md](./design/rustauth.md).
+How an axum + sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the router and guard, error mapping, the database contract, configuration, tests, the web client, and Microsoft sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 Two rules make upgrades cheap:
 
-- Use the `rustauth` facade crate only. The inner crates (`rustauth-core`, `rustauth-axum`, and so on) may change in any release.
-- Keep all rustauth usage in one adapter module of the application. It maps `AuthError` into the application's error type and `AuthUser` into the application's own actor type, so an upgrade touches one module.
+- Use the `rsauth` facade crate only. The inner crates (`rsauth-core`, `rsauth-axum`, and so on) may change in any release.
+- Keep all rsauth usage in one adapter module of the application. It maps `AuthError` into the application's error type and `AuthUser` into the application's own actor type, so an upgrade touches one module.
 
 ## 1. Add the Rust Dependency
 
@@ -14,10 +14,10 @@ Pin a commit with `rev` until the first release tag exists, then a tag. Cargo re
 ```toml
 # Cargo.toml (workspace root)
 [workspace.dependencies]
-rustauth = { git = "https://github.com/host39/lib-rustauth", rev = "<commit>", default-features = false }
+rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>", default-features = false }
 # After the first release: tag = "v0.1.0" instead of rev.
 
-# Same versions as rustauth, so Cargo builds one copy of each.
+# Same versions as rsauth, so Cargo builds one copy of each.
 axum = "0.8.9"
 sqlx = { version = "0.9.1", default-features = false }
 utoipa = "6.0.0"
@@ -28,26 +28,26 @@ Each member enables only the features it needs:
 
 | Feature | Gives | Typical member |
 | --- | --- | --- |
-| `axum` | `RustAuth::router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `request_scope` (turns on `contracts`) | HTTP crate |
-| `postgres` | `RustAuth::builder().pool`, the startup schema check (turns on `migrate` and `crypto`) | HTTP crate |
+| `axum` | `RsAuth::router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `request_scope` (turns on `contracts`) | HTTP crate |
+| `postgres` | `RsAuth::builder().pool`, the startup schema check (turns on `migrate` and `crypto`) | HTTP crate |
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
-| `contracts` | `rustauth::contracts::*`, the request and response DTOs | contracts crate |
-| `crypto` | `rustauth::ports::{Argon2Hasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
-| `testing` | `rustauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
-| `ts` | `ts_rs::TS` on `rustauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
+| `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
+| `crypto` | `rsauth::ports::{Argon2Hasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
+| `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
+| `ts` | `ts_rs::TS` on `rsauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
 
 ```toml
 # apps/api/Cargo.toml
-rustauth = { workspace = true, features = ["axum", "postgres"] }
+rsauth = { workspace = true, features = ["axum", "postgres"] }
 
 [dev-dependencies]
-rustauth = { workspace = true, features = ["axum", "postgres", "testing"] }
+rsauth = { workspace = true, features = ["axum", "postgres", "testing"] }
 
 # packages/database/Cargo.toml: the crate with the migrate step stays free of HTTP crates.
-rustauth = { workspace = true, features = ["migrate"] }
+rsauth = { workspace = true, features = ["migrate"] }
 ```
 
-Depend on the facade with the `migrate` feature there, not on `rustauth-postgres`: the inner crates may change in any release. Dependency rules of the application (for example a boundaries check that keeps the database crate free of HTTP crates) should allow `rustauth` in that crate.
+Depend on the facade with the `migrate` feature there, not on `rsauth-postgres`: the inner crates may change in any release. Dependency rules of the application (for example a boundaries check that keeps the database crate free of HTTP crates) should allow `rsauth` in that crate.
 
 The library turns on no sqlx TLS backend: the application builds the `PgPool` and picks one, for example `features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"]` on its own `sqlx` line. `cargo tree -d` should list no second copy of `axum`, `sqlx`, or `utoipa`; if it does, align the application's versions with the library's `Cargo.toml`.
 
@@ -58,13 +58,13 @@ The library owns the Postgres schema `auth` and tracks its migrations in `auth._
 ```rust
 /// The migrate step: the `auth` schema first, then the application's own migrations.
 async fn migrate(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    rustauth::migrate(pool).await?;
+    rsauth::migrate(pool).await?;
     sqlx::migrate!().run(pool).await?;
     Ok(())
 }
 ```
 
-- `rustauth::migrate` is safe on every start and from several processes at once: applied migrations are skipped, and a Postgres advisory lock serializes the runs. Auth migrations from a newer release (after a rollback, or while an older instance restarts during a rolling deploy) are left alone; `build()` decides whether to start against them (below).
+- `rsauth::migrate` is safe on every start and from several processes at once: applied migrations are skipped, and a Postgres advisory lock serializes the runs. Auth migrations from a newer release (after a rollback, or while an older instance restarts during a rolling deploy) are left alone; `build()` decides whether to start against them (below).
 - `sqlx migrate run` (sqlx-cli) only knows the application's migrations. Use a migrate binary or startup code like the function above, also in deploy scripts and containers.
 - Database tests use the same order. With `#[sqlx::test]`, turn off the automatic migrations and call the function:
 
@@ -77,7 +77,7 @@ async fn widgets_follow_their_owner(pool: PgPool) {
 }
 ```
 
-- `RustAuth::build()` checks the schema at startup. Pending auth migrations fail it with "Auth schema is out of date: run migrations". Auth migrations the library does not know (the database is newer, for example after rolling the application back) fail it with "Auth schema is newer than this version of rustauth" unless the builder has `allow_newer_schema(true)`, which is safe only across releases whose changelog says they only added to the schema.
+- `RsAuth::build()` checks the schema at startup. Pending auth migrations fail it with "Auth schema is out of date: run migrations". Auth migrations the library does not know (the database is newer, for example after rolling the application back) fail it with "Auth schema is newer than this version of rsauth" unless the builder has `allow_newer_schema(true)`, which is safe only across releases whose changelog says they only added to the schema.
 - The pool can be the application's own (same database, separate schema, foreign keys possible) or a pool to another database (no foreign keys across databases).
 
 ## 3. Reference `auth.users` From Your Tables
@@ -103,7 +103,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 
 ## 4. Configure
 
-`AuthConfig::parse(&env)` reads these variables from a `HashMap` of the environment; blank values count as unset. One `ConfigError` (`rustauth.config.invalid AUTH_...`) names every invalid variable, so startup fails with the whole list.
+`AuthConfig::parse(&env)` reads these variables from a `HashMap` of the environment; blank values count as unset. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable, so startup fails with the whole list.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
 - The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#10-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`.
-- While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rustauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
+- While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
 - Behind a reverse proxy, list the proxy in `AUTH_TRUSTED_PROXIES`, or every client shares the proxy's address in the per-IP limits.
 - Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
 - Document the `AUTH_*` variables with the application's own environment variables.
@@ -128,13 +128,13 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 ## 5. Build and Mount
 
 ```rust
-use rustauth::{AuthConfig, Role, RustAuth};
+use rsauth::{AuthConfig, Role, RsAuth};
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 let env: HashMap<String, String> = std::env::vars().collect();
-let auth = RustAuth::builder()
+let auth = RsAuth::builder()
     .pool(pool.clone())
     .config(AuthConfig::parse(&env)?)
     .build() // checks the `auth` schema, wires the crypto and Postgres adapters
@@ -155,16 +155,16 @@ let app = router.with_state(AppState { pool });
 axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 ```
 
-- `auth.router::<S>()` works with any application state `S`: the auth routes carry their own state. Their schemas are named `rustauth.*`, their operation ids `rustauth_*`, and their tags `rustauth.auth` and `rustauth.admin` (`rustauth::AUTH_TAG`, `rustauth::ADMIN_TAG`), so they join the application's OpenAPI document without collisions. The signed-in routes use the `bearerAuth` security scheme (`rustauth::SECURITY_SCHEME`); list it on the application's guarded routes too: `security(("bearerAuth" = []))`.
-- `build()` needs a reachable database: it checks the `auth` schema (and counts accounts when no setup token is configured) once, without retrying. An application that starts with a lazy pool while Postgres may be down (for example to report itself not ready instead of exiting) builds `RustAuth` once the database answers, retrying with a backoff, and mounts the auth routes after that; or it fails startup and lets the orchestrator restart it.
+- `auth.router::<S>()` works with any application state `S`: the auth routes carry their own state. Their schemas are named `rsauth.*`, their operation ids `rsauth_*`, and their tags `rsauth.auth` and `rsauth.admin` (`rsauth::AUTH_TAG`, `rsauth::ADMIN_TAG`), so they join the application's OpenAPI document without collisions. The signed-in routes use the `bearerAuth` security scheme (`rsauth::SECURITY_SCHEME`); list it on the application's guarded routes too: `security(("bearerAuth" = []))`.
+- `build()` needs a reachable database: it checks the `auth` schema (and counts accounts when no setup token is configured) once, without retrying. An application that starts with a lazy pool while Postgres may be down (for example to report itself not ready instead of exiting) builds `RsAuth` once the database answers, retrying with a backoff, and mounts the auth routes after that; or it fails startup and lets the orchestrator restart it.
 - `auth.guard()` loads the session and user on every request, so a disabled account or a revoked session loses access at once. `auth.guard().optional()` also lets anonymous requests through, for routes that read the caller with `OptionalAuthUser`.
-- Without `into_make_service_with_connect_info`, per-IP limits are off and `rustauth.client.peer-unknown` is logged once.
-- Error bodies echo the `X-Request-Id` request header as `requestId`, and `rustauth.http.*` logs carry it as `request_id`. An application middleware that generates ids for requests without one must write the id into that request header (not only into a request extension or its own task-local) and run outside the auth router and the guard, for example as the outermost layer.
+- Without `into_make_service_with_connect_info`, per-IP limits are off and `rsauth.client.peer-unknown` is logged once.
+- Error bodies echo the `X-Request-Id` request header as `requestId`, and `rsauth.http.*` logs carry it as `request_id`. An application middleware that generates ids for requests without one must write the id into that request header (not only into a request extension or its own task-local) and run outside the auth router and the guard, for example as the outermost layer.
 - A web app on another origin needs CORS that allows the `Authorization` and `Content-Type` request headers. Bodies of `429` responses repeat `Retry-After` as `details.retryAfterSecs`, so the header need not be exposed.
 - Delete expired sessions, and the sign-in failure records of usernames without an account that no longer count, now and then with `auth.service().purge()`:
 
 ```rust
-fn purge_hourly(auth: &RustAuth) {
+fn purge_hourly(auth: &RsAuth) {
     let service = auth.service().clone();
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -182,20 +182,20 @@ fn purge_hourly(auth: &RustAuth) {
 
 Services and `AuthUser::require` fail with `AuthError`. It is `#[non_exhaustive]`: match with a wildcard arm and fall back on `error.code()`.
 
-The simplest mapping wraps `HttpError`, which answers like the auth routes (status, error body, `Retry-After`, `WWW-Authenticate: Bearer`, and the `rustauth.http.*` log line). Its body echoes the request id as `requestId` in handlers behind `auth.guard()`; for application routes without a guard, add `.layer(axum::middleware::from_fn(rustauth::request_scope))` (see the request id note in step 5):
+The simplest mapping wraps `HttpError`, which answers like the auth routes (status, error body, `Retry-After`, `WWW-Authenticate: Bearer`, and the `rsauth.http.*` log line). Its body echoes the request id as `requestId` in handlers behind `auth.guard()`; for application routes without a guard, add `.layer(axum::middleware::from_fn(rsauth::request_scope))` (see the request id note in step 5):
 
 ```rust
-//! The application's rustauth adapter module.
+//! The application's rsauth adapter module.
 
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use rustauth::{AuthError, AuthUser, HttpError, Role};
+use rsauth::{AuthError, AuthUser, HttpError, Role};
 use uuid::Uuid;
 
 pub enum AppError {
-    /// A rustauth failure, answered exactly like the auth routes answer it.
+    /// A rsauth failure, answered exactly like the auth routes answer it.
     Auth(HttpError),
     Database(sqlx::Error),
 }
@@ -224,7 +224,7 @@ An application with its own error body takes the status and body from `HttpError
 ```rust
 use std::error::Error as _;
 
-use rustauth::contracts::ErrorResponse;
+use rsauth::contracts::ErrorResponse;
 
 impl From<AuthError> for ApiError {
     fn from(error: AuthError) -> Self {
@@ -243,7 +243,7 @@ impl From<AuthError> for ApiError {
 
 `AuthUser` derefs to `Principal`: `user_id` (`UserId`, `.as_uuid()` for the raw `Uuid`), `username`, `role`, `session_id`, and `assurance`. It is rebuilt from the database on every request. `user.require(Role::Manager)?` answers `403` below a role.
 
-The adapter module turns it into the application's own actor type, so handlers and services never name rustauth types:
+The adapter module turns it into the application's own actor type, so handlers and services never name rsauth types:
 
 ```rust
 /// The application's own view of the caller.
@@ -271,36 +271,36 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 }
 ```
 
-`AuthUser`, `OptionalAuthUser`, and therefore `Caller` answer `500` and log `rustauth.guard.missing` on a route without a guard in front, so a wiring mistake shows at once instead of exposing the route.
+`AuthUser`, `OptionalAuthUser`, and therefore `Caller` answer `500` and log `rsauth.guard.missing` on a route without a guard in front, so a wiring mistake shows at once instead of exposing the route.
 
 ## 8. Test the Application
 
 The `testing` feature builds the real router and guard on in-memory fakes, so route tests need no database:
 
 ```rust
-use rustauth::testing::Fakes;
+use rsauth::testing::Fakes;
 
 let config = AuthConfig::builder().setup_token("a-long-enough-setup-token").build()?;
-let auth = RustAuth::builder().ports(Fakes::new().ports()).config(config).build().await?;
+let auth = RsAuth::builder().ports(Fakes::new().ports()).config(config).build().await?;
 // Register the first account through POST /api/auth/register with that setup token, then send
 // its token as `Authorization: Bearer <token>` to the guarded routes.
 ```
 
 Handler tests that skip the guard insert a caller directly: `request.extensions_mut().insert(AuthUser::new(Principal::new(user_id, username, Role::Manager, session_id)))`. `Principal` and `Ports` are built with their constructors (`Principal::new`, `Ports::new`), never struct literals, so fields added later do not break the application.
 
-The fakes hash and issue tokens insecurely on purpose: never use them outside tests. Tests that touch the application's tables use `#[sqlx::test(migrations = false)]` and the migrate function from step 2, then build `RustAuth` on the test pool.
+The fakes hash and issue tokens insecurely on purpose: never use them outside tests. Tests that touch the application's tables use `#[sqlx::test(migrations = false)]` and the migrate function from step 2, then build `RsAuth` on the test pool.
 
 ## 9. Use the Web Client Package
 
-`@rustauth/contracts` holds the TypeScript types generated from the Rust DTOs, Zod schemas that `satisfies` them, route paths, error codes, and small helpers. Install it from the same commit or tag as the Rust crate:
+`@rsauth/contracts` holds the TypeScript types generated from the Rust DTOs, Zod schemas that `satisfies` them, route paths, error codes, and small helpers. Install it from the same commit or tag as the Rust crate:
 
 ```sh
-pnpm add "@rustauth/contracts@github:host39/lib-rustauth#<commit-or-tag>&path:packages/contracts"
+pnpm add "@rsauth/contracts@github:host39/rsauth#<commit-or-tag>&path:packages/contracts"
 ```
 
 ```json
 "dependencies": {
-  "@rustauth/contracts": "github:host39/lib-rustauth#<commit-or-tag>&path:packages/contracts",
+  "@rsauth/contracts": "github:host39/rsauth#<commit-or-tag>&path:packages/contracts",
   "zod": "^4.6.7"
 }
 ```
@@ -320,7 +320,7 @@ import { defineConfig } from "@rsbuild/core";
 
 export default defineConfig({
   source: {
-    include: [/[\\/]node_modules[\\/]@rustauth[\\/]contracts[\\/]/],
+    include: [/[\\/]node_modules[\\/]@rsauth[\\/]contracts[\\/]/],
   },
 });
 ```
@@ -334,7 +334,7 @@ An application with its own contracts package can re-export the auth types and s
 The routes are relative to where the application mounts the auth router, `/api` in these examples. A small client parses every success body with the matching schema and turns failures into an error that carries the server's body:
 
 ```ts
-import { type ErrorResponse, errorResponseSchema } from "@rustauth/contracts";
+import { type ErrorResponse, errorResponseSchema } from "@rsauth/contracts";
 import type { z } from "zod";
 
 const API = "/api";
@@ -386,7 +386,7 @@ import {
   setupStatusBodySchema,
   signInBodySchema,
   type UserResponse,
-} from "@rustauth/contracts";
+} from "@rsauth/contracts";
 import { z } from "zod";
 
 let token: string | null = null;
@@ -443,7 +443,7 @@ The token is a bearer credential: whoever holds it acts as the user until it exp
 
 ## 10. Microsoft Sign-In
 
-With `microsoft` in `AUTH_METHODS`, the web app signs people in with Microsoft Entra ID (for example with MSAL) and sends the Microsoft access token for the API as `Authorization: Bearer` on every request. The guard checks the token each time; there is no sign-in route and no RustAuth session for these callers. Password sign-in can stay on beside it or be turned off (`AUTH_METHODS=microsoft`), in which case none of its routes exist and session tokens are refused without a lookup.
+With `microsoft` in `AUTH_METHODS`, the web app signs people in with Microsoft Entra ID (for example with MSAL) and sends the Microsoft access token for the API as `Authorization: Bearer` on every request. The guard checks the token each time; there is no sign-in route and no RsAuth session for these callers. Password sign-in can stay on beside it or be turned off (`AUTH_METHODS=microsoft`), in which case none of its routes exist and session tokens are refused without a lookup.
 
 ### Register the Application in Entra ID
 
@@ -452,7 +452,7 @@ One single-tenant app registration serves both the web app and the API:
 1. **App registrations, New registration**: accounts in this organizational directory only. Note the Application (client) id and the Directory (tenant) id.
 2. **Authentication**: add a **Single-page application** redirect URI for each web origin. Leave implicit grant (access and ID tokens) off; MSAL uses the authorization code flow with PKCE.
 3. **Expose an API**: Application ID URI `api://<client-id>`, and a scope `access_as_user` (or another name, then set `AUTH_MICROSOFT_SCOPE`).
-4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RustAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
+4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RsAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
 5. **Token configuration** (optional): add the `email` optional claim if `preferred_username` does not hold an address in your tenant. The username of a new account comes from the email's local part, the display name from `name`.
 6. To limit who may sign in, turn on **Assignment required** on the enterprise application and assign users or groups. Everyone else gets no token for the API.
 7. Set the scope's **Who can consent** to admins only, so other apps cannot get tokens for the API on a user's consent alone, and list the apps you expect in `AUTH_MICROSOFT_CLIENTS`.
@@ -469,7 +469,7 @@ One single-tenant app registration serves both the web app and the API:
 | `AUTH_MICROSOFT_SCOPE` | `access_as_user` | The scope every token must list in `scp` |
 | `AUTH_MICROSOFT_NEW_ACCOUNTS` | `pending` | `pending`: a first sign-in creates an account that waits for approval; `active`: it can use the application at once |
 
-The server fetches the tenant's signing keys from the cloud's sign-in host on the first Microsoft token and refreshes them daily, so it needs outbound HTTPS to that host. It honours `HTTPS_PROXY` and `NO_PROXY` (an `http://` proxy) and the platform's root certificates (or `SSL_CERT_FILE`). If the application must fetch the keys with its own client, pass a `rustauth::microsoft::KeySource` to `RustAuth::builder().microsoft_keys(...)`.
+The server fetches the tenant's signing keys from the cloud's sign-in host on the first Microsoft token and refreshes them daily, so it needs outbound HTTPS to that host. It honours `HTTPS_PROXY` and `NO_PROXY` (an `http://` proxy) and the platform's root certificates (or `SSL_CERT_FILE`). If the application must fetch the keys with its own client, pass a `rsauth::microsoft::KeySource` to `RsAuth::builder().microsoft_keys(...)`.
 
 The facade feature `microsoft` (on by default) holds the verifier. A crate that only runs migrations with `default-features = false, features = ["migrate"]` does not compile it. The feature turns on rustls's `ring` provider; if the application also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself (for TLS termination, say), install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or rustls cannot choose. An application that never uses Microsoft sign-in can turn the feature off (`default-features = false, features = ["axum", "postgres"]`).
 
@@ -477,7 +477,7 @@ The facade feature `microsoft` (on by default) holds the verifier. A crate that 
 
 ```ts
 import { PublicClientApplication } from "@azure/msal-browser";
-import { authRoutes, setupStatusBodySchema, userBodySchema } from "@rustauth/contracts";
+import { authRoutes, setupStatusBodySchema, userBodySchema } from "@rsauth/contracts";
 
 const msal = new PublicClientApplication({
   auth: {
@@ -542,8 +542,8 @@ While no active administrator exists, `GET /auth/setup` answers `needsSetup: tru
 The `testing` feature has `FakeVerifier`, which accepts tokens a test registers (give them a `.`, like real ones):
 
 ```rust,ignore
-use rustauth::testing::{FAKE_TENANT, FakeVerifier, Fakes};
-use rustauth::{AuthConfig, AuthMethod, MicrosoftConfig, RustAuth};
+use rsauth::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use rsauth::{AuthConfig, AuthMethod, MicrosoftConfig, RsAuth};
 
 let fakes = Fakes::new();
 fakes.verifier.accept("jwt.jane", FakeVerifier::identity("oid-jane", Some("jane@example.com"), None));
@@ -551,27 +551,27 @@ let config = AuthConfig::builder()
     .methods(vec![AuthMethod::Microsoft])
     .microsoft(MicrosoftConfig::builder(FAKE_TENANT, "<any client GUID>").build()?)
     .build()?;
-let auth = RustAuth::builder().ports(fakes.ports()).config(config).build().await?;
+let auth = RsAuth::builder().ports(fakes.ports()).config(config).build().await?;
 // Requests with `Authorization: Bearer jwt.jane` now sign in as jane.
 ```
 
-Against a real database, pass a verifier of your own to `RustAuth::builder().pool(pool).microsoft_verifier(...)`, available with the `testing` feature (enable it in `[dev-dependencies]` only), so production builds cannot skip signature checks this way.
+Against a real database, pass a verifier of your own to `RsAuth::builder().pool(pool).microsoft_verifier(...)`, available with the `testing` feature (enable it in `[dev-dependencies]` only), so production builds cannot skip signature checks this way.
 
 ## 11. Upgrade
 
-1. Bump the `rev` or `tag` of `rustauth` in `Cargo.toml` and of `@rustauth/contracts` in `package.json` together, in one commit.
+1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
 3. Run the migrate step: new auth migrations apply automatically. Breaking schema changes ship as expand, then contract, across two releases, so a rolling deploy keeps working; the changelog says when a release must not be skipped.
 4. Run the full test suite, including the database tests.
 
 ## Checklist
 
-- [ ] `rustauth` from git, pinned by `rev` or `tag`, with only the needed features; one copy of `axum`, `sqlx`, and `utoipa` in `cargo tree -d`.
-- [ ] Migrate step runs `rustauth::migrate` before the application's migrations, in deployments and in database tests.
+- [ ] `rsauth` from git, pinned by `rev` or `tag`, with only the needed features; one copy of `axum`, `sqlx`, and `utoipa` in `cargo tree -d`.
+- [ ] Migrate step runs `rsauth::migrate` before the application's migrations, in deployments and in database tests.
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
 - [ ] `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and `AuthUser` into the application's own types.
 - [ ] Expired sessions and stale failure records purged periodically (`auth.service().purge()`).
-- [ ] Web app installs `@rustauth/contracts` at the same ref, compiles its sources, and parses responses with its schemas.
+- [ ] Web app installs `@rsauth/contracts` at the same ref, compiles its sources, and parses responses with its schemas.

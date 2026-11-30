@@ -1,6 +1,6 @@
 [package]
 name = "example-server"
-description = "Minimal axum application that uses RustAuth through the facade crate."
+description = "Minimal axum application that uses RsAuth through the facade crate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 axum = { workspace = true }
-rustauth = { workspace = true }
+rsauth = { workspace = true }
 serde = { workspace = true }
 # The application owns the pool, so it picks the TLS backend (rustls with ring, like the template).
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
@@ -23,7 +23,7 @@ utoipa-axum = { workspace = true }
 [dev-dependencies]
 http-body-util = { workspace = true }
 # The facade's in-memory fakes, so the tests need no database.
-rustauth = { workspace = true, features = ["testing"] }
+rsauth = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 

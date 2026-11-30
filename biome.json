@@ -44,8 +44,8 @@
           "level": "error",
           "options": {
             "paths": {
-              "./*": "Use #<alias>/* subpath imports (package.json imports) for internal imports or @rustauth/* for cross-package imports.",
-              "../*": "Use #<alias>/* subpath imports (package.json imports) for internal imports or @rustauth/* for cross-package imports."
+              "./*": "Use #<alias>/* subpath imports (package.json imports) for internal imports or @rsauth/* for cross-package imports.",
+              "../*": "Use #<alias>/* subpath imports (package.json imports) for internal imports or @rsauth/* for cross-package imports."
             }
           }
         }

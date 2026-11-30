@@ -1,16 +1,16 @@
 # Structured Logging Keys
 
-Operational logs use stable dot-notation keys so operators can filter on the message and correlate requests with `request_id` (the `X-Request-Id` header). Applications see these logs in their own output, so every library key starts with `rustauth.`.
+Operational logs use stable dot-notation keys so operators can filter on the message and correlate requests with `request_id` (the `X-Request-Id` header). Applications see these logs in their own output, so every library key starts with `rsauth.`.
 
 ## Keys
 
-Use `rustauth.area.outcome` as the message:
+Use `rsauth.area.outcome` as the message:
 
 - Lowercase segments separated by **dots**
-- Multi-word segments use **kebab-case** (`rustauth.setup.token-issued`)
+- Multi-word segments use **kebab-case** (`rsauth.setup.token-issued`)
 - No underscores in keys
 - IDs, client IPs, counts, and errors go in **fields**, never in the key
-- **Bounded detail** may follow the key after a space in error messages (`rustauth.config.invalid AUTH_SESSION_TTL_DAYS`)
+- **Bounded detail** may follow the key after a space in error messages (`rsauth.config.invalid AUTH_SESSION_TTL_DAYS`)
 
 ## Rust
 
@@ -18,8 +18,8 @@ Log through the `tracing` macros. The message string is the key; context is stru
 
 ```rust
 // GOOD
-tracing::warn!(user_id = %user_id, ip = ?client.ip, count, "rustauth.login.failed");
-tracing::info!(user_id = %user_id, until = %locked_until, "rustauth.login.locked");
+tracing::warn!(user_id = %user_id, ip = ?client.ip, count, "rsauth.login.failed");
+tracing::info!(user_id = %user_id, until = %locked_until, "rsauth.login.locked");
 
 // BAD
 tracing::warn!("Login failed for {username}");
@@ -32,18 +32,18 @@ The library crates depend on `tracing` only, never on `tracing-subscriber`: the 
 
 ## Never Log Secrets
 
-Passwords, session tokens, token hashes, password hashes, and the setup token never appear in logs or error messages. The one exception is the generated setup token, which is logged once at startup (`rustauth.setup.token-issued`) so the operator can create the first account. Value objects that hold secrets redact themselves in `Debug`.
+Passwords, session tokens, token hashes, password hashes, and the setup token never appear in logs or error messages. The one exception is the generated setup token, which is logged once at startup (`rsauth.setup.token-issued`) so the operator can create the first account. Value objects that hold secrets redact themselves in `Debug`.
 
 ## Infrastructure Errors
 
 Persistence, config, and integration failures carry the same dotted keys and surface as `500` responses with a generic body:
 
 ```rust
-AuthError::internal("rustauth.users.insert.failed", error)
+AuthError::internal("rsauth.users.insert.failed", error)
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("rustauth.config.invalid {0}")]
+    #[error("rsauth.config.invalid {0}")]
     Invalid(&'static str),
 }
 ```

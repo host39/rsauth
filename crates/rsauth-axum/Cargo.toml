@@ -1,0 +1,36 @@
+[package]
+name = "rsauth-axum"
+description = "RsAuth HTTP adapter for axum: router, guard layer, extractors, and error mapping."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+rsauth-contracts = { workspace = true }
+rsauth-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# `task_local!` carries the request id from the router's layer to the error responses.
+tokio = { workspace = true, features = ["rt"] }
+# The `Layer` and `Service` traits for the guard.
+tower = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+utoipa-axum = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+http-body-util = { workspace = true }
+rsauth-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }
+# Captures log lines in tests.
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[lints]
+workspace = true

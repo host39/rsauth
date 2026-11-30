@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Installs @rustauth/contracts into a scratch application the way applications install it (a pnpm
+# Installs @rsauth/contracts into a scratch application the way applications install it (a pnpm
 # git dependency with `&path:packages/contracts`), then type-checks a consumer file under the
 # strict compiler options web apps enable. Catches a package.json that ships or resolves the
 # sources wrongly (`files`, `exports`, the `#generated/*` imports, the zod peer).
 #
 # It installs the committed HEAD of this repository through `git+file://`, which uses the same
-# git fetcher as `github:host39/lib-rustauth#<ref>&path:packages/contracts`. Commit first.
+# git fetcher as `github:host39/rsauth#<ref>&path:packages/contracts`. Commit first.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,7 +27,7 @@ cat >"$scratch/package.json" <<EOF
   "private": true,
   "type": "module",
   "dependencies": {
-    "@rustauth/contracts": "git+file://$root#$commit&path:packages/contracts",
+    "@rsauth/contracts": "git+file://$root#$commit&path:packages/contracts",
     "zod": "$zod"
   }
 }
@@ -72,7 +72,7 @@ import {
   USER_ROLES,
   type UserRole,
   userListBodySchema,
-} from "@rustauth/contracts";
+} from "@rsauth/contracts";
 
 export async function signIn(base: string, username: string, password: string) {
   const response = await fetch(`${base}${authRoutes.login}`, {
@@ -97,7 +97,7 @@ EOF
 
 cd "$scratch"
 pnpm install --silent
-test -f node_modules/@rustauth/contracts/ts/index.ts
-test ! -e node_modules/@rustauth/contracts/test
+test -f node_modules/@rsauth/contracts/ts/index.ts
+test ! -e node_modules/@rsauth/contracts/test
 "$tsc" -p tsconfig.json
-echo "check-package: @rustauth/contracts at $commit installs from git and type-checks (zod $zod)"
+echo "check-package: @rsauth/contracts at $commit installs from git and type-checks (zod $zod)"
