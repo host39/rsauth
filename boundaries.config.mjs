@@ -79,13 +79,7 @@ export default {
       comment:
         "examples/server shows the supported integration: the rsauth facade, never the inner crates",
       from: "example-server",
-      to: [
-        "rsauth-axum",
-        "rsauth-contracts",
-        "rsauth-core",
-        "rsauth-crypto",
-        "rsauth-postgres",
-      ],
+      to: ["rsauth-axum", "rsauth-contracts", "rsauth-core", "rsauth-crypto", "rsauth-postgres"],
     },
     ...LIBRARY_CRATES.map((from) => ({
       name: "no-outbound-http",
