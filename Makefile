@@ -54,6 +54,8 @@ type-check:
 
 test:
 	cargo test --workspace
+	@# Alone, without the features other members turn on: the facade as non-axum applications get it.
+	cargo test -p rsauth
 	pnpm test
 
 test-db:
@@ -65,6 +67,7 @@ test-upgrade:
 
 boundaries:
 	node scripts/boundaries.mjs
+	bash scripts/check-defaults.sh
 
 contracts:
 	rm -rf $(CONTRACTS_TS)

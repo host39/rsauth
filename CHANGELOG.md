@@ -40,6 +40,8 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - **Breaking: renamed from RustAuth to RsAuth.** Crates `rsauth`, `rsauth-core`, `rsauth-crypto`, `rsauth-postgres`, `rsauth-contracts`, and `rsauth-axum`; facade types `RsAuth` and `RsAuthBuilder`; the npm package `@rsauth/contracts`; log and error keys `rsauth.*` (for example `rsauth.setup.token-issued`, `rsauth.login.locked`); OpenAPI schema names `rsauth.*`, operation ids `rsauth_*`, and tags `rsauth.auth` and `rsauth.admin`; the upgrade harness variables `RSAUTH_UPGRADE_*`.
 - **Breaking: the default features are `postgres` only.** The axum adapter (routes, guard, extractors, `HttpError`) is the opt-in `axum` feature.
 - **Breaking: `client_ip` takes the `X-Forwarded-For` values as strings** instead of an axum `HeaderMap`, and is available without the `axum` feature.
+- `rsauth.client.peer-unknown` is now logged by the core, once per process, the first time a per-IP limit (`RateLimiter::check`, the sign-in failure limit) meets a request without a client address, so applications without axum see it too. The axum adapter no longer logs it separately.
+- `make boundaries` and CI check that the facade's default features pull in no HTTP or OpenAPI crate, and CI tests the facade with its default features alone.
 - Unchanged: the `auth` schema and its migrations, the `AUTH_*` variables, the routes, JSON fields, and error codes, and the advisory lock that serializes registration and the last-administrator guard (it keeps the key it had).
 
 ### Deprecated
@@ -66,7 +68,7 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 
 - Names in the 0.1.0 entry below are the ones that release shipped with.
 
-1. Cargo: replace `rustauth = { git = "https://github.com/host39/lib-rustauth", ... }` with `rsauth = { git = "https://github.com/host39/rsauth", tag = "<this release>" }`, keeping `default-features = false` and each member's features. A member that relied on the default features and uses the routes, guard, or extractors adds `features = ["axum", "postgres"]`.
+1. Cargo: replace `rustauth = { git = "https://github.com/host39/lib-rustauth", ... }` with `rsauth = { git = "https://github.com/host39/rsauth", tag = "<this release>" }`, keeping `default-features = false` and each member's features. A member that relied on the default features and uses anything of the axum adapter (`router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `JsonBody`, `QueryParams`, `request_scope`, `REQUEST_ID_HEADER`, `AUTH_TAG`, `ADMIN_TAG`, `SECURITY_SCHEME`) adds `features = ["axum", "postgres"]`; one that uses only `rsauth::contracts` adds `features = ["contracts", "postgres"]`.
 2. Rust: `rustauth::` becomes `rsauth::`, `RustAuth` becomes `RsAuth`, and `RustAuthBuilder` becomes `RsAuthBuilder`. A call `client_ip(peer, &headers, proxies)` becomes `client_ip(peer, headers.get_all("x-forwarded-for").iter().filter_map(|value| value.to_str().ok()), proxies)`.
 3. Web: install `@rsauth/contracts` from `github:host39/rsauth#<this release>&path:packages/contracts` in place of `@rustauth/contracts`, and rename it in imports, re-exports, and bundler `source.include` patterns.
 4. Operations: log filters, alerts, and runbooks on `rustauth.*` keys move to `rsauth.*`. The generated setup token is now logged as `rsauth.setup.token-issued`.

@@ -1,6 +1,6 @@
 # RsAuth Design
 
-Status: draft v2 (2026-11-30). Working spec for `v0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)).
+Status: draft v2 (2026-11-30). Working spec for `0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)), the rename, and functions first ([ADR-004](../adr/004-functions-first.md)).
 
 ## Goal
 
@@ -64,7 +64,7 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 
 | Crate | Must not depend on |
 | --- | --- |
-| `rsauth-core` | `axum`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, any other rsauth crate |
+| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, any other rsauth crate |
 | `rsauth-crypto` | `axum`, `sqlx`, `rsauth-postgres`, `rsauth-axum` |
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
 | `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
@@ -264,7 +264,7 @@ Applications that have their own error type map `AuthError` with a `From` impl i
 
 What any HTTP framework needs from a request, as functions on plain strings and addresses in the core (re-exported by the facade), so no application rewrites security-relevant parsing:
 
-- `bearer(authorization)` reads the token of an `Authorization` header value `Bearer <token>`: scheme in any letter case, at most 512 characters, no whitespace inside; anything else is `None`. The caller passes the token to `AuthService::verify`, which rebuilds the `Principal` from the database.
+- `bearer(authorization)` reads the token of an `Authorization` header value `Bearer <token>`: scheme in any letter case, at most 16 KiB, no whitespace inside; anything else is `None`. The caller passes the token to `AuthService::verify`, which rebuilds the `Principal` from the database.
 - `client_ip(peer, forwarded_for, trusted_proxies)` resolves the client address: the peer address of the connection, or, when the peer is a trusted proxy, the nearest `X-Forwarded-For` hop that is not one (see Client IP under [HTTP](#http-rsauth-axum)). The result feeds `ClientInfo::new` and `RateLimiter::check`.
 - The public operations (`setup_status`, `register`, `login`) are rate limited per client IP by `RateLimiter::check` (`auth.limiter()`), which the caller runs first; the axum adapter does this in a layer over the public routes.
 
@@ -460,7 +460,7 @@ The library is developed and released on its own schedule. New features (for exa
 ### Versions and Releases
 
 - Semantic version tags `vMAJOR.MINOR.PATCH`. Before 1.0, a minor bump may break; every break is listed in [`CHANGELOG.md`](../../CHANGELOG.md) under "Upgrade Notes" with the exact steps.
-- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "v0.1.0" }` (a `rev` is fine before the first tag). The npm package `@rsauth/contracts` carries the same version.
+- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "v0.2.0" }` (a `rev` is fine before the tag; `v0.1.0` shipped as the package `rustauth`). The npm package `@rsauth/contracts` carries the same version.
 - The facade crate `rsauth` is the only supported Rust surface. The inner crates may change in any release.
 
 ### Schema Ownership

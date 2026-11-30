@@ -47,3 +47,15 @@ pub(crate) async fn advisory_lock(conn: &mut PgConnection, key: &'static str) ->
 pub(crate) fn count(value: i64) -> u64 {
     u64::try_from(value).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every release must take the same lock, or old and new instances race during a rolling
+    /// deploy. The value is `rustauth` in ASCII, the library's name before v0.2.
+    #[test]
+    fn the_lock_key_never_changes() {
+        assert_eq!(LOCK_KEY, 0x7275_7374_6175_7468);
+    }
+}

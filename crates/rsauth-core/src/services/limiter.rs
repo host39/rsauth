@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 
 use crate::error::{AuthError, AuthResult};
 use crate::ports::Clock;
+use crate::request::unknown_client;
 use crate::services::shared::{MAX_ENTRIES, ip_key, lock};
 
 /// One client's bucket: `tokens` as of `updated`.
@@ -44,9 +45,10 @@ impl RateLimiter {
     }
 
     /// Takes one token for `ip`, or fails with `RateLimited` and the wait until the next one.
-    /// Requests without a known IP are not limited.
+    /// Requests without a known IP are not limited (logged once as `rsauth.client.peer-unknown`).
     pub fn check(&self, ip: Option<IpAddr>) -> AuthResult<()> {
         let Some(ip) = ip else {
+            unknown_client();
             return Ok(());
         };
         let now = self.clock.now();

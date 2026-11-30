@@ -3,7 +3,6 @@
 //! from the right), plus the `User-Agent`. Per-IP limits key on the result.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap, HeaderName};
@@ -11,15 +10,12 @@ use rsauth_core::{ClientInfo, IpRange, client_ip};
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
-/// Whether the missing `ConnectInfo` warning was logged already (once per process).
-static WARNED: AtomicBool = AtomicBool::new(false);
-
 /// Where a request came from: [`client_ip`] for the peer in `ConnectInfo<SocketAddr>` and every
 /// `X-Forwarded-For` header in order, and the `User-Agent` header.
 ///
 /// The peer is known only when the server runs with
 /// `into_make_service_with_connect_info::<SocketAddr>()`. Without it per-IP limits are off, which
-/// is logged once (`rsauth.client.peer-unknown`).
+/// the core logs once (`rsauth.client.peer-unknown`) when a limit is checked.
 pub fn client_info(
     extensions: &Extensions,
     headers: &HeaderMap,
@@ -28,9 +24,6 @@ pub fn client_info(
     let peer = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip());
-    if peer.is_none() && !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("rsauth.client.peer-unknown");
-    }
     let forwarded = headers
         .get_all(FORWARDED_FOR)
         .iter()

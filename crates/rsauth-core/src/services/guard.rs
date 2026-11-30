@@ -26,6 +26,7 @@ use crate::config::AuthConfig;
 use crate::entities::{Lockout, Reservation, Subject};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, UserRepository};
+use crate::request::unknown_client;
 use crate::services::shared::{MAX_ENTRIES, ip_key, lock, seconds_until};
 use crate::values::ClientInfo;
 
@@ -87,9 +88,10 @@ impl LoginGuard {
 
     /// Counts an attempt against its client IP, or refuses it (`RateLimited`) when the window
     /// already holds the per-IP limit of failures, finished or running. Clients without a known
-    /// IP are not limited here.
+    /// IP are not limited here (logged once as `rsauth.client.peer-unknown`).
     pub fn admit(&self, client: &ClientInfo) -> AuthResult<Slot<'_>> {
         let Some(ip) = client.ip() else {
+            unknown_client();
             return Ok(Slot {
                 guard: self,
                 counted: None,
