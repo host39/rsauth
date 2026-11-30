@@ -13,3 +13,4 @@ To add a new ADR:
 - [001 - Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
 - [002 - Brute-Force Protection and Upgrade Policy](./002-lockout-and-upgrades.md)
 - [003 - Sign-In Methods Chosen at Startup, and Microsoft Sign-In](./003-sign-in-methods.md)
+- [004 - Functions First, Axum Opt-In, and the Name RsAuth](./004-functions-first.md)

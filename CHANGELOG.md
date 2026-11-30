@@ -6,6 +6,8 @@ Before `1.0`, a minor release may break. Every release lists its breaking change
 
 ## [Unreleased]
 
+The library is renamed to RsAuth (repository `host39/rsauth`, formerly `host39/lib-rustauth`) and is now functions first: the services and request helpers work on any framework, and the axum adapter is opt-in. The reasons are in [ADR-004](./docs/adr/004-functions-first.md).
+
 Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-003](./docs/adr/003-sign-in-methods.md).
 
 ### Added
@@ -21,6 +23,9 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - Contracts: `SetupStatusResponse.methods` (`SignInMethod`), `UserResponse.pending`, and `MicrosoftSetupRequest`. `@rsauth/contracts` adds `SIGN_IN_METHODS`, `signInMethodSchema`, `microsoftSetupRequestSchema`, `authRoutes.approveUser`, and `authRoutes.microsoftSetup`; its schemas read an older server's setup status as password only and its users as approved.
 - Storage: `auth.identities` and `auth.users.pending_since` (migration `20261130120000_create_identities`).
 - Logs: `rsauth.microsoft.account-created`, `rsauth.microsoft.token-rejected` (debug, with a reason, never the token), `rsauth.microsoft.keys.fetched`, `rsauth.microsoft.keys.fetch-failed`, `rsauth.setup.claimed`, `rsauth.user.approved`, `rsauth.admin.user-approved`.
+- `rsauth::bearer(authorization)` reads the token of an `Authorization` header value, and `rsauth::client_ip(peer, forwarded_for, trusted_proxies)` resolves the client address behind trusted proxies. Both take plain strings and addresses, so applications on any framework (or none) read requests the way the axum adapter does, which now uses them too.
+- `AuthError::status()` gives the HTTP status code as a number, and `AuthError::public_message()` the message safe to show clients (`AuthError::INTERNAL_MESSAGE` for server errors, whose key and source belong in the log).
+- The README and the integration guide lead with using the services without a framework.
 
 ### Changed
 
@@ -32,6 +37,10 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - Administration revokes sessions only while password sign-in is on; approving an account that is not pending changes nothing.
 - Administration keeps the password operations only while password sign-in is on: `POST /admin/users` and `POST /admin/users/{id}/unlock` are not mounted otherwise, a password reset in `PATCH /admin/users/{id}` fails validation on `password`, and `AdminService::create` and `unlock` fail with `METHOD_DISABLED`.
 - The library now makes one kind of outbound request: `rsauth-microsoft`'s fetch of the tenant's signing keys, only while Microsoft sign-in is on. `make boundaries` keeps HTTP clients out of every other crate.
+- **Breaking: renamed from RustAuth to RsAuth.** Crates `rsauth`, `rsauth-core`, `rsauth-crypto`, `rsauth-postgres`, `rsauth-contracts`, and `rsauth-axum`; facade types `RsAuth` and `RsAuthBuilder`; the npm package `@rsauth/contracts`; log and error keys `rsauth.*` (for example `rsauth.setup.token-issued`, `rsauth.login.locked`); OpenAPI schema names `rsauth.*`, operation ids `rsauth_*`, and tags `rsauth.auth` and `rsauth.admin`; the upgrade harness variables `RSAUTH_UPGRADE_*`.
+- **Breaking: the default features are `postgres` only.** The axum adapter (routes, guard, extractors, `HttpError`) is the opt-in `axum` feature.
+- **Breaking: `client_ip` takes the `X-Forwarded-For` values as strings** instead of an axum `HeaderMap`, and is available without the `axum` feature.
+- Unchanged: the `auth` schema and its migrations, the `AUTH_*` variables, the routes, JSON fields, and error codes, and the advisory lock that serializes registration and the last-administrator guard (it keeps the key it had).
 
 ### Deprecated
 
@@ -40,7 +49,7 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 ### Upgrade Notes
 
 - Schema: expand only. Adds `auth.identities` and the nullable `auth.users.pending_since`; rolling back to 0.1.0 with `allow_newer_schema(true)` is safe. Version 0.1.0 does not know pending accounts: it shows them as plain accounts, and they cannot sign in there (they have no password). This release may be skipped.
-- Nothing changes for a server that keeps the default `AUTH_METHODS=password`, apart from the Rust API changes below and one build change: the default `microsoft` feature turns on rustls's `ring` provider. An application that also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself must install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or turn the feature off (`default-features = false, features = ["axum", "postgres"]`) if it never uses Microsoft sign-in. Applications whose rustls already uses ring (the RustInit template's sqlx setup) need nothing.
+- Nothing changes for a server that keeps the default `AUTH_METHODS=password`, apart from the Rust API changes below and one build change for applications that turn on the opt-in `microsoft` feature: it turns on rustls's `ring` provider. An application that also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself must install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or turn the feature off (`default-features = false, features = ["axum", "postgres"]`) if it never uses Microsoft sign-in. Applications whose rustls already uses ring (the RustInit template's sqlx setup) need nothing.
 - Microsoft-linked accounts: delete removes the link, and the person's next token creates a new account. Disable accounts to keep people out.
 - Rust API changes for code that uses these directly (an application that only builds `RsAuth`, mounts its router and guard, and reads `AuthUser` needs none of them):
   - `Principal::session_id` is an `Option<SessionId>` (`None` for Microsoft callers); compare with `Some(id)`. `Principal` gained `method` and `pending`; `Principal::new` is unchanged and `Principal::external` builds a caller without a session.
@@ -50,8 +59,18 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
   - Custom storage: `User` gained `pending_since` (set it to `None`), `UserPatch` gained `approve` (clear `pending_since` when set), and `UserRepository::administrators` has a default that counts any account as one, which is right only while no pending accounts exist. Microsoft sign-in also needs an `IdentityRepository` (`Ports::identities`). A custom `TokenIssuer` must issue tokens without `.`, which now marks Microsoft tokens.
   - Code that builds the contract structs by hand (tests, mostly): `UserResponse` gained `pending`, `SetupStatusResponse` gained `methods` and is no longer `Copy`.
 - Web clients: regenerate nothing; `@rsauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
-- To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#10-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
+- To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#11-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
 - The upgrade harness writes manifest format 2 (with Microsoft-linked accounts) and needs the `testing` feature (`scripts/check-upgrade.sh` passes it); its `check` still reads format 1.
+
+#### Renamed From RustAuth
+
+- Names in the 0.1.0 entry below are the ones that release shipped with.
+
+1. Cargo: replace `rustauth = { git = "https://github.com/host39/lib-rustauth", ... }` with `rsauth = { git = "https://github.com/host39/rsauth", tag = "<this release>" }`, keeping `default-features = false` and each member's features. A member that relied on the default features and uses the routes, guard, or extractors adds `features = ["axum", "postgres"]`.
+2. Rust: `rustauth::` becomes `rsauth::`, `RustAuth` becomes `RsAuth`, and `RustAuthBuilder` becomes `RsAuthBuilder`. A call `client_ip(peer, &headers, proxies)` becomes `client_ip(peer, headers.get_all("x-forwarded-for").iter().filter_map(|value| value.to_str().ok()), proxies)`.
+3. Web: install `@rsauth/contracts` from `github:host39/rsauth#<this release>&path:packages/contracts` in place of `@rustauth/contracts`, and rename it in imports, re-exports, and bundler `source.include` patterns.
+4. Operations: log filters, alerts, and runbooks on `rustauth.*` keys move to `rsauth.*`. The generated setup token is now logged as `rsauth.setup.token-issued`.
+5. API documentation and generated clients: OpenAPI schema names, operation ids, and tags change from `rustauth` to `rsauth`. Paths, bodies, and error codes do not, so clients that only call the routes need no change.
 
 ## [0.1.0] - 2026-11-27
 

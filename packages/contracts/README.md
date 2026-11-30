@@ -1,6 +1,6 @@
 # @rsauth/contracts
 
-TypeScript types and Zod schemas for the RsAuth HTTP API. The types are generated from the Rust DTOs in `crates/rsauth-contracts` (`make contracts`), and every schema `satisfies` its generated type.
+TypeScript types and Zod schemas for the RsAuth HTTP API, as the routes of its axum adapter serve it (an application with its own endpoints can reuse the types and schemas). The types are generated from the Rust DTOs in `crates/rsauth-contracts` (`make contracts`), and every schema `satisfies` its generated type.
 
 ## Install
 
