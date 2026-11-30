@@ -1,10 +1,10 @@
-# RustAuth
+# RsAuth
 
-Reusable authentication and authorization for Rust applications built on axum, sqlx, and Postgres. An application adds the `rustauth` crate, runs its migrations, mounts its router, and puts its guard in front of protected routes. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
+Reusable authentication and authorization for Rust applications built on axum, sqlx, and Postgres. An application adds the `rsauth` crate, runs its migrations, mounts its router, and puts its guard in front of protected routes. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
 
 ## Status
 
-**v0.1 in progress.** The domain, Postgres storage, crypto, HTTP routes, guard, the `rustauth` facade, the `@rustauth/contracts` TypeScript package, and the [integration guide](./docs/integration.md) are in place and tested (unit tests with in-memory fakes, route tests, end-to-end tests against Postgres, Zod tests on captured responses, and a scratch application that installs the package from git). Still to come before `v0.1.0`: the first release tag. Until then, pin a `rev`. What each release adds and how to upgrade to it: [CHANGELOG.md](./CHANGELOG.md).
+**v0.1 in progress.** The domain, Postgres storage, crypto, HTTP routes, guard, the `rsauth` facade, the `@rsauth/contracts` TypeScript package, and the [integration guide](./docs/integration.md) are in place and tested (unit tests with in-memory fakes, route tests, end-to-end tests against Postgres, Zod tests on captured responses, and a scratch application that installs the package from git). Still to come before `v0.1.0`: the first release tag. Until then, pin a `rev`. What each release adds and how to upgrade to it: [CHANGELOG.md](./CHANGELOG.md).
 
 ## What v0.1 Covers
 
@@ -25,17 +25,17 @@ The [integration guide](./docs/integration.md) walks through every step: depende
 
 ```toml
 [dependencies]
-rustauth = { git = "https://github.com/host39/lib-rustauth", rev = "<commit>" } # tag = "v0.1.0" once released
+rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>" } # tag = "v0.1.0" once released
 ```
 
-Run the auth migrations before your own, build the library from your pool and configuration, merge its routes into your `OpenApiRouter`, and guard your own routes (this example is compiled as a test of the `rustauth` crate, so it stays in step with the API):
+Run the auth migrations before your own, build the library from your pool and configuration, merge its routes into your `OpenApiRouter`, and guard your own routes (this example is compiled as a test of the `rsauth` crate, so it stays in step with the API):
 
 ```rust
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use axum::http::StatusCode;
-use rustauth::{AuthConfig, AuthUser, HttpError, Role, RustAuth};
+use rsauth::{AuthConfig, AuthUser, HttpError, Role, RsAuth};
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -48,10 +48,10 @@ struct ApiDoc;
 
 async fn serve(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     // In your migrate step: the `auth` schema first, then your own migrations.
-    rustauth::migrate(&pool).await?;
+    rsauth::migrate(&pool).await?;
 
     let env: HashMap<String, String> = std::env::vars().collect();
-    let auth = RustAuth::builder()
+    let auth = RsAuth::builder()
         .pool(pool.clone())
         .config(AuthConfig::parse(&env)?) // or AuthConfig::builder()
         .build() // checks the `auth` schema, wires the crypto and Postgres adapters
@@ -78,26 +78,26 @@ async fn delete_widget(user: AuthUser) -> Result<StatusCode, HttpError> {
 }
 ```
 
-- `auth.router::<S>()` works with any application state `S`; the auth routes carry their own. Schemas are named `rustauth.*`, operation ids `rustauth_*`, tags `rustauth.auth` and `rustauth.admin`, and signed-in routes use the `bearerAuth` security scheme, which your guarded routes can list too.
+- `auth.router::<S>()` works with any application state `S`; the auth routes carry their own. Schemas are named `rsauth.*`, operation ids `rsauth_*`, tags `rsauth.auth` and `rsauth.admin`, and signed-in routes use the `bearerAuth` security scheme, which your guarded routes can list too.
 - `auth.guard()` loads the session and user on every request, so a disabled user or revoked session loses access at once. `auth.guard().require(Role::Manager)` answers `403` below a role, and `auth.guard().optional()` also lets anonymous requests through (read the caller with `OptionalAuthUser`).
-- `AuthUser` used on a route without a guard answers `500` and logs `rustauth.guard.missing`, so a wiring mistake shows at once.
+- `AuthUser` used on a route without a guard answers `500` and logs `rsauth.guard.missing`, so a wiring mistake shows at once.
 - `build()` refuses to start when `auth` migrations are pending ("Auth schema is out of date: run migrations") or when the database is newer than the library (unless `allow_newer_schema(true)`).
-- While no account exists and no `AUTH_SETUP_TOKEN` is set, `build()` logs a generated setup token once (`rustauth.setup.token-issued`). Set `AUTH_SETUP_TOKEN` when several instances run.
+- While no account exists and no `AUTH_SETUP_TOKEN` is set, `build()` logs a generated setup token once (`rsauth.setup.token-issued`). Set `AUTH_SETUP_TOKEN` when several instances run.
 - `auth.service()` and `auth.admin()` are the core services, for calls from your own code (for example `auth.service().purge()` to delete expired sessions and stale sign-in failure records).
 
-Your own tables may reference `auth.users (id)`, for example `user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE`. Keep all rustauth usage in one adapter module of your application, which maps `AuthError` into your error type and `AuthUser` into your own actor type; an upgrade then touches one module.
+Your own tables may reference `auth.users (id)`, for example `user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE`. Keep all rsauth usage in one adapter module of your application, which maps `AuthError` into your error type and `AuthUser` into your own actor type; an upgrade then touches one module.
 
-For tests without a database, enable the `testing` feature and build on the in-memory fakes: `RustAuth::builder().ports(rustauth::testing::Fakes::new().ports())`.
+For tests without a database, enable the `testing` feature and build on the in-memory fakes: `RsAuth::builder().ports(rsauth::testing::Fakes::new().ports())`.
 
-Web apps install `@rustauth/contracts` (generated TypeScript types, Zod schemas, route paths, error codes) from this repository at the same ref, and compile its TypeScript sources with their bundler:
+Web apps install `@rsauth/contracts` (generated TypeScript types, Zod schemas, route paths, error codes) from this repository at the same ref, and compile its TypeScript sources with their bundler:
 
 ```sh
-pnpm add "@rustauth/contracts@github:host39/lib-rustauth#<commit-or-tag>&path:packages/contracts"
+pnpm add "@rsauth/contracts@github:host39/rsauth#<commit-or-tag>&path:packages/contracts"
 ```
 
 ## HTTP API
 
-Relative to where you mount the router (for example `/api`). Full request and response shapes are in the OpenAPI document and the [design](./docs/design/rustauth.md#http-rustauth-axum).
+Relative to where you mount the router (for example `/api`). Full request and response shapes are in the OpenAPI document and the [design](./docs/design/rsauth.md#http-rsauth-axum).
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
@@ -118,18 +118,18 @@ Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...]
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rustauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
 
 ## Example Server
 
-[`examples/server`](./examples/server/src/main.rs) is a small axum application that uses the facade the way an application should: it reads `DATABASE_URL` and the `AUTH_*` variables, runs `rustauth::migrate`, builds `RustAuth`, mounts the auth routes and a guarded `GET /api/widgets` under `/api`, serves the merged OpenAPI document at `/api/openapi.json`, and listens with `ConnectInfo` on `EXAMPLE_ADDR` (default `127.0.0.1:3100`).
+[`examples/server`](./examples/server/src/main.rs) is a small axum application that uses the facade the way an application should: it reads `DATABASE_URL` and the `AUTH_*` variables, runs `rsauth::migrate`, builds `RsAuth`, mounts the auth routes and a guarded `GET /api/widgets` under `/api`, serves the merged OpenAPI document at `/api/openapi.json`, and listens with `ConnectInfo` on `EXAMPLE_ADDR` (default `127.0.0.1:3100`).
 
 ```sh
 pnpm db:start   # local Postgres on port 5433 (or point EXAMPLE_DATABASE_URL elsewhere)
 make example    # DATABASE_URL=$(EXAMPLE_DATABASE_URL) cargo run -p example-server
 ```
 
-On first start it logs `rustauth.setup.token-issued setup_token="..."`. Then:
+On first start it logs `rsauth.setup.token-issued setup_token="..."`. Then:
 
 ```sh
 API=http://127.0.0.1:3100/api
@@ -145,15 +145,15 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rustauth` | Facade: the only supported Rust surface; features `axum`, `postgres`, `testing`, `ts` |
-| `crates/rustauth-core` | Domain: value objects, entities, ports, services, `AuthError` |
-| `crates/rustauth-crypto` | Argon2id hasher and session token issuer |
-| `crates/rustauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
-| `crates/rustauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |
-| `crates/rustauth-axum` | Router, guard layer, extractors, HTTP error mapping |
-| `packages/contracts` | npm package `@rustauth/contracts`, installed from git |
+| `crates/rsauth` | Facade: the only supported Rust surface; features `axum`, `postgres`, `testing`, `ts` |
+| `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError` |
+| `crates/rsauth-crypto` | Argon2id hasher and session token issuer |
+| `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
+| `crates/rsauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |
+| `crates/rsauth-axum` | Router, guard layer, extractors, HTTP error mapping |
+| `packages/contracts` | npm package `@rsauth/contracts`, installed from git |
 | `examples/server` | Minimal axum application that uses the facade |
-| `docs` | [Design](./docs/design/rustauth.md), [integration guide](./docs/integration.md), and [ADRs](./docs/adr/README.md) |
+| `docs` | [Design](./docs/design/rsauth.md), [integration guide](./docs/integration.md), and [ADRs](./docs/adr/README.md) |
 
 ## Development
 
@@ -166,7 +166,7 @@ pnpm db:start        # local Postgres 18 on port 5433
 make test-db         # tests that need Postgres, one throwaway database each (DATABASE_URL overrides)
 make test-upgrade    # seed with the previous release tag, then migrate and test with this code
 make contracts       # regenerate TypeScript bindings after changing a contract
-make package         # install @rustauth/contracts from git (HEAD) into a scratch app and type-check it
+make package         # install @rsauth/contracts from git (HEAD) into a scratch app and type-check it
 ```
 
 `make help` lists every target. [AGENTS.md](./AGENTS.md) holds the project rules for people and coding assistants.

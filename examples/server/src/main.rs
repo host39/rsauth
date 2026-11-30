@@ -1,9 +1,9 @@
-//! Minimal axum application that uses RustAuth through the `rustauth` facade, the way an
+//! Minimal axum application that uses RsAuth through the `rsauth` facade, the way an
 //! application integrates it:
 //!
 //! 1. Reads `DATABASE_URL` and the `AUTH_*` variables (`AuthConfig::parse`).
-//! 2. Runs `rustauth::migrate` (an application would run its own migrations right after).
-//! 3. Builds `RustAuth` on the pool, which checks the `auth` schema.
+//! 2. Runs `rsauth::migrate` (an application would run its own migrations right after).
+//! 3. Builds `RsAuth` on the pool, which checks the `auth` schema.
 //! 4. Mounts the auth routes and a guarded `GET /api/widgets` under `/api`, merged into one
 //!    OpenAPI document served at `/api/openapi.json`.
 //! 5. Serves with `ConnectInfo`, so per-IP limits see the client address.
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use rustauth::{AuthConfig, AuthUser, RustAuth};
+use rsauth::{AuthConfig, AuthUser, RsAuth};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -47,15 +47,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(database_url)
         .await?;
     // The `auth` schema first; an application's own migrations would follow here.
-    rustauth::migrate(&pool).await?;
-    let auth = RustAuth::builder()
+    rsauth::migrate(&pool).await?;
+    let auth = RsAuth::builder()
         .pool(pool.clone())
         .config(config)
         .build()
         .await?;
 
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(%addr, version = rustauth::VERSION, "example.server.listening");
+    tracing::info!(%addr, version = rsauth::VERSION, "example.server.listening");
     axum::serve(
         listener,
         app(&auth).into_make_service_with_connect_info::<SocketAddr>(),
@@ -73,10 +73,7 @@ struct AppState {
 }
 
 #[derive(OpenApi)]
-#[openapi(info(
-    title = "example-server",
-    description = "RustAuth example application."
-))]
+#[openapi(info(title = "example-server", description = "RsAuth example application."))]
 struct ApiDoc;
 
 /// The widgets the caller may see.
@@ -88,7 +85,7 @@ struct WidgetsResponse {
 }
 
 /// The application's routes and the auth routes under `/api`, plus `/health`.
-fn app(auth: &RustAuth) -> Router {
+fn app(auth: &RsAuth) -> Router {
     let widgets = OpenApiRouter::new()
         .routes(routes!(list_widgets))
         .layer(auth.guard());
@@ -146,7 +143,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
-    use rustauth::testing::Fakes;
+    use rsauth::testing::Fakes;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -157,7 +154,7 @@ mod tests {
             .setup_token(SETUP)
             .build()
             .expect("valid config");
-        let auth = RustAuth::builder()
+        let auth = RsAuth::builder()
             .ports(Fakes::new().ports())
             .config(config)
             .build()

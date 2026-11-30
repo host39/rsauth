@@ -8,7 +8,7 @@ CONTRACTS_TS := packages/contracts/ts/generated
 # runs the example server against its own database. Override either on the command line or in the
 # environment; the defaults match docker-compose.yml (`pnpm db:start`).
 DATABASE_URL ?= postgres://postgres:postgres@localhost:5433/postgres
-EXAMPLE_DATABASE_URL ?= postgres://postgres:postgres@localhost:5433/rustauth
+EXAMPLE_DATABASE_URL ?= postgres://postgres:postgres@localhost:5433/rsauth
 
 help:
 	@echo "Targets:"
@@ -22,7 +22,7 @@ help:
 	@echo "  test-upgrade Seed with the previous release tag, then migrate and test with this code"
 	@echo "  boundaries  Enforce crate dependency rules"
 	@echo "  contracts   Regenerate TypeScript bindings from the Rust contracts"
-	@echo "  package     Install @rustauth/contracts from git (HEAD) into a scratch app and type-check it"
+	@echo "  package     Install @rsauth/contracts from git (HEAD) into a scratch app and type-check it"
 	@echo "  check       format + lint + type-check + test + boundaries"
 	@echo "  ci          check without writes, plus contract drift and the package check"
 	@echo "  example     Run the example server (uses EXAMPLE_DATABASE_URL)"
@@ -59,7 +59,7 @@ test:
 test-db:
 	DATABASE_URL=$(DATABASE_URL) cargo test --workspace --all-features -- --ignored
 
-# Needs Postgres and the git tags; recreates the database `rustauth_upgrade` on that server.
+# Needs Postgres and the git tags; recreates the database `rsauth_upgrade` on that server.
 test-upgrade:
 	DATABASE_URL=$(DATABASE_URL) bash scripts/check-upgrade.sh
 
@@ -68,7 +68,7 @@ boundaries:
 
 contracts:
 	rm -rf $(CONTRACTS_TS)
-	cargo test -q -p rustauth-contracts --features ts export_bindings
+	cargo test -q -p rsauth-contracts --features ts export_bindings
 
 package:
 	bash scripts/check-package.sh

@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to RustAuth are recorded here. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with tags `vMAJOR.MINOR.PATCH`. The `rustauth` crate and the npm package `@rustauth/contracts` share one version.
+All notable changes to RsAuth are recorded here. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with tags `vMAJOR.MINOR.PATCH`. The `rsauth` crate and the npm package `@rsauth/contracts` share one version.
 
-Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rustauth.md#upgrades-and-compatibility).
+Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rsauth.md#upgrades-and-compatibility).
 
 ## [Unreleased]
 
@@ -99,7 +99,7 @@ Every table lives in the Postgres schema `auth`, which the migrations create. Th
 
 #### Documentation
 
-- The [design](./docs/design/rustauth.md), the [integration guide](./docs/integration.md), [ADRs](./docs/adr/README.md), and the example server (`examples/server`).
+- The [design](./docs/design/rsauth.md), the [integration guide](./docs/integration.md), [ADRs](./docs/adr/README.md), and the example server (`examples/server`).
 
 ### Upgrade Notes
 
@@ -116,9 +116,9 @@ Every table lives in the Postgres schema `auth`, which the migrations create. Th
 
 #### This Release
 
-- First release; there is no earlier release to upgrade from. Pin `rustauth = { git = "https://github.com/host39/lib-rustauth", tag = "v0.1.0" }` and `@rustauth/contracts` at `#v0.1.0`, and follow the [integration guide](./docs/integration.md).
+- First release; there is no earlier release to upgrade from. Pin `rustauth = { git = "https://github.com/host39/rsauth", tag = "v0.1.0" }` and `@rustauth/contracts` at `#v0.1.0`, and follow the [integration guide](./docs/integration.md).
 - Schema: expand only. Creates the `auth` schema with the two migrations listed above.
 - Applications that pinned a pre-release `rev`: the auth migrations were only ever added, never edited, so the migrate step brings the schema up to date (it adds `auth.login_failures` when missing). Rust names may have changed before the first tag; the integration guide shows the released ones.
 
-[Unreleased]: https://github.com/host39/lib-rustauth/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/host39/lib-rustauth/releases/tag/v0.1.0
+[Unreleased]: https://github.com/host39/rsauth/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/host39/rsauth/releases/tag/v0.1.0

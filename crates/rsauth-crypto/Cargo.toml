@@ -1,0 +1,24 @@
+[package]
+name = "rsauth-crypto"
+description = "RsAuth crypto adapters: Argon2id password hasher and session token issuer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+rsauth-core = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

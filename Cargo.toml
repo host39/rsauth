@@ -8,16 +8,16 @@ edition = "2024"
 rust-version = "1.94"
 publish = false
 license = "MIT"
-repository = "https://github.com/host39/lib-rustauth"
+repository = "https://github.com/host39/rsauth"
 
 [workspace.dependencies]
 # Internal crates
-rustauth = { path = "crates/rustauth" }
-rustauth-axum = { path = "crates/rustauth-axum" }
-rustauth-contracts = { path = "crates/rustauth-contracts" }
-rustauth-core = { path = "crates/rustauth-core" }
-rustauth-crypto = { path = "crates/rustauth-crypto" }
-rustauth-postgres = { path = "crates/rustauth-postgres" }
+rsauth = { path = "crates/rsauth" }
+rsauth-axum = { path = "crates/rsauth-axum" }
+rsauth-contracts = { path = "crates/rsauth-contracts" }
+rsauth-core = { path = "crates/rsauth-core" }
+rsauth-crypto = { path = "crates/rsauth-crypto" }
+rsauth-postgres = { path = "crates/rsauth-postgres" }
 
 # External crates. Versions match the RustInit template so applications compile one copy of each.
 # Lines carry no features (or only the ones every user needs): each crate enables what it uses, so

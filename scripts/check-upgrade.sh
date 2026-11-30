@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The upgrade check ("Upgrade Testing" in docs/design/rustauth.md; the CI `upgrade` job and
+# The upgrade check ("Upgrade Testing" in docs/design/rsauth.md; the CI `upgrade` job and
 # `make test-upgrade`). It plays an application that upgrades from the previous release tag to
 # the current code:
 #
 # 1. Checks out the previous release tag into a temporary git worktree and runs its upgrade
-#    harness (`cargo run -p rustauth --example upgrade -- seed`): a fresh database, that
+#    harness (`cargo run -p rsauth --example upgrade -- seed`): a fresh database, that
 #    release's migrations, and sample data written through that release's code.
 # 2. Runs the current harness (`-- check`): the current migrate step on that database, then the
 #    sample accounts, sessions, lockouts, and application rows through the current code.
@@ -17,10 +17,16 @@
 # current code as well, so the harness the first tag ships is known to work, and passes with a
 # notice.
 #
+# Releases before v0.2 were named rustauth: their harness is the package `rustauth`, reads
+# RUSTAUTH_UPGRADE_* variables, and seeds only a database whose name starts with
+# `rustauth_upgrade`. The check picks the package and the database name to match the seeding
+# release and sets both sets of variables.
+#
 # DATABASE_URL names the server's maintenance database, as for `make test-db`. The upgrade
-# database `rustauth_upgrade` (RUSTAUTH_UPGRADE_DATABASE_URL overrides it) is dropped and
-# recreated next to it, and left in place afterwards for inspection. Needs the full git history
-# with tags (in CI, actions/checkout with `fetch-depth: 0`).
+# database `rsauth_upgrade` (`rustauth_upgrade` when the seeding release predates v0.2;
+# RSAUTH_UPGRADE_DATABASE_URL overrides it) is dropped and recreated next to it, and left in
+# place afterwards for inspection. Needs the full git history with tags (in CI,
+# actions/checkout with `fetch-depth: 0`).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,13 +35,12 @@ cd "$root"
 database_url="${DATABASE_URL:-postgres://postgres:postgres@localhost:5433/postgres}"
 base="${database_url%%\?*}"
 query="${database_url#"$base"}"
-export RUSTAUTH_UPGRADE_DATABASE_URL="${RUSTAUTH_UPGRADE_DATABASE_URL:-${base%/*}/rustauth_upgrade$query}"
 # Both releases build into one target directory, so the dependencies they share compile once.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 
 scratch="$(mktemp -d)"
 previous_dir="$scratch/previous"
-export RUSTAUTH_UPGRADE_MANIFEST="$scratch/manifest.json"
+export RSAUTH_UPGRADE_MANIFEST="$scratch/manifest.json"
 cleanup() {
   if [ -d "$previous_dir" ]; then
     git -C "$root" worktree remove --force "$previous_dir" || true
@@ -76,10 +81,19 @@ else
   seed_dir="$root"
 fi
 
+if [ -d "$seed_dir/crates/rsauth" ]; then
+  seed_package=rsauth
+else
+  seed_package=rustauth
+fi
+export RSAUTH_UPGRADE_DATABASE_URL="${RSAUTH_UPGRADE_DATABASE_URL:-${base%/*}/${seed_package}_upgrade$query}"
+export RUSTAUTH_UPGRADE_DATABASE_URL="$RSAUTH_UPGRADE_DATABASE_URL"
+export RUSTAUTH_UPGRADE_MANIFEST="$RSAUTH_UPGRADE_MANIFEST"
+
 # Run from the release's own directory, so its rust-toolchain.toml and Cargo.lock apply.
-(cd "$seed_dir" && cargo run --locked -p rustauth --example upgrade -- seed)
-cargo run --locked -p rustauth --example upgrade -- check
-make test-db DATABASE_URL="$RUSTAUTH_UPGRADE_DATABASE_URL"
+(cd "$seed_dir" && cargo run --locked -p "$seed_package" --example upgrade -- seed)
+cargo run --locked -p rsauth --example upgrade -- check
+make test-db DATABASE_URL="$RSAUTH_UPGRADE_DATABASE_URL"
 
 if [ -n "$previous" ]; then
   echo "check-upgrade: $previous upgrades cleanly"

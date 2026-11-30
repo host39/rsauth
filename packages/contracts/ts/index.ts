@@ -1,4 +1,4 @@
-// Zod schemas for the RustAuth HTTP contracts. The Rust structs in `crates/rustauth-contracts/` are
+// Zod schemas for the RsAuth HTTP contracts. The Rust structs in `crates/rsauth-contracts/` are
 // the source of truth: `make contracts` regenerates the types in `ts/generated/`, and each schema
 // below must satisfy its generated type, so drift fails `make type-check`.
 //

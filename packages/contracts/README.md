@@ -1,13 +1,13 @@
-# @rustauth/contracts
+# @rsauth/contracts
 
-TypeScript types and Zod schemas for the RustAuth HTTP API. The types are generated from the Rust DTOs in `crates/rustauth-contracts` (`make contracts`), and every schema `satisfies` its generated type.
+TypeScript types and Zod schemas for the RsAuth HTTP API. The types are generated from the Rust DTOs in `crates/rsauth-contracts` (`make contracts`), and every schema `satisfies` its generated type.
 
 ## Install
 
-The package is not published to a registry. Install it from the lib-rustauth repository, pinned to the same tag or commit as the `rustauth` crate:
+The package is not published to a registry. Install it from the rsauth repository, pinned to the same tag or commit as the `rsauth` crate:
 
 ```sh
-pnpm add "@rustauth/contracts@github:host39/lib-rustauth#<tag-or-commit>&path:packages/contracts"
+pnpm add "@rsauth/contracts@github:host39/rsauth#<tag-or-commit>&path:packages/contracts"
 ```
 
 `zod` 4 is a peer dependency, so the schemas share the application's copy.
@@ -19,7 +19,7 @@ The package ships TypeScript sources (`ts/index.ts`), not JavaScript. The applic
 ## Usage
 
 ```ts
-import { authRoutes, errorResponseSchema, signInBodySchema } from "@rustauth/contracts";
+import { authRoutes, errorResponseSchema, signInBodySchema } from "@rsauth/contracts";
 
 const response = await fetch(`/api${authRoutes.login}`, {
   method: "POST",

@@ -1,4 +1,4 @@
 [env]
-# TypeScript bindings exported by `cargo test -p rustauth-contracts --features ts` (see `make contracts`).
+# TypeScript bindings exported by `cargo test -p rsauth-contracts --features ts` (see `make contracts`).
 TS_RS_EXPORT_DIR = { value = "packages/contracts/ts/generated", relative = true }
 TS_RS_LARGE_INT = "number"

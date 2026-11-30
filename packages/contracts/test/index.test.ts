@@ -19,7 +19,7 @@ import {
   updateUserRequestSchema,
   userBodySchema,
   userListBodySchema,
-} from "@rustauth/contracts";
+} from "@rsauth/contracts";
 
 const admin = {
   id: "01a21911-ec12-7385-902d-97a55e7cf894",

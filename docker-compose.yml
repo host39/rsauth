@@ -6,13 +6,13 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     environment:
-      POSTGRES_DB: rustauth
+      POSTGRES_DB: rsauth
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d rustauth"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d rsauth"]
       interval: 2s
       timeout: 5s
       retries: 10

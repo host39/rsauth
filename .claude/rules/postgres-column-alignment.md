@@ -1,6 +1,6 @@
 ---
 paths:
-  - "crates/rustauth-postgres/migrations/**"
+  - "crates/rsauth-postgres/migrations/**"
 ---
 
 # Claude Rule

@@ -372,7 +372,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
- "rustauth",
+ "rsauth",
  "serde",
  "serde_json",
  "sqlx",
@@ -1102,16 +1102,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustauth"
+name = "rsauth"
 version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
- "rustauth-axum",
- "rustauth-contracts",
- "rustauth-core",
- "rustauth-crypto",
- "rustauth-postgres",
+ "rsauth-axum",
+ "rsauth-contracts",
+ "rsauth-core",
+ "rsauth-crypto",
+ "rsauth-postgres",
  "serde_json",
  "sqlx",
  "thiserror",
@@ -1124,14 +1124,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustauth-axum"
+name = "rsauth-axum"
 version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
  "http-body-util",
- "rustauth-contracts",
- "rustauth-core",
+ "rsauth-contracts",
+ "rsauth-core",
  "serde",
  "serde_json",
  "tokio",
@@ -1144,7 +1144,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustauth-contracts"
+name = "rsauth-contracts"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -1156,7 +1156,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustauth-core"
+name = "rsauth-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -1168,25 +1168,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustauth-crypto"
+name = "rsauth-crypto"
 version = "0.1.0"
 dependencies = [
  "argon2",
  "async-trait",
  "base64 0.23.1",
  "getrandom 0.4.3",
- "rustauth-core",
+ "rsauth-core",
  "sha2",
  "tokio",
 ]
 
 [[package]]
-name = "rustauth-postgres"
+name = "rsauth-postgres"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "rustauth-core",
+ "rsauth-core",
  "sqlx",
  "tokio",
  "tracing",

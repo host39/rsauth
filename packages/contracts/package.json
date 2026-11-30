@@ -1,12 +1,12 @@
 {
-  "name": "@rustauth/contracts",
+  "name": "@rsauth/contracts",
   "version": "0.1.0",
-  "description": "RustAuth HTTP contracts: TypeScript types generated from the Rust DTOs, plus Zod schemas.",
+  "description": "RsAuth HTTP contracts: TypeScript types generated from the Rust DTOs, plus Zod schemas.",
   "private": true,
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/host39/lib-rustauth.git",
+    "url": "git+https://github.com/host39/rsauth.git",
     "directory": "packages/contracts"
   },
   "type": "module",
