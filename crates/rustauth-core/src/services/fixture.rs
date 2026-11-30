@@ -1,9 +1,13 @@
-//! Shared setup for the service tests: both services over one set of fakes.
+//! Shared setup for the service tests: the services over one set of fakes.
+
+use std::sync::Arc;
 
 use crate::config::{AuthConfig, AuthConfigBuilder};
 use crate::entities::{Principal, User};
 use crate::error::AuthResult;
-use crate::services::{AdminService, AuthService, NewAccount, Registration, SignedIn};
+use crate::services::{
+    AdminService, AuthService, NewAccount, PasswordService, Registration, SignedIn,
+};
 use crate::testing::Fakes;
 use crate::values::{ClientInfo, Role};
 
@@ -14,19 +18,27 @@ pub(crate) const WRONG: &str = "wrong horse battery";
 pub(crate) struct Harness {
     pub fakes: Fakes,
     pub auth: AuthService,
+    pub password: Arc<PasswordService>,
     pub admin: AdminService,
 }
 
 impl Harness {
-    /// Both services with `config` plus the test setup token.
+    /// The services with `config` (which must enable password sign-in) plus the test setup
+    /// token.
     pub async fn with(config: AuthConfigBuilder) -> Self {
         let config = config.setup_token(SETUP).build().expect("valid config");
         let fakes = Fakes::new();
+        let admin = AdminService::new(fakes.ports(), &config);
         let auth = AuthService::new(fakes.ports(), config)
             .await
             .expect("service starts");
-        let admin = AdminService::new(fakes.ports());
-        Self { fakes, auth, admin }
+        let password = auth.password().expect("password sign-in").clone();
+        Self {
+            fakes,
+            auth,
+            password,
+            admin,
+        }
     }
 
     /// Both services with the default configuration.
@@ -36,7 +48,7 @@ impl Harness {
 
     /// Self-registration with the setup token and [`PASSWORD`].
     pub async fn register(&self, username: &str) -> AuthResult<SignedIn> {
-        self.auth
+        self.password
             .register(registration(username), Some(SETUP), &client())
             .await
     }
@@ -67,7 +79,9 @@ impl Harness {
         password: &str,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
-        self.auth.login(username, password.to_owned(), client).await
+        self.password
+            .login(username, password.to_owned(), client)
+            .await
     }
 
     pub async fn principal(&self, signed: &SignedIn) -> Principal {

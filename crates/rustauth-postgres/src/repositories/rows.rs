@@ -21,7 +21,8 @@ use uuid::Uuid;
 macro_rules! user_columns {
     () => {
         "u.id, u.username, u.display_name, u.role, u.disabled_at, u.created_at, u.updated_at, \
-         u.failed_login_count, u.lockout_count, u.last_failed_login_at, u.locked_until"
+         u.failed_login_count, u.lockout_count, u.last_failed_login_at, u.locked_until, \
+         u.pending_since"
     };
 }
 pub(crate) use user_columns;
@@ -87,6 +88,7 @@ pub(crate) struct UserRow {
     updated_at: DateTime<Utc>,
     #[sqlx(flatten)]
     lockout: LockoutRow,
+    pending_since: Option<DateTime<Utc>>,
 }
 
 impl TryFrom<UserRow> for User {
@@ -102,6 +104,7 @@ impl TryFrom<UserRow> for User {
             created_at: row.created_at,
             updated_at: row.updated_at,
             lockout: Lockout::try_from(row.lockout)?,
+            pending_since: row.pending_since,
         })
     }
 }

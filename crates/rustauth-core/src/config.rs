@@ -1,5 +1,9 @@
 //! `AuthConfig`: settings for the services, built by hand with [`AuthConfig::builder`] or parsed
-//! from the `AUTH_*` variables with [`AuthConfig::parse`].
+//! from the `AUTH_*` variables with [`AuthConfig::parse`]. The sign-in methods a server accepts
+//! (`AUTH_METHODS`) are chosen here, at startup; the settings of a method that is not enabled
+//! are not even read.
+
+mod microsoft;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -9,8 +13,13 @@ use std::str::FromStr;
 
 use chrono::TimeDelta;
 
-use crate::values::IpRange;
+use crate::values::{AuthMethod, IpRange};
 
+pub use crate::config::microsoft::{
+    MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
+};
+
+const METHODS: &str = "AUTH_METHODS";
 const REGISTRATION_OPEN: &str = "AUTH_REGISTRATION_OPEN";
 const SETUP_TOKEN: &str = "AUTH_SETUP_TOKEN";
 const SESSION_TTL_DAYS: &str = "AUTH_SESSION_TTL_DAYS";
@@ -25,7 +34,8 @@ const RATE_LIMIT_PER_MINUTE: &str = "AUTH_RATE_LIMIT_PER_MINUTE";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 12] = [
+const ORDER: [&str; 19] = [
+    METHODS,
     REGISTRATION_OPEN,
     SETUP_TOKEN,
     SESSION_TTL_DAYS,
@@ -36,6 +46,12 @@ const ORDER: [&str; 12] = [
     LOCKOUT_MAX_MINUTES,
     IP_FAILURE_LIMIT,
     RATE_LIMIT_PER_MINUTE,
+    microsoft::TENANT_ID,
+    microsoft::CLIENT_ID,
+    microsoft::CLOUD,
+    microsoft::AUDIENCES,
+    microsoft::SCOPE,
+    microsoft::NEW_ACCOUNTS,
     FAILURE_WINDOW,
     TOUCH_INTERVAL,
 ];
@@ -58,6 +74,8 @@ pub struct ConfigError {
 /// "Configuration" in `docs/design/rustauth.md`.
 #[derive(Clone)]
 pub struct AuthConfig {
+    methods: Vec<AuthMethod>,
+    microsoft: Option<MicrosoftConfig>,
     registration_open: bool,
     setup_token: Option<String>,
     session_ttl: TimeDelta,
@@ -75,6 +93,8 @@ pub struct AuthConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
+            methods: vec![AuthMethod::Password],
+            microsoft: None,
             registration_open: false,
             setup_token: None,
             session_ttl: TimeDelta::days(30),
@@ -113,6 +133,13 @@ impl AuthConfig {
             invalid: Vec::new(),
         };
         let defaults = Self::default();
+        let methods = reader.methods(METHODS, &defaults.methods);
+        // A method that is not enabled has its settings left unread.
+        let microsoft = if methods.contains(&AuthMethod::Microsoft) {
+            MicrosoftConfig::parse(&mut reader)
+        } else {
+            None
+        };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
         let setup_token = reader.text(SETUP_TOKEN);
         let session_ttl = reader.number(SESSION_TTL_DAYS, 30, MAX_SESSION_DAYS);
@@ -125,6 +152,7 @@ impl AuthConfig {
         let rate_limit_per_minute = reader.number(RATE_LIMIT_PER_MINUTE, 60, u32::MAX);
 
         let mut builder = Self::builder()
+            .methods(methods)
             .registration_open(registration_open)
             .session_ttl(TimeDelta::days(session_ttl.into()))
             .session_max(TimeDelta::days(session_max.into()))
@@ -137,13 +165,22 @@ impl AuthConfig {
         if let Some(token) = setup_token {
             builder = builder.setup_token(token);
         }
+        if let Some(microsoft) = microsoft {
+            builder = builder.microsoft(microsoft);
+        }
         let mut fields = reader.invalid;
         match builder.build() {
             Ok(config) if fields.is_empty() => Ok(config),
-            Ok(_) => Err(ConfigError { fields }),
+            Ok(_) => {
+                fields.sort_by_key(|field| ORDER.iter().position(|name| name == field));
+                Err(ConfigError { fields })
+            }
             Err(error) => {
+                // The reader already named what is wrong with the Microsoft registration; the
+                // builder would only add that it is missing.
+                let read = [microsoft::TENANT_ID, microsoft::CLIENT_ID];
                 for field in error.fields {
-                    if !fields.contains(&field) {
+                    if !fields.contains(&field) && !read.contains(&field) {
                         fields.push(field);
                     }
                 }
@@ -151,6 +188,25 @@ impl AuthConfig {
                 Err(ConfigError { fields })
             }
         }
+    }
+
+    /// The sign-in methods this server accepts, in the order configured. Default `password`.
+    /// A method that is not listed gets no routes and no service, and its tokens are refused
+    /// before they are read.
+    pub fn methods(&self) -> &[AuthMethod] {
+        &self.methods
+    }
+
+    /// Whether `method` is enabled.
+    pub fn enabled(&self, method: AuthMethod) -> bool {
+        self.methods.contains(&method)
+    }
+
+    /// The Microsoft sign-in settings, while `microsoft` is enabled.
+    pub fn microsoft(&self) -> Option<&MicrosoftConfig> {
+        self.microsoft
+            .as_ref()
+            .filter(|_| self.enabled(AuthMethod::Microsoft))
     }
 
     /// Whether anyone may sign up after the first (administrator) account. Default `false`.
@@ -220,6 +276,8 @@ impl fmt::Debug for AuthConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AuthConfig")
+            .field("methods", &self.methods)
+            .field("microsoft", &self.microsoft())
             .field("registration_open", &self.registration_open)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
             .field("session_ttl", &self.session_ttl)
@@ -245,6 +303,25 @@ pub struct AuthConfigBuilder {
 }
 
 impl AuthConfigBuilder {
+    /// The sign-in methods to accept; duplicates are dropped. At least one. With
+    /// [`AuthMethod::Microsoft`], [`AuthConfigBuilder::microsoft`] is required.
+    pub fn methods(mut self, methods: Vec<AuthMethod>) -> Self {
+        let mut unique = Vec::with_capacity(methods.len());
+        for method in methods {
+            if !unique.contains(&method) {
+                unique.push(method);
+            }
+        }
+        self.config.methods = unique;
+        self
+    }
+
+    /// The Microsoft sign-in settings, used while [`AuthMethod::Microsoft`] is enabled.
+    pub fn microsoft(mut self, microsoft: MicrosoftConfig) -> Self {
+        self.config.microsoft = Some(microsoft);
+        self
+    }
+
     pub fn registration_open(mut self, open: bool) -> Self {
         self.config.registration_open = open;
         self
@@ -313,7 +390,11 @@ impl AuthConfigBuilder {
         let sessions = TimeDelta::days(MAX_SESSION_DAYS.into());
         let lockouts = TimeDelta::minutes(MAX_LOCKOUT_MINUTES.into());
         let within = |value: TimeDelta, max: TimeDelta| value > TimeDelta::zero() && value <= max;
+        let microsoft = !config.enabled(AuthMethod::Microsoft) || config.microsoft.is_some();
         let checks = [
+            (METHODS, !config.methods.is_empty()),
+            (microsoft::TENANT_ID, microsoft),
+            (microsoft::CLIENT_ID, microsoft),
             (
                 SETUP_TOKEN,
                 config.setup_token.as_ref().is_none_or(|token| {
@@ -352,7 +433,7 @@ impl AuthConfigBuilder {
 }
 
 /// Reads variables and collects the names of invalid ones.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     lookup: &'a dyn Fn(&str) -> Option<&'a str>,
     invalid: Vec<&'static str>,
 }
@@ -372,6 +453,46 @@ impl Reader<'_> {
 
     fn text(&mut self, name: &'static str) -> Option<String> {
         self.get(name).map(str::to_owned)
+    }
+
+    /// One of a fixed set of values (`T::from_str` decides, in any letter case).
+    fn choice<T: FromStr>(&mut self, name: &'static str, default: T) -> T {
+        match self.get(name).map(str::parse::<T>) {
+            None => default,
+            Some(Ok(value)) => value,
+            Some(Err(_)) => {
+                self.reject(name);
+                default
+            }
+        }
+    }
+
+    /// Comma-separated sign-in methods, in any letter case: at least one, every one known.
+    /// Duplicates are dropped.
+    fn methods(&mut self, name: &'static str, default: &[AuthMethod]) -> Vec<AuthMethod> {
+        if self.get(name).is_none() {
+            return default.to_vec();
+        }
+        let methods: Vec<String> = self.list(name);
+        let parsed: Result<Vec<AuthMethod>, _> = methods
+            .iter()
+            .map(|method| method.to_ascii_lowercase().parse())
+            .collect();
+        match parsed {
+            Ok(parsed) if !parsed.is_empty() => {
+                let mut unique = Vec::with_capacity(parsed.len());
+                for method in parsed {
+                    if !unique.contains(&method) {
+                        unique.push(method);
+                    }
+                }
+                unique
+            }
+            _ => {
+                self.reject(name);
+                default.to_vec()
+            }
+        }
     }
 
     /// `true` or `false`, in any letter case.
@@ -432,9 +553,16 @@ mod tests {
         AuthConfig::parse(&env(pairs)).expect_err("invalid").fields
     }
 
+    const TENANT: &str = "11111111-2222-3333-4444-555555555555";
+    const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
     #[test]
     fn applies_the_defaults() {
         let config = AuthConfig::parse(&env(&[])).expect("valid");
+        assert_eq!(config.methods(), [AuthMethod::Password]);
+        assert!(config.enabled(AuthMethod::Password));
+        assert!(!config.enabled(AuthMethod::Microsoft));
+        assert!(config.microsoft().is_none());
         assert!(!config.registration_open());
         assert_eq!(config.setup_token(), None);
         assert_eq!(config.session_ttl(), TimeDelta::days(30));
@@ -567,6 +695,107 @@ mod tests {
             error.to_string(),
             "rustauth.config.invalid AUTH_SETUP_TOKEN, AUTH_LOCKOUT_THRESHOLD"
         );
+    }
+
+    #[test]
+    fn reads_the_enabled_methods() {
+        let config = AuthConfig::parse(&env(&[
+            ("AUTH_METHODS", "Microsoft, password,microsoft"),
+            ("AUTH_MICROSOFT_TENANT_ID", TENANT),
+            ("AUTH_MICROSOFT_CLIENT_ID", CLIENT),
+        ]))
+        .expect("valid");
+        assert_eq!(
+            config.methods(),
+            [AuthMethod::Microsoft, AuthMethod::Password]
+        );
+        let microsoft = config.microsoft().expect("enabled");
+        assert_eq!(microsoft.tenant_id(), TENANT);
+        assert_eq!(microsoft.new_accounts(), NewAccounts::Pending);
+    }
+
+    #[test]
+    fn reads_every_microsoft_variable() {
+        let config = AuthConfig::parse(&env(&[
+            ("AUTH_METHODS", "microsoft"),
+            ("AUTH_MICROSOFT_TENANT_ID", TENANT),
+            ("AUTH_MICROSOFT_CLIENT_ID", CLIENT),
+            ("AUTH_MICROSOFT_CLOUD", "us-government"),
+            ("AUTH_MICROSOFT_AUDIENCES", "api://my-app"),
+            ("AUTH_MICROSOFT_SCOPE", "widgets.read"),
+            ("AUTH_MICROSOFT_NEW_ACCOUNTS", "active"),
+        ]))
+        .expect("valid");
+        assert_eq!(config.methods(), [AuthMethod::Microsoft]);
+        let microsoft = config.microsoft().expect("enabled");
+        assert_eq!(microsoft.cloud(), MicrosoftCloud::UsGovernment);
+        assert!(microsoft.audiences().contains(&"api://my-app".to_owned()));
+        assert_eq!(microsoft.scope(), "widgets.read");
+        assert_eq!(microsoft.new_accounts(), NewAccounts::Active);
+    }
+
+    #[test]
+    fn rejects_unknown_or_empty_method_lists() {
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "password,saml")]),
+            ["AUTH_METHODS"]
+        );
+        assert_eq!(fields(&[("AUTH_METHODS", " , ")]), ["AUTH_METHODS"]);
+    }
+
+    #[test]
+    fn microsoft_needs_its_registration() {
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "microsoft")]),
+            ["AUTH_MICROSOFT_TENANT_ID", "AUTH_MICROSOFT_CLIENT_ID"]
+        );
+        assert_eq!(
+            fields(&[
+                ("AUTH_METHODS", "microsoft"),
+                ("AUTH_MICROSOFT_TENANT_ID", "common"),
+                ("AUTH_MICROSOFT_CLIENT_ID", CLIENT),
+                ("AUTH_MICROSOFT_CLOUD", "azure"),
+                ("AUTH_MICROSOFT_NEW_ACCOUNTS", "maybe"),
+                ("AUTH_LOCKOUT_THRESHOLD", "0"),
+            ]),
+            [
+                "AUTH_LOCKOUT_THRESHOLD",
+                "AUTH_MICROSOFT_TENANT_ID",
+                "AUTH_MICROSOFT_CLOUD",
+                "AUTH_MICROSOFT_NEW_ACCOUNTS",
+            ]
+        );
+        let error = AuthConfig::builder()
+            .methods(vec![AuthMethod::Microsoft])
+            .build()
+            .expect_err("missing settings");
+        assert_eq!(
+            error.fields,
+            ["AUTH_MICROSOFT_TENANT_ID", "AUTH_MICROSOFT_CLIENT_ID"]
+        );
+        let error = AuthConfig::builder()
+            .methods(Vec::new())
+            .build()
+            .expect_err("no methods");
+        assert_eq!(error.fields, ["AUTH_METHODS"]);
+    }
+
+    #[test]
+    fn settings_of_disabled_methods_are_not_read() {
+        let config = AuthConfig::parse(&env(&[
+            ("AUTH_MICROSOFT_TENANT_ID", "not a guid"),
+            ("AUTH_MICROSOFT_CLOUD", "azure"),
+        ]))
+        .expect("microsoft is off");
+        assert!(config.microsoft().is_none());
+        let microsoft = MicrosoftConfig::builder(TENANT, CLIENT)
+            .build()
+            .expect("valid");
+        let config = AuthConfig::builder()
+            .microsoft(microsoft)
+            .build()
+            .expect("valid");
+        assert!(config.microsoft().is_none());
     }
 
     #[test]

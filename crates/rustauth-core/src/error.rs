@@ -67,6 +67,16 @@ pub enum AuthError {
     #[error("Too many failed sign-in attempts. Try again in {}.", minutes(.retry_after_secs))]
     AccountLocked { retry_after_secs: u64 },
 
+    /// The account was created by a first sign-in with an identity provider and waits for the
+    /// application or an administrator to approve it. Maps to 403.
+    #[error("This account is waiting for approval.")]
+    AccountPending,
+
+    /// The sign-in method this operation belongs to is not enabled on this server
+    /// (`AUTH_METHODS`). Maps to 403.
+    #[error("The {method} sign-in method is not enabled.")]
+    MethodDisabled { method: &'static str },
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -130,6 +140,8 @@ impl AuthError {
             Self::UserInUse => "USER_IN_USE",
             Self::RateLimited { .. } => "RATE_LIMITED",
             Self::AccountLocked { .. } => "ACCOUNT_LOCKED",
+            Self::AccountPending => "ACCOUNT_PENDING",
+            Self::MethodDisabled { .. } => "METHOD_DISABLED",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -195,6 +207,11 @@ mod tests {
                 },
                 "ACCOUNT_LOCKED",
             ),
+            (AuthError::AccountPending, "ACCOUNT_PENDING"),
+            (
+                AuthError::MethodDisabled { method: "password" },
+                "METHOD_DISABLED",
+            ),
             (
                 AuthError::internal("rustauth.users.insert.failed", "boom"),
                 "INTERNAL_ERROR",
@@ -218,6 +235,10 @@ mod tests {
         assert_eq!(
             AuthError::validation("username", "Username is too short.").to_string(),
             "Username is too short."
+        );
+        assert_eq!(
+            AuthError::MethodDisabled { method: "password" }.to_string(),
+            "The password sign-in method is not enabled."
         );
     }
 

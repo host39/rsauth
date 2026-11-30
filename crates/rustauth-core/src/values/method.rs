@@ -5,12 +5,17 @@ use std::str::FromStr;
 
 use crate::error::AuthError;
 
-/// A sign-in method used for a session. v0.1 has `password`; `totp`, `passkey`, and `sso` come
-/// later, so match with a wildcard arm.
+/// A sign-in method: how a caller proved who they are. `password` signs in with a username and
+/// password and then uses an opaque session token; `microsoft` presents a Microsoft Entra ID
+/// access token on every request. `totp` and `passkey` come later, so match with a wildcard arm.
+///
+/// The methods a server accepts are chosen at startup (`AUTH_METHODS`); see
+/// [`crate::AuthConfig::methods`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum AuthMethod {
     Password,
+    Microsoft,
 }
 
 impl AuthMethod {
@@ -23,6 +28,7 @@ impl AuthMethod {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Password => "password",
+            Self::Microsoft => "microsoft",
         }
     }
 }
@@ -39,9 +45,10 @@ impl FromStr for AuthMethod {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "password" => Ok(Self::Password),
+            "microsoft" => Ok(Self::Microsoft),
             _ => Err(AuthError::validation(
                 "method",
-                "Sign-in method must be password.",
+                "Sign-in method must be password or microsoft.",
             )),
         }
     }
@@ -100,6 +107,11 @@ mod tests {
             AuthMethod::Password
         );
         assert_eq!(AuthMethod::Password.to_string(), "password");
+        assert_eq!(
+            "microsoft".parse::<AuthMethod>().expect("known"),
+            AuthMethod::Microsoft
+        );
+        assert_eq!(AuthMethod::Microsoft.to_string(), "microsoft");
         assert_eq!("aal1".parse::<Assurance>().expect("known"), Assurance::Aal1);
         assert_eq!(Assurance::Aal1.to_string(), "aal1");
     }

@@ -35,7 +35,8 @@ async fn services(pool: &PgPool, fakes: &Fakes) -> (AuthService, AdminService) {
     let auth = AuthService::new(ports.clone(), config)
         .await
         .expect("auth service");
-    (auth, AdminService::new(ports))
+    let admin = AdminService::new(ports, auth.config());
+    (auth, admin)
 }
 
 fn client() -> ClientInfo {
@@ -54,6 +55,8 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
 
     let registration = Registration::new("Alice", "Alice", PASSWORD.to_owned()).expect("valid");
     let first = auth
+        .password()
+        .expect("password sign-in")
         .register(registration, Some(SETUP_TOKEN), &client())
         .await
         .expect("registered");
@@ -61,6 +64,8 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
     assert!(!auth.setup_status().await.expect("status").needs_setup);
 
     let second = auth
+        .password()
+        .expect("password sign-in")
         .login("alice", PASSWORD.to_owned(), &client())
         .await
         .expect("signed in");
@@ -69,17 +74,27 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
         (principal.user_id, principal.role),
         (first.user.id, Role::Administrator)
     );
-    assert_eq!(auth.sessions(&principal).await.expect("listed").len(), 2);
+    assert_eq!(
+        auth.password()
+            .expect("password sign-in")
+            .sessions(&principal)
+            .await
+            .expect("listed")
+            .len(),
+        2
+    );
 
     // Used again after the touch interval: the session slides forward in the database.
     fakes.clock.advance(TimeDelta::hours(2));
     auth.verify(second.token.expose()).await.expect("verified");
     let slid = auth
+        .password()
+        .expect("password sign-in")
         .sessions(&principal)
         .await
         .expect("listed")
         .into_iter()
-        .find(|session| session.id == principal.session_id)
+        .find(|session| Some(session.id) == principal.session_id)
         .expect("current session");
     assert_eq!(
         slid.last_used_at,
@@ -87,13 +102,24 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
     );
     assert!(slid.expires_at > second.session.expires_at);
 
-    assert_eq!(auth.revoke_others(&principal).await.expect("revoked"), 1);
+    assert_eq!(
+        auth.password()
+            .expect("password sign-in")
+            .revoke_others(&principal)
+            .await
+            .expect("revoked"),
+        1
+    );
     let revoked = auth
         .verify(first.token.expose())
         .await
         .expect_err("revoked");
     assert!(matches!(revoked, AuthError::Unauthorized));
-    auth.logout(&principal).await.expect("signed out");
+    auth.password()
+        .expect("password sign-in")
+        .logout(&principal)
+        .await
+        .expect("signed out");
     let signed_out = auth
         .verify(second.token.expose())
         .await
@@ -108,6 +134,8 @@ async fn locks_accounts_in_the_database_until_unlocked(pool: PgPool) {
     let (auth, admin) = services(&pool, &fakes).await;
     let registration = Registration::new("admin", "Admin", PASSWORD.to_owned()).expect("valid");
     let signed_in = auth
+        .password()
+        .expect("password sign-in")
         .register(registration, Some(SETUP_TOKEN), &client())
         .await
         .expect("registered");
@@ -120,12 +148,16 @@ async fn locks_accounts_in_the_database_until_unlocked(pool: PgPool) {
 
     for _ in 0..2 {
         let error = auth
+            .password()
+            .expect("password sign-in")
             .login("bob", "wrong password".to_owned(), &client())
             .await
             .expect_err("wrong password");
         assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
     }
     let locked = auth
+        .password()
+        .expect("password sign-in")
         .login("bob", "wrong password".to_owned(), &client())
         .await
         .expect_err("third failure locks");
@@ -135,6 +167,8 @@ async fn locks_accounts_in_the_database_until_unlocked(pool: PgPool) {
     );
     let verifies = fakes.hasher.verifies();
     let refused = auth
+        .password()
+        .expect("password sign-in")
         .login("bob", PASSWORD.to_owned(), &client())
         .await
         .expect_err("locked even with the right password");
@@ -143,6 +177,8 @@ async fn locks_accounts_in_the_database_until_unlocked(pool: PgPool) {
 
     admin.unlock(&actor, bob.id).await.expect("unlocked");
     let signed_in = auth
+        .password()
+        .expect("password sign-in")
         .login("bob", PASSWORD.to_owned(), &client())
         .await
         .expect("signed in after the unlock");
@@ -175,6 +211,8 @@ async fn unknown_usernames_lock_like_accounts_across_instances(pool: PgPool) {
     let (second, _) = services(&pool, &fakes).await;
     let registration = Registration::new("admin", "Admin", PASSWORD.to_owned()).expect("valid");
     let signed_in = first
+        .password()
+        .expect("password sign-in")
         .register(registration, Some(SETUP_TOKEN), &client())
         .await
         .expect("registered");
@@ -188,6 +226,7 @@ async fn unknown_usernames_lock_like_accounts_across_instances(pool: PgPool) {
     // The threshold is three: alternate instances for every attempt.
     for attempt in 1..=4 {
         let service = if attempt % 2 == 1 { &first } else { &second };
+        let service = service.password().expect("password sign-in");
         let real = service
             .login("bob", "wrong password".to_owned(), &client())
             .await

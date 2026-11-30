@@ -1,7 +1,7 @@
-//! `MemoryStore`: both repositories over one in-memory state, with the same rules as the
-//! Postgres adapter (case-insensitive usernames, registration decided under the lock, the
-//! last-administrator guard, cascading deletes, and atomic lockout steps for accounts and for
-//! usernames without one).
+//! `MemoryStore`: the repositories over one in-memory state, with the same rules as the Postgres
+//! adapter (case-insensitive usernames, registration decided under the lock, the
+//! last-administrator guard, cascading deletes, atomic lockout steps for accounts and for
+//! usernames without one, and identity links with first-run setup).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
-    Lockout, NewPassword, NewUser, PasswordCredential, RegisterPolicy, Reservation, Session,
-    Subject, User, UserPatch,
+    IdentityKey, Lockout, NewPassword, NewUser, PasswordCredential, RegisterPolicy, Reservation,
+    Session, Subject, User, UserPatch,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{SessionRepository, UserRepository};
+use crate::ports::{IdentityRepository, SessionRepository, UserRepository};
 use crate::values::{Page, Role, SessionId, TokenHash, UserId, Username};
 
 #[derive(Debug, Default)]
@@ -25,6 +25,8 @@ struct State {
     sessions: HashMap<SessionId, Session>,
     /// Lockout state of usernames without an account, by lowercase username.
     names: HashMap<String, Lockout>,
+    /// Provider identities and the accounts they are linked to.
+    identities: HashMap<IdentityKey, UserId>,
 }
 
 impl State {
@@ -40,7 +42,7 @@ impl State {
         }
     }
 
-    /// Enabled administrators other than `id`.
+    /// Active administrators other than `id`.
     fn other_admins(&self, id: UserId) -> u64 {
         self.users
             .values()
@@ -48,7 +50,28 @@ impl State {
             .count() as u64
     }
 
+    fn administrators(&self) -> u64 {
+        self.users
+            .values()
+            .filter(|user| user.is_active_administrator())
+            .count() as u64
+    }
+
     fn insert(&mut self, user: NewUser, role: Role, credential: NewPassword) -> AuthResult<User> {
+        let user = self.add(user, role, false)?;
+        self.credentials.insert(
+            user.id,
+            PasswordCredential {
+                user_id: user.id,
+                hash: credential.hash,
+                changed_at: credential.changed_at,
+            },
+        );
+        Ok(user)
+    }
+
+    /// Adds an account without a credential, pending since its creation when `pending` is set.
+    fn add(&mut self, user: NewUser, role: Role, pending: bool) -> AuthResult<User> {
         let canonical = user.username.canonical();
         if self
             .users
@@ -66,15 +89,8 @@ impl State {
             created_at: user.created_at,
             updated_at: user.created_at,
             lockout: Lockout::default(),
+            pending_since: pending.then_some(user.created_at),
         };
-        self.credentials.insert(
-            user.id,
-            PasswordCredential {
-                user_id: user.id,
-                hash: credential.hash,
-                changed_at: credential.changed_at,
-            },
-        );
         self.users.insert(user.id, user.clone());
         Ok(user)
     }
@@ -129,7 +145,7 @@ impl UserRepository for MemoryStore {
         policy: RegisterPolicy,
     ) -> AuthResult<User> {
         let mut state = self.open()?;
-        let role = policy.decide(state.users.len() as u64)?;
+        let role = policy.decide(state.administrators())?;
         state.insert(user, role, credential)
     }
 
@@ -200,11 +216,16 @@ impl UserRepository for MemoryStore {
         state.users.remove(&id);
         state.credentials.remove(&id);
         state.sessions.retain(|_, session| session.user_id != id);
+        state.identities.retain(|_, user| *user != id);
         Ok(true)
     }
 
     async fn count(&self) -> AuthResult<u64> {
         Ok(self.open()?.users.len() as u64)
+    }
+
+    async fn administrators(&self) -> AuthResult<u64> {
+        Ok(self.open()?.administrators())
     }
 
     async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {
@@ -370,6 +391,49 @@ impl SessionRepository for MemoryStore {
             .sessions
             .retain(|_, session| session.expires_at > before);
         Ok((count - state.sessions.len()) as u64)
+    }
+}
+
+#[async_trait]
+impl IdentityRepository for MemoryStore {
+    async fn find(&self, key: &IdentityKey) -> AuthResult<Option<User>> {
+        let state = self.open()?;
+        Ok(state
+            .identities
+            .get(key)
+            .and_then(|id| state.users.get(id))
+            .cloned())
+    }
+
+    async fn link(
+        &self,
+        key: &IdentityKey,
+        user: NewUser,
+        pending: bool,
+    ) -> AuthResult<(User, bool)> {
+        let mut state = self.open()?;
+        if let Some(existing) = state.identities.get(key).and_then(|id| state.users.get(id)) {
+            return Ok((existing.clone(), false));
+        }
+        let role = user.role;
+        let user = state.add(user, role, pending)?;
+        state.identities.insert(key.clone(), user.id);
+        Ok((user, true))
+    }
+
+    async fn claim(&self, user: UserId, at: DateTime<Utc>) -> AuthResult<User> {
+        let mut state = self.open()?;
+        if state.administrators() > 0 {
+            return Err(AuthError::forbidden("Setup is already complete."));
+        }
+        let patch = UserPatch {
+            role: Some(Role::Administrator),
+            approve: true,
+            ..UserPatch::default()
+        };
+        let stored = state.user(user)?;
+        *stored = stored.patched(&patch, at);
+        Ok(stored.clone())
     }
 }
 

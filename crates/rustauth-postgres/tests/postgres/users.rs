@@ -22,12 +22,14 @@ const DEMOTE: UserPatch = UserPatch {
     display_name: None,
     role: Some(Role::Manager),
     disabled: None,
+    approve: false,
 };
 
 const DISABLE: UserPatch = UserPatch {
     display_name: None,
     role: None,
     disabled: Some(true),
+    approve: false,
 };
 
 fn rename(name: &str) -> UserPatch {

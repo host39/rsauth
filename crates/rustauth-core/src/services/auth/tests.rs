@@ -1,496 +1,85 @@
-//! `AuthService` rules: setup token, first administrator, closed registration, sign-in with
-//! lockout and per-IP limits, sliding and absolute session expiry, disabled users, session
-//! revocation, and password changes.
+//! `AuthService` rules: only the enabled sign-in methods are built, each bearer token reaches
+//! only the method that issues its kind, and the code of a method that is off never runs (its
+//! ports are sealed here: any call to them fails the test).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 
-use crate::config::AuthConfig;
-use crate::entities::{Session, User, UserPatch};
+use crate::config::{AuthConfig, MicrosoftConfig};
+use crate::entities::{Identity, IdentityKey, NewUser, Principal, Session, User};
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{Clock, Ports, SessionRepository, UserRepository};
-use crate::services::AuthService;
-use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, client_at, registration};
-use crate::testing::{Fakes, MemoryStore};
-use crate::values::{
-    Assurance, AuthMethod, DisplayName, Password, Role, SessionId, TokenHash, UserId, Username,
+use crate::ports::{
+    IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
 };
+use crate::services::fixture::{PASSWORD, SETUP, client, registration};
+use crate::services::{AdminService, AuthService, NewAccount, UserChanges};
+use crate::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use crate::values::{AuthMethod, Password, Role, SessionId, TokenHash, UserId, Username};
 
-fn new_password(value: &str) -> Password {
-    Password::new(value.to_owned()).expect("valid password")
-}
+const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
-/// Fails `count` sign-ins of `username` with a wrong password and returns the last error.
-async fn fail(harness: &Harness, username: &str, count: u32) -> AuthError {
-    let mut last = None;
-    for _ in 0..count {
-        last = Some(
-            harness
-                .login(username, WRONG)
-                .await
-                .expect_err("wrong password"),
-        );
-    }
-    last.expect("at least one attempt")
-}
+/// Ports of a sign-in method that must stay untouched: every call panics.
+struct Sealed(&'static str);
 
-// Setup and registration.
-
-#[tokio::test]
-async fn reports_first_run_until_an_account_exists() {
-    let harness = Harness::start().await;
-    let status = harness.auth.setup_status().await.expect("status");
-    assert!(status.needs_setup);
-    assert!(!status.registration_open);
-    harness.root().await;
-    let status = harness.auth.setup_status().await.expect("status");
-    assert!(!status.needs_setup);
-}
-
-#[tokio::test]
-async fn first_registration_needs_the_setup_token() {
-    let harness = Harness::start().await;
-    let hashes = harness.fakes.hasher.hashes();
-    for token in [
-        None,
-        Some("wrong-token"),
-        Some("setup-token-for-tests-but-longer"),
-    ] {
-        let error = harness
-            .auth
-            .register(registration("root"), token, &client())
-            .await
-            .expect_err("refused");
-        assert!(matches!(error, AuthError::SetupRequired), "{error:?}");
-    }
-    // Refused before any hashing work.
-    assert_eq!(harness.fakes.hasher.hashes(), hashes);
-    assert_eq!(harness.fakes.store.count().await.expect("count"), 0);
-}
-
-#[tokio::test]
-async fn first_account_becomes_an_administrator_and_is_signed_in() {
-    let harness = Harness::start().await;
-    let now = harness.fakes.clock.now();
-    let signed = harness
-        .auth
-        .register(registration("root"), Some(SETUP), &client())
-        .await
-        .expect("registered");
-    assert_eq!(signed.user.role, Role::Administrator);
-    assert_eq!(signed.session.methods, [AuthMethod::Password]);
-    assert_eq!(signed.session.assurance, Assurance::Aal1);
-    assert_eq!(signed.session.expires_at, now + TimeDelta::days(30));
-    assert_eq!(signed.session.ip, client().ip());
-    assert_eq!(signed.session.user_agent, "test-agent/1.0");
-    let principal = harness.principal(&signed).await;
-    assert_eq!(principal.user_id, signed.user.id);
-    assert_eq!(principal.role, Role::Administrator);
-    assert_eq!(principal.session_id, signed.session.id);
-}
-
-#[tokio::test]
-async fn generates_a_setup_token_when_none_is_configured() {
-    let fakes = Fakes::new();
-    let auth = AuthService::new(fakes.ports(), AuthConfig::default())
-        .await
-        .expect("starts");
-    // The fake issuer numbers its tokens: the generated setup token is the first one.
-    let error = auth
-        .register(registration("root"), Some("token-2"), &client())
-        .await
-        .expect_err("not the setup token");
-    assert!(matches!(error, AuthError::SetupRequired));
-    let signed = auth
-        .register(registration("root"), Some("token-1"), &client())
-        .await
-        .expect("generated token accepted");
-    assert_eq!(signed.user.role, Role::Administrator);
-}
-
-#[tokio::test]
-async fn computes_a_real_dummy_hash_at_startup() {
-    let harness = Harness::start().await;
-    assert_eq!(harness.fakes.hasher.hashes(), 1);
-}
-
-#[tokio::test]
-async fn registration_is_closed_after_the_first_account_by_default() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let error = harness.register("second").await.expect_err("closed");
-    assert!(matches!(error, AuthError::RegistrationClosed), "{error:?}");
-}
-
-#[tokio::test]
-async fn open_registration_creates_plain_users_only() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
-    harness.root().await;
-    // Presenting the setup token again does not make a second administrator.
-    let signed = harness.register("second").await.expect("open registration");
-    assert_eq!(signed.user.role, Role::User);
-    let status = harness.auth.setup_status().await.expect("status");
-    assert!(status.registration_open);
-}
-
-#[tokio::test]
-async fn usernames_are_unique_case_insensitively() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
-    harness.register("alice").await.expect("first");
-    let error = harness.register("ALICE").await.expect_err("taken");
-    assert!(matches!(error, AuthError::UsernameTaken), "{error:?}");
-}
-
-// Sign-in.
-
-#[tokio::test]
-async fn signs_in_with_any_letter_case() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("ROOT", PASSWORD).await.expect("signed in");
-    assert_eq!(signed.user.username.as_str(), "root");
-    assert!(harness.verifies(&signed).await);
-}
-
-#[tokio::test]
-async fn unknown_usernames_fail_like_wrong_passwords() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let wrong = harness.login("root", WRONG).await.expect_err("wrong");
-    let verifies = harness.fakes.hasher.verifies();
-    let unknown = harness
-        .login("nobody", PASSWORD)
-        .await
-        .expect_err("unknown");
-    // The unknown username still cost one verification, against the dummy hash.
-    assert_eq!(harness.fakes.hasher.verifies(), verifies + 1);
-    let invalid = harness
-        .login("not valid!", PASSWORD)
-        .await
-        .expect_err("invalid");
-    assert_eq!(harness.fakes.hasher.verifies(), verifies + 2);
-    for error in [&wrong, &unknown, &invalid] {
-        assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-        assert_eq!(error.to_string(), "Invalid username or password.");
+impl Sealed {
+    fn touched(&self) -> ! {
+        panic!(
+            "the {} port of a disabled sign-in method was called",
+            self.0
+        )
     }
 }
-
-#[tokio::test]
-async fn disabled_accounts_cannot_sign_in() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    let user = harness.create(&root, "alice", Role::User).await;
-    let disable = UserPatch {
-        disabled: Some(true),
-        ..UserPatch::default()
-    };
-    let now = harness.fakes.clock.now();
-    UserRepository::update(&*harness.fakes.store, user.id, &disable, now)
-        .await
-        .expect("disabled");
-    let wrong = harness.login("alice", WRONG).await.expect_err("wrong");
-    assert!(matches!(wrong, AuthError::InvalidCredentials));
-    let error = harness
-        .login("alice", PASSWORD)
-        .await
-        .expect_err("disabled");
-    assert_eq!(error.code(), "FORBIDDEN");
-    assert_eq!(error.to_string(), "This account is disabled.");
-}
-
-// Account lockout.
-
-#[tokio::test]
-async fn locks_the_account_after_the_threshold() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let error = fail(&harness, "root", 4).await;
-    assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-    let error = fail(&harness, "root", 1).await;
-    assert!(
-        matches!(
-            error,
-            AuthError::AccountLocked {
-                retry_after_secs: 900
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        error.to_string(),
-        "Too many failed sign-in attempts. Try again in 15 minutes."
-    );
-    // Even the correct password is refused, before any hashing work.
-    let verifies = harness.fakes.hasher.verifies();
-    harness.fakes.clock.advance(TimeDelta::minutes(5));
-    let error = harness.login("root", PASSWORD).await.expect_err("locked");
-    assert!(
-        matches!(
-            error,
-            AuthError::AccountLocked {
-                retry_after_secs: 600
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(harness.fakes.hasher.verifies(), verifies);
-}
-
-#[tokio::test]
-async fn the_lock_ends_after_its_duration() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    fail(&harness, "root", 5).await;
-    harness.fakes.clock.advance(TimeDelta::minutes(15));
-    harness.login("root", PASSWORD).await.expect("lock over");
-    let user = harness.fakes.store.get(root.user_id).await.expect("read");
-    assert!(user.expect("exists").lockout.is_clear());
-}
-
-#[tokio::test]
-async fn consecutive_lockouts_double_up_to_the_maximum() {
-    let config = AuthConfig::builder().lockout_max(TimeDelta::minutes(40));
-    let harness = Harness::with(config).await;
-    harness.root().await;
-    let expected = [900, 1800, 2400, 2400];
-    for retry_after_secs in expected {
-        let error = fail(&harness, "root", 5).await;
-        assert_eq!(error.retry_after_secs(), Some(retry_after_secs));
-        harness.fakes.clock.advance(TimeDelta::seconds(
-            retry_after_secs.try_into().expect("small"),
-        ));
-    }
-}
-
-#[tokio::test]
-async fn a_successful_sign_in_resets_the_counters() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    fail(&harness, "root", 4).await;
-    harness.login("root", PASSWORD).await.expect("signed in");
-    // The count starts over.
-    let error = fail(&harness, "root", 4).await;
-    assert!(matches!(error, AuthError::InvalidCredentials));
-    // And so does the doubling: after a lock and a successful sign-in, the next lock is short.
-    fail(&harness, "root", 1).await;
-    harness.fakes.clock.advance(TimeDelta::minutes(15));
-    harness.login("root", PASSWORD).await.expect("lock over");
-    let error = fail(&harness, "root", 5).await;
-    assert_eq!(error.retry_after_secs(), Some(900));
-}
-
-#[tokio::test]
-async fn failures_outside_the_window_start_a_new_count() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    fail(&harness, "root", 4).await;
-    harness.fakes.clock.advance(TimeDelta::minutes(16));
-    let error = fail(&harness, "root", 4).await;
-    assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-    let error = fail(&harness, "root", 1).await;
-    assert!(
-        matches!(error, AuthError::AccountLocked { .. }),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn unknown_usernames_lock_like_real_accounts() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let real = fail(&harness, "root", 5).await;
-    let unknown = fail(&harness, "ghost", 5).await;
-    assert_eq!(real.to_string(), unknown.to_string());
-    assert_eq!(real.retry_after_secs(), unknown.retry_after_secs());
-    let verifies = harness.fakes.hasher.verifies();
-    let error = harness.login("ghost", PASSWORD).await.expect_err("locked");
-    assert!(
-        matches!(error, AuthError::AccountLocked { .. }),
-        "{error:?}"
-    );
-    assert_eq!(harness.fakes.hasher.verifies(), verifies);
-}
-
-#[tokio::test]
-async fn sessions_stay_valid_during_a_lockout() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("root", PASSWORD).await.expect("signed in");
-    fail(&harness, "root", 5).await;
-    assert!(harness.verifies(&signed).await);
-}
-
-// Per-IP failure limit.
-
-#[tokio::test]
-async fn limits_failed_sign_ins_per_client_ip() {
-    let config = AuthConfig::builder()
-        .ip_failure_limit(3)
-        .lockout_threshold(10);
-    let harness = Harness::with(config).await;
-    harness.root().await;
-    let attacker = client_at("203.0.113.5");
-    for username in ["root", "alice", "bob"] {
-        let error = harness
-            .login_from(username, WRONG, &attacker)
-            .await
-            .expect_err("wrong");
-        assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-    }
-    let verifies = harness.fakes.hasher.verifies();
-    let error = harness
-        .login_from("root", PASSWORD, &attacker)
-        .await
-        .expect_err("over the limit");
-    assert!(
-        matches!(
-            error,
-            AuthError::RateLimited {
-                retry_after_secs: 900
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(harness.fakes.hasher.verifies(), verifies);
-    // Other clients are unaffected, and the limit lifts after the window.
-    harness.login("root", PASSWORD).await.expect("other client");
-    harness.fakes.clock.advance(TimeDelta::minutes(15));
-    harness
-        .login_from("root", PASSWORD, &attacker)
-        .await
-        .expect("window over");
-}
-
-// Verification and session lifetime.
-
-#[tokio::test]
-async fn rejects_missing_and_unknown_tokens() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    for bearer in ["", "token-999", "not a token"] {
-        let error = harness.auth.verify(bearer).await.expect_err("rejected");
-        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
-    }
-}
-
-#[tokio::test]
-async fn sessions_slide_at_most_hourly() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("root", PASSWORD).await.expect("signed in");
-    let stored = || {
-        harness
-            .fakes
-            .store
-            .all_sessions()
-            .into_iter()
-            .find(|session| session.id == signed.session.id)
-            .expect("stored")
-    };
-    harness.fakes.clock.advance(TimeDelta::minutes(59));
-    assert!(harness.verifies(&signed).await);
-    assert_eq!(stored().last_used_at, signed.session.last_used_at);
-    assert_eq!(stored().expires_at, signed.session.expires_at);
-    harness.fakes.clock.advance(TimeDelta::minutes(1));
-    assert!(harness.verifies(&signed).await);
-    let now = harness.fakes.clock.now();
-    assert_eq!(stored().last_used_at, now);
-    assert_eq!(stored().expires_at, now + TimeDelta::days(30));
-}
-
-#[tokio::test]
-async fn idle_sessions_expire_after_the_sliding_lifetime() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("root", PASSWORD).await.expect("signed in");
-    harness
-        .fakes
-        .clock
-        .advance(TimeDelta::days(30) - TimeDelta::seconds(1));
-    assert!(harness.verifies(&signed).await);
-    let other = harness.login("root", PASSWORD).await.expect("signed in");
-    harness.fakes.clock.advance(TimeDelta::days(30));
-    assert!(!harness.verifies(&other).await);
-}
-
-#[tokio::test]
-async fn sessions_end_at_the_absolute_lifetime() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("root", PASSWORD).await.expect("signed in");
-    for _ in 0..4 {
-        harness.fakes.clock.advance(TimeDelta::days(20));
-        assert!(harness.verifies(&signed).await);
-    }
-    // Used on day 80: the slide stops at day 90, not day 110.
-    let session = harness
-        .fakes
-        .store
-        .all_sessions()
-        .into_iter()
-        .find(|session| session.id == signed.session.id)
-        .expect("stored");
-    assert_eq!(
-        session.expires_at,
-        signed.session.created_at + TimeDelta::days(90)
-    );
-    harness.fakes.clock.advance(TimeDelta::days(10));
-    assert!(!harness.verifies(&signed).await);
-}
-
-#[tokio::test]
-async fn a_lowered_absolute_lifetime_applies_to_existing_sessions() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let signed = harness.login("root", PASSWORD).await.expect("signed in");
-    let config = AuthConfig::builder()
-        .session_ttl(TimeDelta::days(1))
-        .session_max(TimeDelta::days(2))
-        .build()
-        .expect("valid");
-    let stricter = AuthService::new(harness.fakes.ports(), config)
-        .await
-        .expect("starts");
-    harness.fakes.clock.advance(TimeDelta::days(2));
-    assert!(harness.verifies(&signed).await);
-    assert!(stricter.verify(signed.token.expose()).await.is_err());
-}
-
-#[tokio::test]
-async fn sessions_of_disabled_accounts_stop_verifying() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    harness.create(&root, "alice", Role::User).await;
-    let signed = harness.login("alice", PASSWORD).await.expect("signed in");
-    let disable = UserPatch {
-        disabled: Some(true),
-        ..UserPatch::default()
-    };
-    let now = harness.fakes.clock.now();
-    UserRepository::update(&*harness.fakes.store, signed.user.id, &disable, now)
-        .await
-        .expect("disabled");
-    let error = harness
-        .auth
-        .verify(signed.token.expose())
-        .await
-        .expect_err("disabled");
-    assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
-}
-
-/// Sessions from the memory store, except that `touch` always fails.
-struct FailingTouch(Arc<MemoryStore>);
 
 #[async_trait]
-impl SessionRepository for FailingTouch {
-    async fn insert(&self, session: &Session) -> AuthResult<()> {
-        self.0.insert(session).await
+impl PasswordHasher for Sealed {
+    async fn hash(&self, _password: &Password) -> AuthResult<String> {
+        self.touched()
     }
 
-    async fn find(&self, hash: &TokenHash) -> AuthResult<Option<(Session, User)>> {
-        SessionRepository::find(&*self.0, hash).await
+    async fn verify(&self, _password: &Password, _hash: &str) -> AuthResult<bool> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl IdentityVerifier for Sealed {
+    async fn verify(&self, _token: &str, _now: DateTime<Utc>) -> AuthResult<Identity> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl IdentityRepository for Sealed {
+    async fn find(&self, _key: &IdentityKey) -> AuthResult<Option<User>> {
+        self.touched()
+    }
+
+    async fn link(
+        &self,
+        _key: &IdentityKey,
+        _user: NewUser,
+        _pending: bool,
+    ) -> AuthResult<(User, bool)> {
+        self.touched()
+    }
+
+    async fn claim(&self, _user: UserId, _at: DateTime<Utc>) -> AuthResult<User> {
+        self.touched()
+    }
+}
+
+/// Session storage where only the clean-up an administrator's change runs is allowed: looking
+/// up, issuing, or listing a session is the password method's work.
+#[async_trait]
+impl SessionRepository for Sealed {
+    async fn insert(&self, _session: &Session) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn find(&self, _hash: &TokenHash) -> AuthResult<Option<(Session, User)>> {
+        self.touched()
     }
 
     async fn touch(
@@ -499,270 +88,298 @@ impl SessionRepository for FailingTouch {
         _last_used_at: DateTime<Utc>,
         _expires_at: DateTime<Utc>,
     ) -> AuthResult<()> {
-        Err(AuthError::internal(
-            "rustauth.sessions.touch.failed",
-            "connection reset",
-        ))
+        self.touched()
     }
 
-    async fn list(&self, user: UserId) -> AuthResult<Vec<Session>> {
-        SessionRepository::list(&*self.0, user).await
+    async fn list(&self, _user: UserId) -> AuthResult<Vec<Session>> {
+        self.touched()
     }
 
-    async fn delete(&self, user: UserId, id: SessionId) -> AuthResult<bool> {
-        SessionRepository::delete(&*self.0, user, id).await
+    async fn delete(&self, _user: UserId, _id: SessionId) -> AuthResult<bool> {
+        self.touched()
     }
 
-    async fn delete_all(&self, user: UserId, except: Option<SessionId>) -> AuthResult<u64> {
-        self.0.delete_all(user, except).await
+    async fn delete_all(&self, _user: UserId, _except: Option<SessionId>) -> AuthResult<u64> {
+        Ok(0)
     }
 
-    async fn purge_expired(&self, before: DateTime<Utc>) -> AuthResult<u64> {
-        self.0.purge_expired(before).await
+    async fn purge_expired(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
+        self.touched()
     }
 }
 
-#[tokio::test]
-async fn a_failed_touch_does_not_fail_the_request() {
-    let fakes = Fakes::new();
-    let ports = Ports {
-        sessions: Arc::new(FailingTouch(fakes.store.clone())),
-        ..fakes.ports()
-    };
-    let config = AuthConfig::builder()
+fn microsoft() -> MicrosoftConfig {
+    MicrosoftConfig::builder(FAKE_TENANT, CLIENT)
+        .build()
+        .expect("valid")
+}
+
+fn config(methods: &[AuthMethod]) -> AuthConfig {
+    AuthConfig::builder()
+        .methods(methods.to_vec())
+        .microsoft(microsoft())
         .setup_token(SETUP)
         .build()
-        .expect("valid");
-    let auth = AuthService::new(ports, config).await.expect("starts");
+        .expect("valid config")
+}
+
+/// Fakes for the methods that are on; the password ports (hasher, sessions) are sealed.
+fn microsoft_only(fakes: &Fakes) -> Ports {
+    Ports {
+        hasher: Arc::new(Sealed("password hasher")),
+        sessions: Arc::new(Sealed("session")),
+        ..fakes.ports()
+    }
+}
+
+/// Fakes for password sign-in; the Microsoft ports are sealed.
+fn password_only(fakes: &Fakes) -> Ports {
+    fakes
+        .ports()
+        .microsoft(Arc::new(Sealed("Microsoft verifier")))
+        .identities(Arc::new(Sealed("identity")))
+}
+
+fn alice() -> Identity {
+    FakeVerifier::identity(
+        "oid-alice",
+        Some("alice@example.com"),
+        Some("Alice Example"),
+    )
+}
+
+#[tokio::test]
+async fn builds_only_the_enabled_methods() {
+    let fakes = Fakes::new();
+    let both = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Microsoft]),
+    )
+    .await
+    .expect("starts");
+    assert!(both.password().is_some() && both.microsoft().is_some());
+    let password = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    assert!(password.password().is_some() && password.microsoft().is_none());
+    let microsoft = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
+        .await
+        .expect("starts without hashing anything");
+    assert!(microsoft.password().is_none() && microsoft.microsoft().is_some());
+}
+
+#[tokio::test]
+async fn microsoft_sign_in_needs_its_ports() {
+    let fakes = Fakes::new();
+    let ports = Ports::new(
+        fakes.store.clone(),
+        fakes.store.clone(),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    );
+    let error = AuthService::new(ports, config(&[AuthMethod::Microsoft]))
+        .await
+        .err()
+        .expect("missing ports");
+    assert!(
+        matches!(&error, AuthError::Internal { key, .. } if key == "rustauth.microsoft.ports-missing"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_password_only_web_tokens_are_refused_unread() {
+    let fakes = Fakes::new();
+    let auth = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    for token in ["jwt.alice", "a.b.c", "."] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    // Session tokens still work.
     let signed = auth
+        .password()
+        .expect("password")
         .register(registration("root"), Some(SETUP), &client())
         .await
         .expect("registered");
-    fakes.clock.advance(TimeDelta::hours(2));
-    auth.verify(signed.token.expose())
+    let principal = auth.verify(signed.token.expose()).await.expect("verified");
+    assert_eq!(principal.method, AuthMethod::Password);
+    assert_eq!(principal.session_id, Some(signed.session.id));
+}
+
+#[tokio::test]
+async fn with_microsoft_only_password_code_never_runs() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let config = config(&[AuthMethod::Microsoft]);
+    let auth = AuthService::new(microsoft_only(&fakes), config.clone())
         .await
-        .expect("still verifies");
-    let session = fakes.store.all_sessions().remove(0);
-    assert_eq!(session.last_used_at, signed.session.last_used_at);
-}
-
-// Session management.
-
-#[tokio::test]
-async fn logout_revokes_only_the_current_session() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let first = harness.login("root", PASSWORD).await.expect("signed in");
-    let second = harness.login("root", PASSWORD).await.expect("signed in");
-    let principal = harness.principal(&first).await;
-    harness.auth.logout(&principal).await.expect("signed out");
-    assert!(!harness.verifies(&first).await);
-    assert!(harness.verifies(&second).await);
-}
-
-#[tokio::test]
-async fn lists_active_sessions_most_recent_first() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    harness.fakes.clock.advance(TimeDelta::days(31));
-    let older = harness.login("root", PASSWORD).await.expect("signed in");
-    harness.fakes.clock.advance(TimeDelta::hours(1));
-    let newer = harness.login("root", PASSWORD).await.expect("signed in");
-    // Verifying `newer` does not touch it: it was just created.
-    let principal = harness.principal(&newer).await;
-    let sessions = harness.auth.sessions(&principal).await.expect("listed");
-    // The registration session from day 0 has expired and is left out.
-    let ids: Vec<_> = sessions.iter().map(|session| session.id).collect();
-    assert_eq!(ids, [newer.session.id, older.session.id]);
-    assert!(
-        sessions
-            .iter()
-            .all(|session| session.user_id == root.user_id)
+        .expect("starts");
+    let admin = AdminService::new(microsoft_only(&fakes), &config);
+    // Session tokens are refused before any lookup (the sealed session port would panic).
+    for token in ["token-1", "anything-without-a-dot"] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    let principal = auth.verify("jwt.alice").await.expect("verified");
+    assert_eq!(principal.method, AuthMethod::Microsoft);
+    assert_eq!(principal.session_id, None);
+    // The password operations of administration fail before hashing.
+    let root = auth
+        .microsoft()
+        .expect("microsoft")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("first administrator");
+    let actor = Principal::external(
+        root.id,
+        root.username,
+        Role::Administrator,
+        AuthMethod::Microsoft,
     );
-}
-
-#[tokio::test]
-async fn revokes_one_session() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
-    harness.root().await;
-    let first = harness.login("root", PASSWORD).await.expect("signed in");
-    let second = harness.login("root", PASSWORD).await.expect("signed in");
-    let principal = harness.principal(&first).await;
-    harness
-        .auth
-        .revoke(&principal, second.session.id)
+    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
+    let error = admin.create(&actor, account).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    let reset = Password::new("a brand new password".to_owned()).expect("valid");
+    let error = admin
+        .update(&actor, root.id, UserChanges::new().password(reset))
         .await
-        .expect("revoked");
-    assert!(!harness.verifies(&second).await);
-    assert!(harness.verifies(&first).await);
-    let again = harness
-        .auth
-        .revoke(&principal, second.session.id)
-        .await
-        .expect_err("gone");
-    assert!(matches!(again, AuthError::NotFound { entity: "Session" }));
-    // Someone else's session is not found either.
-    let other = harness.register("mallory").await.expect("registered");
-    let error = harness
-        .auth
-        .revoke(&principal, other.session.id)
-        .await
-        .expect_err("not theirs");
-    assert!(matches!(error, AuthError::NotFound { .. }));
-    assert!(harness.verifies(&other).await);
-}
-
-#[tokio::test]
-async fn revoke_others_keeps_the_current_session() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let current = harness.login("root", PASSWORD).await.expect("signed in");
-    let other = harness.login("root", PASSWORD).await.expect("signed in");
-    let principal = harness.principal(&current).await;
-    // The registration session and `other`.
-    let revoked = harness
-        .auth
-        .revoke_others(&principal)
-        .await
-        .expect("revoked");
-    assert_eq!(revoked, 2);
-    assert!(harness.verifies(&current).await);
-    assert!(!harness.verifies(&other).await);
-}
-
-#[tokio::test]
-async fn purges_expired_sessions() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    harness.fakes.clock.advance(TimeDelta::days(31));
-    let current = harness.login("root", PASSWORD).await.expect("signed in");
-    assert_eq!(harness.auth.purge().await.expect("purged"), 1);
-    assert_eq!(harness.fakes.store.all_sessions().len(), 1);
-    assert!(harness.verifies(&current).await);
-}
-
-// Profile and password.
-
-#[tokio::test]
-async fn me_and_update_profile() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    let name = DisplayName::new("The Root").expect("valid");
-    let updated = harness
-        .auth
-        .update_profile(&root, name.clone())
-        .await
-        .expect("updated");
-    assert_eq!(updated.display_name, name);
-    let me = harness.auth.me(&root).await.expect("found");
-    assert_eq!(me.display_name, name);
-    assert_eq!(me.role, Role::Administrator);
-}
-
-#[tokio::test]
-async fn changing_the_password_revokes_other_sessions() {
-    let harness = Harness::start().await;
-    harness.root().await;
-    let current = harness.login("root", PASSWORD).await.expect("signed in");
-    let other = harness.login("root", PASSWORD).await.expect("signed in");
-    let principal = harness.principal(&current).await;
-    harness
-        .auth
-        .change_password(
-            &principal,
-            PASSWORD.to_owned(),
-            new_password("a brand new password"),
-            &client(),
+        .expect_err("disabled");
+    assert!(matches!(&error, AuthError::Validation { field, .. } if field == "password"));
+    let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    // Changes that belong to no method still work.
+    let renamed = admin
+        .update(
+            &actor,
+            root.id,
+            UserChanges::new()
+                .display_name(crate::values::DisplayName::new("Root").expect("valid")),
         )
         .await
-        .expect("changed");
-    assert!(harness.verifies(&current).await);
-    assert!(!harness.verifies(&other).await);
-    let error = harness.login("root", PASSWORD).await.expect_err("old");
-    assert!(matches!(error, AuthError::InvalidCredentials));
-    harness
-        .login("root", "a brand new password")
+        .expect("renamed");
+    assert_eq!(renamed.display_name.as_str(), "Root");
+    assert_eq!(auth.purge().await.expect("nothing to purge"), 0);
+    assert_eq!(fakes.hasher.hashes(), 0);
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn deprecated_password_calls_fail_while_password_is_off() {
+    let fakes = Fakes::new();
+    let auth = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
         .await
-        .expect("new password works");
-}
-
-#[tokio::test]
-async fn changing_the_password_checks_the_current_one() {
-    let config = AuthConfig::builder().lockout_threshold(2);
-    let harness = Harness::with(config).await;
-    let root = harness.root().await;
-    let client = client();
-    let attempt = || {
-        harness.auth.change_password(
-            &root,
-            WRONG.to_owned(),
-            new_password("a brand new password"),
-            &client,
-        )
-    };
-    let error = attempt().await.expect_err("wrong current password");
-    assert!(
-        matches!(&error, AuthError::Validation { field, .. } if field == "current"),
-        "{error:?}"
-    );
-    assert_eq!(error.to_string(), "Current password is incorrect.");
-    // Wrong current passwords count toward the lockout like sign-ins do.
-    let error = attempt().await.expect_err("locked");
-    assert!(
-        matches!(error, AuthError::AccountLocked { .. }),
-        "{error:?}"
-    );
-    let error = harness.login("root", PASSWORD).await.expect_err("locked");
-    assert!(
-        matches!(error, AuthError::AccountLocked { .. }),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn stale_principals_cannot_change_the_password() {
-    let harness = Harness::start().await;
-    let mut root = harness.root().await;
-    root.username = Username::new("someone").expect("valid");
-    let error = harness
-        .auth
-        .change_password(
-            &root,
-            PASSWORD.to_owned(),
-            new_password("a brand new password"),
-            &client(),
-        )
+        .expect("starts");
+    let error = auth
+        .login("alice", PASSWORD.to_owned(), &client())
         .await
-        .expect_err("unknown user");
-    assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+        .expect_err("disabled");
+    assert!(matches!(
+        error,
+        AuthError::MethodDisabled { method: "password" }
+    ));
+    let error = auth
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
 }
 
 #[tokio::test]
-async fn reads_accounts_without_a_caller() {
-    let harness = Harness::start().await;
-    let root = harness.root().await;
-    let alice = harness.create(&root, "alice", Role::Manager).await;
-    let read = harness.auth.user(alice.id).await.expect("read");
-    assert_eq!(read.map(|user| user.role), Some(Role::Manager));
-    assert!(
-        harness
-            .auth
-            .user(UserId::generate())
+async fn each_token_kind_reaches_its_own_method_when_both_are_on() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Microsoft]),
+    )
+    .await
+    .expect("starts");
+    let signed = auth
+        .password()
+        .expect("password")
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect("registered");
+    assert_eq!(
+        auth.verify(signed.token.expose())
             .await
-            .expect("read")
-            .is_none()
+            .expect("session")
+            .method,
+        AuthMethod::Password
     );
-    let mut ids: Vec<UserId> = harness
-        .auth
-        .users(&[root.user_id, alice.id, UserId::generate()])
+    assert_eq!(fakes.verifier.calls(), 0);
+    assert_eq!(
+        auth.verify("jwt.alice").await.expect("token").method,
+        AuthMethod::Microsoft
+    );
+    assert_eq!(fakes.verifier.calls(), 1);
+    // A session token that happens to be unknown never reaches the verifier.
+    assert!(auth.verify("token-404").await.is_err());
+    assert_eq!(fakes.verifier.calls(), 1);
+    assert!(auth.verify("").await.is_err());
+}
+
+#[tokio::test]
+async fn setup_status_reports_the_methods_and_active_administrators() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(
+        fakes.ports(),
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Microsoft])
+            .microsoft(microsoft())
+            .registration_open(true)
+            .setup_token(SETUP)
+            .build()
+            .expect("valid"),
+    )
+    .await
+    .expect("starts");
+    let status = auth.setup_status().await.expect("status");
+    assert!(status.needs_setup);
+    assert!(
+        !status.registration_open,
+        "password sign-ups need password sign-in"
+    );
+    assert_eq!(status.methods, [AuthMethod::Microsoft]);
+    // A pending account is no administrator: setup stays open.
+    let principal = auth.verify("jwt.alice").await.expect("verified");
+    assert!(principal.pending);
+    assert!(auth.setup_status().await.expect("status").needs_setup);
+    auth.microsoft()
+        .expect("microsoft")
+        .setup(&principal, Some(SETUP))
         .await
-        .expect("read")
-        .into_iter()
-        .map(|user| user.id)
-        .collect();
-    ids.sort();
-    let mut expected = vec![root.user_id, alice.id];
-    expected.sort();
-    assert_eq!(ids, expected);
-    assert!(harness.auth.users(&[]).await.expect("read").is_empty());
+        .expect("claimed");
+    assert!(!auth.setup_status().await.expect("status").needs_setup);
+}
+
+#[tokio::test]
+async fn the_application_approves_pending_accounts() {
+    let fakes = Fakes::new();
+    fakes.verifier.accept("jwt.alice", alice());
+    let auth = AuthService::new(fakes.ports(), config(&[AuthMethod::Microsoft]))
+        .await
+        .expect("starts");
+    let pending = auth.verify("jwt.alice").await.expect("verified");
+    assert!(pending.pending);
+    let user = auth.approve(pending.user_id).await.expect("approved");
+    assert!(!user.is_pending());
+    assert!(!auth.verify("jwt.alice").await.expect("verified").pending);
+    // Approving again changes nothing; a missing account is not found.
+    assert!(
+        !auth
+            .approve(pending.user_id)
+            .await
+            .expect("approved")
+            .is_pending()
+    );
+    let error = auth.approve(UserId::generate()).await.expect_err("missing");
+    assert_eq!(error.code(), "ENTITY_NOT_FOUND");
+    let me = auth.me(&pending).await.expect("found");
+    assert_eq!(me.username, Username::new("alice").expect("valid"));
 }

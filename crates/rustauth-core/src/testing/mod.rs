@@ -19,6 +19,7 @@ mod clock;
 mod hasher;
 mod store;
 mod tokens;
+mod verifier;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub use crate::testing::clock::FakeClock;
 pub use crate::testing::hasher::FakeHasher;
 pub use crate::testing::store::MemoryStore;
 pub use crate::testing::tokens::FakeTokens;
+pub use crate::testing::verifier::{FAKE_TENANT, FakeVerifier};
 
 use crate::ports::Ports;
 
@@ -36,6 +38,7 @@ pub struct Fakes {
     pub hasher: Arc<FakeHasher>,
     pub store: Arc<MemoryStore>,
     pub tokens: Arc<FakeTokens>,
+    pub verifier: Arc<FakeVerifier>,
 }
 
 impl Fakes {
@@ -43,7 +46,8 @@ impl Fakes {
         Self::default()
     }
 
-    /// The fakes as service ports. `store` serves as both repositories.
+    /// The fakes as service ports. `store` serves as every repository, and `verifier` checks
+    /// Microsoft tokens (used only while the configuration enables Microsoft sign-in).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -52,5 +56,7 @@ impl Fakes {
             self.tokens.clone(),
             self.clock.clone(),
         )
+        .identities(self.store.clone())
+        .microsoft(self.verifier.clone())
     }
 }

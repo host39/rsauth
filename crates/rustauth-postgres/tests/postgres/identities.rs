@@ -1,0 +1,290 @@
+//! `SqlxIdentityRepository`, and the pending and active-administrator rules on `auth.users`:
+//! links by provider ids, one account per identity under concurrency, first-run setup decided
+//! once across sign-in methods, approval, and the cascade on delete.
+
+use std::sync::Arc;
+
+use rustauth_core::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use rustauth_core::{
+    AuthConfig, AuthError, AuthMethod, AuthService, IdentityKey, IdentityRepository,
+    MicrosoftConfig, Ports, Provider, RegisterPolicy, Role, UserPatch, UserRepository,
+};
+use rustauth_postgres::{SqlxIdentityRepository, SqlxSessionRepository, SqlxUserRepository};
+use sqlx::PgPool;
+use tokio::task::JoinSet;
+
+use crate::support::{at, create, credential, new_user};
+
+fn key(subject: &str) -> IdentityKey {
+    IdentityKey {
+        provider: Provider::Microsoft,
+        tenant: FAKE_TENANT.to_owned(),
+        subject: subject.to_owned(),
+    }
+}
+
+fn repositories(pool: &PgPool) -> (SqlxUserRepository, SqlxIdentityRepository) {
+    (
+        SqlxUserRepository::new(pool.clone()),
+        SqlxIdentityRepository::new(pool.clone()),
+    )
+}
+
+const APPROVE: UserPatch = UserPatch {
+    display_name: None,
+    role: None,
+    disabled: None,
+    approve: true,
+};
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn links_a_pending_account_once(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    let (created, new) = identities
+        .link(&key("oid-jane"), new_user("jane", Role::User), true)
+        .await
+        .expect("linked");
+    assert!(new);
+    assert_eq!(created.pending_since, Some(at(0)));
+    let found = identities
+        .find(&key("oid-jane"))
+        .await
+        .expect("read")
+        .expect("linked");
+    assert_eq!(found, created);
+    assert!(
+        identities
+            .find(&key("oid-other"))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // A second link of the same identity keeps the first account and drops the new one.
+    let (again, new) = identities
+        .link(&key("oid-jane"), new_user("jane_2", Role::User), true)
+        .await
+        .expect("linked");
+    assert!(!new);
+    assert_eq!(again.id, created.id);
+    assert_eq!(users.count().await.expect("counted"), 1);
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn concurrent_first_sign_ins_link_one_account(pool: PgPool) {
+    let mut running = JoinSet::new();
+    for index in 0..4 {
+        let identities = SqlxIdentityRepository::new(pool.clone());
+        running.spawn(async move {
+            identities
+                .link(
+                    &key("oid-jane"),
+                    new_user(&format!("jane_{index}"), Role::User),
+                    true,
+                )
+                .await
+        });
+    }
+    let mut ids = Vec::new();
+    let mut created = 0;
+    while let Some(result) = running.join_next().await {
+        let (user, new) = result.expect("no panic").expect("linked");
+        ids.push(user.id);
+        created += usize::from(new);
+    }
+    assert_eq!(created, 1);
+    ids.dedup();
+    assert_eq!(ids.len(), 1, "every request sees the same account");
+    let (users, _) = repositories(&pool);
+    assert_eq!(users.count().await.expect("counted"), 1);
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_taken_username_links_nothing(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    create(&users, "jane", Role::User).await;
+    let error = identities
+        .link(&key("oid-jane"), new_user("JANE", Role::User), true)
+        .await
+        .expect_err("taken");
+    assert!(matches!(error, AuthError::UsernameTaken), "{error:?}");
+    assert!(
+        identities
+            .find(&key("oid-jane"))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert_eq!(users.count().await.expect("counted"), 1);
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn setup_is_claimed_once_across_methods(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    let (jane, _) = identities
+        .link(&key("oid-jane"), new_user("jane", Role::User), true)
+        .await
+        .expect("linked");
+    // A pending account is no administrator: setup stays open for both methods.
+    assert_eq!(users.administrators().await.expect("counted"), 0);
+    let first = RegisterPolicy {
+        registration_open: false,
+        setup_token_ok: true,
+    };
+    let root = users
+        .register(new_user("root", Role::User), credential("hash"), first)
+        .await
+        .expect("first administrator");
+    assert_eq!(root.role, Role::Administrator);
+    assert_eq!(users.administrators().await.expect("counted"), 1);
+    let error = identities.claim(jane.id, at(1)).await.expect_err("done");
+    assert_eq!(error.code(), "FORBIDDEN");
+    let stored = users.get(jane.id).await.expect("read").expect("exists");
+    assert_eq!(stored.role, Role::User);
+    assert!(stored.is_pending());
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn claim_makes_an_approved_administrator(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    let (jane, _) = identities
+        .link(&key("oid-jane"), new_user("jane", Role::User), true)
+        .await
+        .expect("linked");
+    let admin = identities.claim(jane.id, at(1)).await.expect("claimed");
+    assert_eq!(admin.role, Role::Administrator);
+    assert!(!admin.is_pending());
+    assert_eq!(admin.updated_at, at(1));
+    assert_eq!(users.administrators().await.expect("counted"), 1);
+    let error = identities
+        .claim(rustauth_core::UserId::generate(), at(2))
+        .await
+        .expect_err("done");
+    assert_eq!(error.code(), "FORBIDDEN");
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn approval_clears_pending_and_pending_administrators_do_not_count(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    let root = create(&users, "root", Role::Administrator).await;
+    let (jane, _) = identities
+        .link(
+            &key("oid-jane"),
+            new_user("jane", Role::Administrator),
+            true,
+        )
+        .await
+        .expect("linked");
+    assert_eq!(users.administrators().await.expect("counted"), 1);
+    // The only active administrator cannot step down while the other one is pending.
+    let demote = UserPatch {
+        role: Some(Role::User),
+        ..UserPatch::default()
+    };
+    let error = users
+        .update(root.id, &demote, at(1))
+        .await
+        .expect_err("last");
+    assert!(matches!(error, AuthError::LastAdministrator), "{error:?}");
+    let approved = users
+        .update(jane.id, &APPROVE, at(2))
+        .await
+        .expect("approved");
+    assert!(!approved.is_pending());
+    assert_eq!(users.administrators().await.expect("counted"), 2);
+    users
+        .update(root.id, &demote, at(3))
+        .await
+        .expect("demoted");
+    // Other changes leave the pending state alone.
+    let (sam, _) = identities
+        .link(&key("oid-sam"), new_user("sam", Role::User), true)
+        .await
+        .expect("linked");
+    let disable = UserPatch {
+        disabled: Some(true),
+        ..UserPatch::default()
+    };
+    let disabled = users
+        .update(sam.id, &disable, at(4))
+        .await
+        .expect("disabled");
+    assert_eq!(disabled.pending_since, Some(at(0)));
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn deleting_an_account_removes_its_links(pool: PgPool) {
+    let (users, identities) = repositories(&pool);
+    create(&users, "root", Role::Administrator).await;
+    let (jane, _) = identities
+        .link(&key("oid-jane"), new_user("jane", Role::User), false)
+        .await
+        .expect("linked");
+    assert!(users.delete(jane.id).await.expect("deleted"));
+    assert!(
+        identities
+            .find(&key("oid-jane"))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // The same person signs in again: a new account.
+    let (again, new) = identities
+        .link(&key("oid-jane"), new_user("jane", Role::User), false)
+        .await
+        .expect("linked");
+    assert!(new);
+    assert_ne!(again.id, jane.id);
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn microsoft_sign_in_runs_on_postgres(pool: PgPool) {
+    let fakes = Fakes::new();
+    fakes.verifier.accept(
+        "jwt.jane",
+        FakeVerifier::identity("oid-jane", Some("jane@example.com"), Some("Jane Doe")),
+    );
+    let ports = Ports::new(
+        Arc::new(SqlxUserRepository::new(pool.clone())),
+        Arc::new(SqlxSessionRepository::new(pool.clone())),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    )
+    .identities(Arc::new(SqlxIdentityRepository::new(pool.clone())))
+    .microsoft(fakes.verifier.clone());
+    let microsoft = MicrosoftConfig::builder(FAKE_TENANT, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        .build()
+        .expect("valid");
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Microsoft])
+        .microsoft(microsoft)
+        .setup_token("a-long-enough-setup-token")
+        .build()
+        .expect("valid");
+    let auth = AuthService::new(ports, config).await.expect("starts");
+    let jane = auth.verify("jwt.jane").await.expect("verified");
+    assert!(jane.pending);
+    assert_eq!(jane.username.as_str(), "jane");
+    assert_eq!(
+        auth.verify("jwt.jane").await.expect("again").user_id,
+        jane.user_id
+    );
+    let admin = auth
+        .microsoft()
+        .expect("microsoft")
+        .setup(&jane, Some("a-long-enough-setup-token"))
+        .await
+        .expect("claimed");
+    assert_eq!(admin.role, Role::Administrator);
+    let me = auth.me(&jane).await.expect("found");
+    assert_eq!(me.display_name.as_str(), "Jane Doe");
+    assert!(!auth.setup_status().await.expect("status").needs_setup);
+}

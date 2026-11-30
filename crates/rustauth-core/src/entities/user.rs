@@ -19,6 +19,10 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub lockout: Lockout,
+    /// Set means the account is tentative: a first sign-in with an identity provider created it,
+    /// and it waits for the application or an administrator to approve it. The guard refuses it
+    /// except on routes that admit pending accounts.
+    pub pending_since: Option<DateTime<Utc>>,
 }
 
 impl User {
@@ -26,9 +30,15 @@ impl User {
         self.disabled_at.is_some()
     }
 
-    /// An administrator that is not disabled: the kind the last-administrator guard protects.
+    /// Whether the account still waits for approval ([`User::pending_since`]).
+    pub fn is_pending(&self) -> bool {
+        self.pending_since.is_some()
+    }
+
+    /// An approved administrator that is not disabled: the kind the last-administrator guard
+    /// protects, and whose existence ends first-run setup.
     pub fn is_active_administrator(&self) -> bool {
-        self.role == Role::Administrator && !self.is_disabled()
+        self.role == Role::Administrator && !self.is_disabled() && !self.is_pending()
     }
 
     /// This user with `patch` applied at `at`. Disabling an already disabled account keeps the
@@ -47,6 +57,11 @@ impl User {
                 .unwrap_or_else(|| self.display_name.clone()),
             role: patch.role.unwrap_or(self.role),
             disabled_at,
+            pending_since: if patch.approve {
+                None
+            } else {
+                self.pending_since
+            },
             updated_at: at,
             ..self.clone()
         }
@@ -82,6 +97,8 @@ pub struct UserPatch {
     pub display_name: Option<DisplayName>,
     pub role: Option<Role>,
     pub disabled: Option<bool>,
+    /// Approves a pending account (clears [`User::pending_since`]); no effect on others.
+    pub approve: bool,
 }
 
 impl UserPatch {
@@ -90,10 +107,10 @@ impl UserPatch {
     }
 }
 
-/// What `AuthService::register` decided before the repository lock: whether open registration is
-/// on and whether the caller presented the right setup token. The repository counts users again
-/// inside its lock and calls [`RegisterPolicy::decide`], so two concurrent first registrations
-/// produce exactly one administrator.
+/// What `PasswordService::register` decided before the repository lock: whether open
+/// registration is on and whether the caller presented the right setup token. The repository
+/// counts the active administrators again inside its lock and calls [`RegisterPolicy::decide`],
+/// so two concurrent first registrations produce exactly one administrator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RegisterPolicy {
     pub registration_open: bool,
@@ -101,11 +118,12 @@ pub struct RegisterPolicy {
 }
 
 impl RegisterPolicy {
-    /// The role for a new self-registered account, given the number of accounts that `existing`
-    /// already counts. The first account becomes an administrator and needs the setup token;
-    /// later ones need open registration and become plain users.
-    pub fn decide(&self, existing: u64) -> AuthResult<Role> {
-        if existing == 0 {
+    /// The role for a new self-registered account, given the number of active administrators
+    /// ([`User::is_active_administrator`]) that `administrators` counts. While there is none
+    /// (first-run setup), the account becomes an administrator and needs the setup token;
+    /// afterwards registration must be open and creates plain users.
+    pub fn decide(&self, administrators: u64) -> AuthResult<Role> {
+        if administrators == 0 {
             if self.setup_token_ok {
                 Ok(Role::Administrator)
             } else {
@@ -134,6 +152,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             lockout: Lockout::default(),
+            pending_since: None,
         }
     }
 
@@ -234,5 +253,30 @@ mod tests {
         // Removing someone who is not an enabled administrator never trips the guard.
         assert!(user(Role::User).ensure_admin_remains(None, 0).is_ok());
         assert!(disabled.ensure_admin_remains(None, 0).is_ok());
+    }
+
+    #[test]
+    fn pending_administrators_do_not_count() {
+        let mut pending = user(Role::Administrator);
+        pending.pending_since = Some(pending.created_at);
+        assert!(pending.is_pending());
+        assert!(!pending.is_active_administrator());
+        assert!(pending.ensure_admin_remains(None, 0).is_ok());
+    }
+
+    #[test]
+    fn approving_clears_the_pending_state_only() {
+        let mut pending = user(Role::User);
+        pending.pending_since = Some(pending.created_at);
+        let at = pending.created_at + chrono::TimeDelta::hours(1);
+        let approve = UserPatch {
+            approve: true,
+            ..UserPatch::default()
+        };
+        assert!(!approve.is_empty());
+        let approved = pending.patched(&approve, at);
+        assert!(!approved.is_pending());
+        assert_eq!(approved.role, Role::User);
+        assert!(pending.patched(&UserPatch::default(), at).is_pending());
     }
 }

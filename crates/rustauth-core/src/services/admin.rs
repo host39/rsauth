@@ -1,26 +1,44 @@
 //! `AdminService`: account administration. Every operation requires an administrator.
+//!
+//! The operations that belong to password sign-in (creating an account with a temporary
+//! password, resetting a password, unlocking) hold the password hasher only while `password` is
+//! enabled; otherwise they fail before any password code runs.
+
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use crate::entities::{Lockout, NewPassword, NewUser, Principal, User};
+use crate::config::AuthConfig;
+use crate::entities::{Lockout, NewPassword, NewUser, Principal, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
-use crate::ports::Ports;
+use crate::ports::{Clock, PasswordHasher, Ports, SessionRepository, UserRepository};
 use crate::services::inputs::{NewAccount, UserChanges};
-use crate::values::{Page, Role, UserId};
+use crate::values::{AuthMethod, Page, Role, UserId};
 
 pub struct AdminService {
-    ports: Ports,
+    users: Arc<dyn UserRepository>,
+    sessions: Arc<dyn SessionRepository>,
+    clock: Arc<dyn Clock>,
+    /// Present only while password sign-in is enabled.
+    hasher: Option<Arc<dyn PasswordHasher>>,
 }
 
 impl AdminService {
-    pub fn new(ports: Ports) -> Self {
-        Self { ports }
+    /// Administration over `ports`, with the password operations only while `config` enables
+    /// password sign-in.
+    pub fn new(ports: Ports, config: &AuthConfig) -> Self {
+        Self {
+            hasher: config.enabled(AuthMethod::Password).then_some(ports.hasher),
+            users: ports.users,
+            sessions: ports.sessions,
+            clock: ports.clock,
+        }
     }
 
     /// A page of accounts ordered by username, plus the total count.
     pub async fn list(&self, actor: &Principal, page: Page) -> AuthResult<(Vec<User>, u64)> {
         actor.require(Role::Administrator)?;
-        self.ports.users.list(page).await
+        self.users.list(page).await
     }
 
     pub async fn get(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
@@ -28,13 +46,14 @@ impl AdminService {
         self.fetch(id).await
     }
 
-    /// Creates an account with a temporary password and any role.
+    /// Creates an account with a temporary password and any role. `MethodDisabled` while
+    /// password sign-in is off.
     pub async fn create(&self, actor: &Principal, account: NewAccount) -> AuthResult<User> {
         actor.require(Role::Administrator)?;
-        let now = self.ports.clock.now();
-        let hash = self.ports.hasher.hash(&account.password).await?;
+        let hasher = self.hasher()?;
+        let now = self.clock.now();
+        let hash = hasher.hash(&account.password).await?;
         let user = self
-            .ports
             .users
             .create(
                 NewUser {
@@ -62,7 +81,8 @@ impl AdminService {
     /// Changes display name, role, disabled state, or password. Any change revokes every session
     /// of that user (the actor's own included, when they change themselves), and a password reset
     /// also unlocks the account. Refuses to demote or disable the last enabled administrator
-    /// (`LastAdministrator`). Without changes, returns the user untouched.
+    /// (`LastAdministrator`). Without changes, returns the user untouched. A password reset while
+    /// password sign-in is off fails validation on `password` before anything changes.
     pub async fn update(
         &self,
         actor: &Principal,
@@ -74,20 +94,28 @@ impl AdminService {
             return self.fetch(id).await;
         }
         let UserChanges { patch, password } = changes;
-        let now = self.ports.clock.now();
+        let now = self.clock.now();
         let hash = match &password {
-            Some(password) => Some(self.ports.hasher.hash(password).await?),
+            Some(password) => {
+                let Some(hasher) = &self.hasher else {
+                    return Err(AuthError::validation(
+                        "password",
+                        "Password sign-in is not enabled.",
+                    ));
+                };
+                Some(hasher.hash(password).await?)
+            }
             None => None,
         };
         let mut user = if patch.is_empty() {
             self.fetch(id).await?
         } else {
-            self.ports.users.update(id, &patch, now).await?
+            self.users.update(id, &patch, now).await?
         };
         if let Some(hash) = hash {
             self.reset_password(actor, &mut user, hash, now).await?;
         }
-        let revoked = self.ports.sessions.delete_all(id, None).await?;
+        let revoked = self.sessions.delete_all(id, None).await?;
         tracing::info!(
             actor_id = %actor.user_id,
             user_id = %id,
@@ -105,8 +133,8 @@ impl AdminService {
         hash: String,
         at: DateTime<Utc>,
     ) -> AuthResult<()> {
-        self.ports.users.set_password(user.id, hash, at).await?;
-        self.ports.users.unlock(user.id).await?;
+        self.users.set_password(user.id, hash, at).await?;
+        self.users.unlock(user.id).await?;
         if !user.lockout.is_clear() {
             tracing::info!(user_id = %user.id, by = %actor.user_id, "rustauth.login.unlocked");
         }
@@ -115,20 +143,35 @@ impl AdminService {
         Ok(())
     }
 
-    /// Clears the account's lockout so the user can sign in again at once.
+    /// Clears the account's lockout so the user can sign in again at once. `MethodDisabled`
+    /// while password sign-in (whose brute-force protection locks accounts) is off.
     pub async fn unlock(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
         actor.require(Role::Administrator)?;
+        self.hasher()?;
         self.fetch(id).await?;
-        self.ports.users.unlock(id).await?;
+        self.users.unlock(id).await?;
         tracing::info!(user_id = %id, by = %actor.user_id, "rustauth.login.unlocked");
         Ok(())
+    }
+
+    /// Approves a pending account, so it can use the application. An account that is not
+    /// pending is returned unchanged.
+    pub async fn approve(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
+        actor.require(Role::Administrator)?;
+        let patch = UserPatch {
+            approve: true,
+            ..UserPatch::default()
+        };
+        let user = self.users.update(id, &patch, self.clock.now()).await?;
+        tracing::info!(actor_id = %actor.user_id, user_id = %id, "rustauth.admin.user-approved");
+        Ok(user)
     }
 
     /// Deletes the account with its credential and sessions. Refuses to delete the last enabled
     /// administrator (`LastAdministrator`).
     pub async fn delete(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
         actor.require(Role::Administrator)?;
-        if !self.ports.users.delete(id).await? {
+        if !self.users.delete(id).await? {
             return Err(AuthError::not_found("User"));
         }
         tracing::info!(actor_id = %actor.user_id, user_id = %id, "rustauth.admin.user-deleted");
@@ -136,11 +179,17 @@ impl AdminService {
     }
 
     async fn fetch(&self, id: UserId) -> AuthResult<User> {
-        self.ports
-            .users
+        self.users
             .get(id)
             .await?
             .ok_or(AuthError::not_found("User"))
+    }
+
+    /// The password hasher, or `MethodDisabled` while password sign-in is off.
+    fn hasher(&self) -> AuthResult<&Arc<dyn PasswordHasher>> {
+        self.hasher.as_ref().ok_or(AuthError::MethodDisabled {
+            method: AuthMethod::Password.as_str(),
+        })
     }
 }
 

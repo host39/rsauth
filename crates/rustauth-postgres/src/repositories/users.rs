@@ -1,6 +1,7 @@
 //! `SqlxUserRepository`: accounts, password credentials, and lockout state in `auth.users` and
 //! `auth.password_credentials`, plus the lockout state of usernames without an account in
-//! `auth.login_failures`.
+//! `auth.login_failures`. First-run setup and the last-administrator guard count active
+//! administrators: approved (`pending_since IS NULL`), enabled ones.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -39,9 +40,33 @@ impl SqlxUserRepository {
         role: Role,
         credential: NewPassword,
     ) -> AuthResult<User> {
+        let user_id = user.id;
+        let created = Self::add(conn, user, role, false).await?;
+        sqlx::query(
+            "INSERT INTO auth.password_credentials (changed_at, user_id, hash) VALUES ($1, $2, $3)",
+        )
+        .bind(credential.changed_at)
+        .bind(user_id.as_uuid())
+        .bind(&credential.hash)
+        .execute(&mut *conn)
+        .await
+        .map_err(internal("rustauth.users.insert.failed"))?;
+        Ok(created)
+    }
+
+    /// Inserts the user with `role` and no credential on `conn` (inside the caller's
+    /// transaction), pending since its creation when `pending` is set. `UsernameTaken` when the
+    /// name is in use.
+    pub(crate) async fn add(
+        conn: &mut PgConnection,
+        user: NewUser,
+        role: Role,
+        pending: bool,
+    ) -> AuthResult<User> {
         let row: UserRow = sqlx::query_as(concat!(
-            "INSERT INTO auth.users AS u (created_at, updated_at, id, username, display_name, role) ",
-            "VALUES ($1, $1, $2, $3, $4, $5) RETURNING ",
+            "INSERT INTO auth.users AS u ",
+            "(created_at, updated_at, id, username, display_name, role, pending_since) ",
+            "VALUES ($1, $1, $2, $3, $4, $5, $6) RETURNING ",
             user_columns!()
         ))
         .bind(user.created_at)
@@ -49,6 +74,7 @@ impl SqlxUserRepository {
         .bind(user.username.as_str())
         .bind(user.display_name.as_str())
         .bind(role.as_str())
+        .bind(pending.then_some(user.created_at))
         .fetch_one(&mut *conn)
         .await
         .map_err(|error| {
@@ -58,16 +84,23 @@ impl SqlxUserRepository {
                 AuthError::internal("rustauth.users.insert.failed", error)
             }
         })?;
-        sqlx::query(
-            "INSERT INTO auth.password_credentials (changed_at, user_id, hash) VALUES ($1, $2, $3)",
-        )
-        .bind(credential.changed_at)
-        .bind(user.id.as_uuid())
-        .bind(&credential.hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(internal("rustauth.users.insert.failed"))?;
         User::try_from(row)
+    }
+
+    /// The active administrators ([`User::is_active_administrator`]) on `conn`.
+    pub(crate) async fn administrators_on(
+        conn: &mut PgConnection,
+        key: &'static str,
+    ) -> AuthResult<u64> {
+        let total: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM auth.users ",
+            "WHERE role = $1 AND disabled_at IS NULL AND pending_since IS NULL"
+        ))
+        .bind(Role::Administrator.as_str())
+        .fetch_one(conn)
+        .await
+        .map_err(internal(key))?;
+        Ok(count(total))
     }
 
     /// The user with `id`, locked for the rest of the transaction on `conn`.
@@ -110,15 +143,16 @@ impl SqlxUserRepository {
         row.map(Lockout::try_from).transpose()
     }
 
-    /// Enabled administrators other than `id`, for [`User::ensure_admin_remains`].
+    /// Active administrators other than `id`, for [`User::ensure_admin_remains`].
     async fn other_admins(
         conn: &mut PgConnection,
         id: UserId,
         key: &'static str,
     ) -> AuthResult<u64> {
-        let others: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM auth.users WHERE id <> $1 AND role = $2 AND disabled_at IS NULL",
-        )
+        let others: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM auth.users WHERE id <> $1 AND role = $2 ",
+            "AND disabled_at IS NULL AND pending_since IS NULL"
+        ))
         .bind(id.as_uuid())
         .bind(Role::Administrator.as_str())
         .fetch_one(&mut *conn)
@@ -139,11 +173,8 @@ impl UserRepository for SqlxUserRepository {
         const KEY: &str = "rustauth.users.register.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         advisory_lock(&mut tx, KEY).await?;
-        let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.users")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(internal(KEY))?;
-        let role = policy.decide(count(existing))?;
+        let administrators = Self::administrators_on(&mut tx, KEY).await?;
+        let role = policy.decide(administrators)?;
         let user = Self::insert(&mut tx, user, role, credential).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(user)
@@ -240,8 +271,8 @@ impl UserRepository for SqlxUserRepository {
         // from a newer release reads as `user`) stays as stored unless the patch replaces it.
         let row: UserRow = sqlx::query_as(concat!(
             "UPDATE auth.users AS u SET display_name = COALESCE($2, u.display_name), ",
-            "role = COALESCE($3, u.role), disabled_at = $4, updated_at = $5 ",
-            "WHERE u.id = $1 RETURNING ",
+            "role = COALESCE($3, u.role), disabled_at = $4, updated_at = $5, ",
+            "pending_since = $6 WHERE u.id = $1 RETURNING ",
             user_columns!()
         ))
         .bind(id.as_uuid())
@@ -249,6 +280,7 @@ impl UserRepository for SqlxUserRepository {
         .bind(patch.role.map(|role| role.as_str()))
         .bind(next.disabled_at)
         .bind(next.updated_at)
+        .bind(next.pending_since)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal(KEY))?;
@@ -289,6 +321,12 @@ impl UserRepository for SqlxUserRepository {
             .await
             .map_err(internal("rustauth.users.count.failed"))?;
         Ok(count(total))
+    }
+
+    async fn administrators(&self) -> AuthResult<u64> {
+        const KEY: &str = "rustauth.users.administrators.failed";
+        let mut conn = self.pool.acquire().await.map_err(internal(KEY))?;
+        Self::administrators_on(&mut conn, KEY).await
     }
 
     async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {

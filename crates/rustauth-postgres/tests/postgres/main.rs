@@ -4,6 +4,7 @@
 //! at (`make test-db` uses the server's `postgres` maintenance database for that). The tests are
 //! ignored by default, so `make test` needs no database.
 
+mod identities;
 mod migrate;
 mod newer;
 mod services;

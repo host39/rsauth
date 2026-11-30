@@ -1,4 +1,4 @@
-//! `AuthService` under concurrency: password checks held back by a gate so that many sign-ins
+//! `PasswordService` under concurrency: password checks held back by a gate so that many sign-ins
 //! run at once, as a burst against a real server would. The lockout and the per-IP limit must
 //! hold for attempts that are still running, and storage shared by several instances must give
 //! every instance the same answers.
@@ -15,7 +15,7 @@ use crate::entities::{NewPassword, NewUser, Principal, User};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, PasswordHasher, Ports, UserRepository};
 use crate::services::fixture::{PASSWORD, SETUP, WRONG, client, client_at};
-use crate::services::{AdminService, AuthService, UserChanges};
+use crate::services::{AdminService, AuthService, PasswordService, UserChanges};
 use crate::testing::{FakeHasher, Fakes};
 use crate::values::{Assurance, DisplayName, Password, Role, SessionId, UserId, Username};
 
@@ -65,6 +65,7 @@ struct Setup {
     fakes: Fakes,
     gate: Arc<Gate>,
     auth: Arc<AuthService>,
+    password: Arc<PasswordService>,
 }
 
 async fn setup(config: AuthConfig) -> Setup {
@@ -75,10 +76,12 @@ async fn setup(config: AuthConfig) -> Setup {
         ..fakes.ports()
     };
     let auth = AuthService::new(ports, config).await.expect("starts");
+    let password = auth.password().expect("password sign-in").clone();
     Setup {
         fakes,
         gate,
         auth: Arc::new(auth),
+        password,
     }
 }
 
@@ -138,7 +141,7 @@ async fn burst(
     let count = logins.len();
     let before = setup.gate.started();
     for (username, password, ip) in logins {
-        let auth = setup.auth.clone();
+        let auth = setup.password.clone();
         let finished = finished.clone();
         running.spawn(async move {
             let result = auth
@@ -178,7 +181,7 @@ async fn a_burst_gets_no_more_password_checks_than_the_threshold() {
 
     // The right password, while those five run: refused before any hashing.
     let error = setup
-        .auth
+        .password
         .login("alice", PASSWORD.to_owned(), &client())
         .await
         .expect_err("window full");
@@ -203,7 +206,7 @@ async fn a_burst_gets_no_more_password_checks_than_the_threshold() {
 
     // Locked now: the right password still fails, without a check.
     let error = setup
-        .auth
+        .password
         .login("alice", PASSWORD.to_owned(), &client())
         .await
         .expect_err("locked");
@@ -221,7 +224,7 @@ async fn a_lock_set_during_the_right_password_check_wins() {
     setup.gate.allow(4);
     for _ in 0..4 {
         setup
-            .auth
+            .password
             .login("alice", WRONG.to_owned(), &client())
             .await
             .expect_err("wrong");
@@ -252,7 +255,7 @@ async fn a_right_password_running_beside_the_last_failure_cannot_be_undone_by_it
     setup.gate.allow(3);
     for _ in 0..3 {
         setup
-            .auth
+            .password
             .login("alice", WRONG.to_owned(), &client())
             .await
             .expect_err("wrong");
@@ -314,6 +317,7 @@ async fn unknown_usernames_lock_like_accounts_on_every_instance() {
     account(&fakes, "alice").await;
     for attempt in 1..=6 {
         let service = if attempt % 2 == 1 { &first } else { &second };
+        let service = service.password().expect("password sign-in");
         let real = service
             .login("alice", WRONG.to_owned(), &client())
             .await
@@ -343,6 +347,7 @@ async fn input_that_is_no_username_never_shares_a_lockout_with_one() {
     let auth = AuthService::new(fakes.ports(), config())
         .await
         .expect("starts");
+    let auth = auth.password().expect("password sign-in");
     account(&fakes, "kevin").await;
     // U+212A KELVIN SIGN lowercases to an ASCII `k` in Unicode, but is no valid username.
     for _ in 0..5 {
@@ -372,10 +377,13 @@ async fn input_that_is_no_username_never_shares_a_lockout_with_one() {
 #[tokio::test]
 async fn an_administrator_reset_during_the_check_withdraws_the_sign_in() {
     let setup = setup(config()).await;
-    let admin = AdminService::new(Ports {
-        hasher: setup.gate.clone(),
-        ..setup.fakes.ports()
-    });
+    let admin = AdminService::new(
+        Ports {
+            hasher: setup.gate.clone(),
+            ..setup.fakes.ports()
+        },
+        &config(),
+    );
     let victim = account(&setup.fakes, "victim").await;
     // The attacker knows the old password; the sign-in is held at its check.
     let logins = vec![("victim".to_owned(), PASSWORD, "203.0.113.7")];
@@ -406,7 +414,7 @@ async fn a_sign_in_with_the_old_password_does_not_outlive_a_password_change() {
     let owner = account(&setup.fakes, "owner").await;
     setup.gate.allow(1);
     let signed = setup
-        .auth
+        .password
         .login("owner", PASSWORD.to_owned(), &client())
         .await
         .expect("signed in");
@@ -418,7 +426,7 @@ async fn a_sign_in_with_the_old_password_does_not_outlive_a_password_change() {
     // The owner changes the password while an attacker signs in with the old one; both checks
     // are held back, then run in either order.
     let change = {
-        let auth = setup.auth.clone();
+        let auth = setup.password.clone();
         tokio::spawn(async move {
             let new = Password::new("a brand new password".to_owned()).expect("valid");
             auth.change_password(&current, PASSWORD.to_owned(), new, &client())
@@ -426,7 +434,7 @@ async fn a_sign_in_with_the_old_password_does_not_outlive_a_password_change() {
         })
     };
     let attacker = {
-        let auth = setup.auth.clone();
+        let auth = setup.password.clone();
         tokio::spawn(async move {
             auth.login("owner", PASSWORD.to_owned(), &client_at("203.0.113.7"))
                 .await
@@ -446,11 +454,11 @@ async fn a_sign_in_with_the_old_password_does_not_outlive_a_password_change() {
 }
 
 fn principal(role: Role) -> Principal {
-    Principal {
-        user_id: UserId::generate(),
-        username: Username::new("someone").expect("valid"),
+    Principal::new(
+        UserId::generate(),
+        Username::new("someone").expect("valid"),
         role,
-        session_id: SessionId::generate(),
-        assurance: Assurance::Aal1,
-    }
+        SessionId::generate(),
+    )
+    .assurance(Assurance::Aal1)
 }

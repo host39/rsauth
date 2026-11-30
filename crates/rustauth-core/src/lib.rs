@@ -2,7 +2,9 @@
 //!
 //! Services hold their ports as `Arc<dyn Trait>` (bundled in [`Ports`]). Adapter crates implement
 //! the ports (`rustauth-crypto` for password hashing and session tokens, `rustauth-postgres` for
-//! storage), and the `rustauth` facade wires them together.
+//! storage, `rustauth-microsoft` for Microsoft access tokens), and the `rustauth` facade wires
+//! them together. Each sign-in method has its own service ([`PasswordService`],
+//! [`MicrosoftService`]), built only while the configuration enables it.
 //!
 //! This crate must not depend on HTTP, database, OpenAPI, TypeScript, or hashing crates, or on any
 //! other rustauth crate (`make boundaries`). See `docs/design/rustauth.md` for the domain model.
@@ -19,18 +21,22 @@ pub mod services;
 pub mod testing;
 pub mod values;
 
-pub use crate::config::{AuthConfig, AuthConfigBuilder, ConfigError};
+pub use crate::config::{
+    AuthConfig, AuthConfigBuilder, ConfigError, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig,
+    NewAccounts,
+};
 pub use crate::entities::{
-    Lockout, NewPassword, NewUser, PasswordCredential, Principal, RegisterPolicy, Reservation,
-    Session, Subject, User, UserPatch,
+    Identity, IdentityKey, Lockout, NewPassword, NewUser, PasswordCredential, Principal, Provider,
+    RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
-    Clock, PasswordHasher, Ports, SessionRepository, SystemClock, TokenIssuer, UserRepository,
+    Clock, IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
+    SystemClock, TokenIssuer, UserRepository,
 };
 pub use crate::services::{
-    AdminService, AuthService, LoginGuard, NewAccount, RateLimiter, Registration, SetupStatus,
-    SignedIn, Slot, UserChanges,
+    AdminService, AuthService, LoginGuard, MicrosoftService, NewAccount, PasswordService,
+    RateLimiter, Registration, SetupStatus, SignedIn, Slot, UserChanges,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ClientInfo, DisplayName, IpRange, Page, Password, Role, SessionId,

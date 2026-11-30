@@ -2,14 +2,19 @@
 
 use crate::entities::{Session, User, UserPatch};
 use crate::error::AuthResult;
-use crate::values::{DisplayName, Password, Role, SessionToken, Username};
+use crate::values::{AuthMethod, DisplayName, Password, Role, SessionToken, Username};
 
-/// What `GET /auth/setup` reports, for first-run screens.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What `GET /auth/setup` reports, for first-run and sign-in screens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct SetupStatus {
-    /// No account exists yet: the next registration needs the setup token.
+    /// No active administrator exists yet: the first one needs the setup token (with password
+    /// registration, or the Microsoft setup route).
     pub needs_setup: bool,
+    /// Password sign-ups are open (always `false` while password sign-in is off).
     pub registration_open: bool,
+    /// The enabled sign-in methods, so a client shows only those.
+    pub methods: Vec<AuthMethod>,
 }
 
 /// A successful registration or sign-in. `token` is shown to the client once; only its hash is
