@@ -186,10 +186,7 @@ impl AuthService {
     }
 
     /// See [`PasswordService::register`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn register(
         &self,
         input: Registration,
@@ -202,10 +199,7 @@ impl AuthService {
     }
 
     /// See [`PasswordService::login`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn login(
         &self,
         username: &str,
@@ -218,19 +212,13 @@ impl AuthService {
     }
 
     /// See [`PasswordService::logout`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn logout(&self, principal: &Principal) -> AuthResult<()> {
         self.password_method()?.logout(principal).await
     }
 
     /// See [`PasswordService::change_password`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn change_password(
         &self,
         principal: &Principal,
@@ -244,28 +232,19 @@ impl AuthService {
     }
 
     /// See [`PasswordService::sessions`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn sessions(&self, principal: &Principal) -> AuthResult<Vec<Session>> {
         self.password_method()?.sessions(principal).await
     }
 
     /// See [`PasswordService::revoke`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn revoke(&self, principal: &Principal, id: SessionId) -> AuthResult<()> {
         self.password_method()?.revoke(principal, id).await
     }
 
     /// See [`PasswordService::revoke_others`].
-    #[deprecated(
-        since = "0.2.0",
-        note = "use `AuthService::password()` (`RsAuth::password()`)"
-    )]
+    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
     pub async fn revoke_others(&self, principal: &Principal) -> AuthResult<u64> {
         self.password_method()?.revoke_others(principal).await
     }

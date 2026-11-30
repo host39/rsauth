@@ -7,10 +7,11 @@
 //!
 //! The library is functions first: [`AuthService`] (`auth.service()`), the services of the enabled
 //! sign-in methods ([`PasswordService`] at `auth.password()`, [`MicrosoftService`] at
-//! `auth.microsoft()`), and [`AdminService`] (`auth.admin()`) hold every operation, and [`bearer`], [`client_ip`], [`AuthError::status`],
-//! and [`AuthError::public_message`] read and answer requests on plain strings, so any HTTP
-//! framework (or none) can use them. The axum adapter (routes, guard layer, extractors) is the
-//! opt-in `axum` feature; see the README and `docs/integration.md` for it.
+//! `auth.microsoft()`), and [`AdminService`] (`auth.admin()`) hold every operation, and
+//! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
+//! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
+//! adapter (routes, guard layer, extractors) and the Microsoft verifier are the opt-in `axum` and
+//! `microsoft` features; see the README and `docs/integration.md` for them.
 //!
 //! ```no_run
 //! use std::collections::HashMap;
@@ -71,7 +72,7 @@
 //!   (`default-features = false, features = ["migrate"]` pulls in no HTTP, OpenAPI, or hashing
 //!   crates).
 //! - `contracts`: the request and response DTOs (`contracts`).
-//! - `microsoft` (default): Microsoft sign-in's token verifier (`microsoft`), with the HTTPS
+//! - `microsoft` (opt-in): Microsoft sign-in's token verifier (`microsoft`), with the HTTPS
 //!   client for the tenant's signing keys. Whether it runs is decided at startup
 //!   (`AUTH_METHODS`).
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.

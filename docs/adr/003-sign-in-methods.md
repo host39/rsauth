@@ -22,7 +22,7 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 - A method that is off has no service object, no routes, and no token checks. Its settings are not read. Password sign-in off means no Argon2 work at startup; Microsoft sign-in off means no verifier, no key fetch, and no HTTP client.
 - `AuthService::identify` (used by the guard) sends a bearer token with a `.` (a JSON Web Token) only to Microsoft sign-in and any other token only to the session lookup of password sign-in. While a method is off, its kind of token is refused before it is read, so while password sign-in is off no existing session verifies. `AuthService::verify` does the same and also refuses pending accounts, the safe default for code outside the guard.
 - Administration operations that belong to password sign-in (create with a temporary password, password reset, unlock) hold the hasher only while password sign-in is on, and administration revokes sessions only while it is on. Sessions left from before verify again if password sign-in is turned back on within their lifetime; their accounts' current role and state still apply, since the principal is read from the database on every request.
-- The facade's `microsoft` feature (on by default) compiles the verifier and its HTTPS client in; a crate that only migrates (`migrate` feature) stays free of them. Startup selection stays the mechanism that decides what runs.
+- The facade's `microsoft` feature (opt-in since [ADR-004](./004-functions-first.md)) compiles the verifier and its HTTPS client in; a crate that only migrates (`migrate` feature) stays free of them. Startup selection stays the mechanism that decides what runs.
 
 ### Microsoft Sign-In
 
@@ -46,7 +46,7 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 ### Negative
 
 - Microsoft-signed-in callers have no session to list or revoke; their access ends when the token expires or the account is disabled. Deleting their account does not end it: the next token creates a new account (pending by default).
-- The default `microsoft` feature turns on rustls's `ring` provider in every application that keeps default features; one that also has the `aws-lc-rs` provider must install a process-wide provider before calling `ClientConfig::builder()` or `ServerConfig::builder()`.
+- The `microsoft` feature turns on rustls's `ring` provider in every application that turns it on; one that also has the `aws-lc-rs` provider must install a process-wide provider before calling `ClientConfig::builder()` or `ServerConfig::builder()`.
 - Every request with a Microsoft token costs an RSA verification and one database read; the first request of a new person also writes an account.
 - `Principal::session_id` became an `Option`, `AdminService::new` takes the configuration, and setup counts active administrators instead of accounts: applications that use these directly need the upgrade notes.
 - Multi-tenant registrations, v1.0 tokens, and app-only tokens are not supported.

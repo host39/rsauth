@@ -460,7 +460,7 @@ The library is developed and released on its own schedule. New features (for exa
 ### Versions and Releases
 
 - Semantic version tags `vMAJOR.MINOR.PATCH`. Before 1.0, a minor bump may break; every break is listed in [`CHANGELOG.md`](../../CHANGELOG.md) under "Upgrade Notes" with the exact steps.
-- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "v0.2.0" }` (a `rev` is fine before the tag; `v0.1.0` shipped as the package `rustauth`). The npm package `@rsauth/contracts` carries the same version.
+- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "<release>" }` (a `rev` until a release tag is on GitHub; versions stay `0.1.0` until the owner names the next one). The npm package `@rsauth/contracts` carries the same version.
 - The facade crate `rsauth` is the only supported Rust surface. The inner crates may change in any release.
 
 ### Schema Ownership
