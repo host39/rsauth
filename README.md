@@ -108,7 +108,8 @@ Only the routes of the enabled sign-in methods exist (the Method column).
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods }` |
-| `GET`, `PATCH /auth/me` | any | user, pending too | The caller's account (`pending` says whether it waits for approval); change the display name |
+| `GET /auth/me` | any | user, pending too | The caller's account (`pending` says whether it waits for approval) |
+| `PATCH /auth/me` | any | user | Change the display name |
 | `GET /admin/users` | any | administrator | List (paged) |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | any | administrator | Read, change (role, disabled, display name, password reset), delete |
 | `POST /admin/users/{id}/approve` | any | administrator | Approve a pending account |
@@ -129,7 +130,7 @@ Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...]
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rustauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rustauth.md#configuration).
 
 ## Example Server
 

@@ -159,6 +159,7 @@ pub struct RustAuthBuilder {
     allow_newer_schema: bool,
     #[cfg(feature = "microsoft")]
     microsoft_keys: Option<Arc<dyn rustauth_microsoft::KeySource>>,
+    #[cfg(feature = "testing")]
     verifier: Option<Arc<dyn rustauth_core::IdentityVerifier>>,
 }
 
@@ -200,9 +201,10 @@ impl RustAuthBuilder {
     }
 
     /// Replaces the Microsoft token verifier altogether, also with [`RustAuthBuilder::pool`]:
-    /// for integration tests against a real database that sign in without Microsoft. Never use
-    /// one in production that does not check signatures. Used only while Microsoft sign-in is
-    /// enabled.
+    /// for integration tests against a real database that sign in without Microsoft (feature
+    /// `testing`, so production builds cannot skip signature checks this way). Used only while
+    /// Microsoft sign-in is enabled.
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn microsoft_verifier(
         mut self,
@@ -242,6 +244,7 @@ impl RustAuthBuilder {
             }
             Storage::Ports(ports) => ports,
         };
+        #[cfg(feature = "testing")]
         let ports = match self.verifier {
             Some(verifier) if config.enabled(AuthMethod::Microsoft) => ports.microsoft(verifier),
             _ => ports,

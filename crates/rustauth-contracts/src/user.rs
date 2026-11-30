@@ -51,8 +51,8 @@ pub struct UserResponse {
     /// A disabled account cannot sign in and its sessions stop working.
     pub disabled: bool,
     /// A first sign-in with an identity provider created the account, and it waits for
-    /// approval: only `GET` and `PATCH /auth/me` (and routes the application opens to pending
-    /// accounts) answer it.
+    /// approval: only `GET /auth/me` (and routes the application opens to pending accounts)
+    /// answer it.
     #[serde(default)]
     pub pending: bool,
     /// End of the most recent lockout after repeated wrong passwords. The account is locked

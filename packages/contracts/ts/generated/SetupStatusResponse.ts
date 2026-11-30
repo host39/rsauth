@@ -15,6 +15,7 @@ needsSetup: boolean,
  */
 registrationOpen: boolean, 
 /**
- * The sign-in methods this server accepts, so a client offers only those.
+ * The sign-in methods this server accepts, so a client offers only those. A method this
+ * release does not know (from a newer server) is skipped when reading.
  */
 methods: Array<SignInMethod>, };

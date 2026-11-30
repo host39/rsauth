@@ -18,8 +18,11 @@ ts = ["dep:ts-rs"]
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `no-serde-warnings`: ts-rs does not read `deserialize_with` (the lenient `methods` reader),
+# which changes nothing in the generated type.
 ts-rs = { workspace = true, optional = true, features = [
   "chrono-impl",
+  "no-serde-warnings",
   "serde-json-impl",
   "uuid-impl",
 ] }

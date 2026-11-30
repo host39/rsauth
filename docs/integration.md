@@ -455,6 +455,7 @@ One single-tenant app registration serves both the web app and the API:
 4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RustAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
 5. **Token configuration** (optional): add the `email` optional claim if `preferred_username` does not hold an address in your tenant. The username of a new account comes from the email's local part, the display name from `name`.
 6. To limit who may sign in, turn on **Assignment required** on the enterprise application and assign users or groups. Everyone else gets no token for the API.
+7. Set the scope's **Who can consent** to admins only, so other apps cannot get tokens for the API on a user's consent alone, and list the apps you expect in `AUTH_MICROSOFT_CLIENTS`.
 
 ### Configure the Server
 
@@ -464,12 +465,13 @@ One single-tenant app registration serves both the web app and the API:
 | `AUTH_MICROSOFT_CLIENT_ID` | required | Application (client) id, a GUID |
 | `AUTH_MICROSOFT_CLOUD` | `global` | `global` (`login.microsoftonline.com`), `us-government` (`login.microsoftonline.us`), or `china` |
 | `AUTH_MICROSOFT_AUDIENCES` | empty | Extra accepted `aud` values besides the client id and `api://<client-id>` |
+| `AUTH_MICROSOFT_CLIENTS` | empty | Application (client) ids of the apps allowed to call the API (the token's `azp`), for example the web app's registration; empty allows every app the tenant consented to |
 | `AUTH_MICROSOFT_SCOPE` | `access_as_user` | The scope every token must list in `scp` |
 | `AUTH_MICROSOFT_NEW_ACCOUNTS` | `pending` | `pending`: a first sign-in creates an account that waits for approval; `active`: it can use the application at once |
 
 The server fetches the tenant's signing keys from the cloud's sign-in host on the first Microsoft token and refreshes them daily, so it needs outbound HTTPS to that host. It honours `HTTPS_PROXY` and `NO_PROXY` (an `http://` proxy) and the platform's root certificates (or `SSL_CERT_FILE`). If the application must fetch the keys with its own client, pass a `rustauth::microsoft::KeySource` to `RustAuth::builder().microsoft_keys(...)`.
 
-The facade feature `microsoft` (on by default) holds the verifier. A crate that only runs migrations with `default-features = false, features = ["migrate"]` does not compile it.
+The facade feature `microsoft` (on by default) holds the verifier. A crate that only runs migrations with `default-features = false, features = ["migrate"]` does not compile it. The feature turns on rustls's `ring` provider; if the application also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself (for TLS termination, say), install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or rustls cannot choose. An application that never uses Microsoft sign-in can turn the feature off (`default-features = false, features = ["axum", "postgres"]`).
 
 ### Call the API From the Web App
 
@@ -511,7 +513,7 @@ Get a fresh token from MSAL for each request (it caches and renews them); never 
 
 The first request of someone without an account creates one (role `user`), linked to their tenant and object id, so a changed email or name never moves them to another account. With `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` (the default), the account waits for approval, and the application decides what happens:
 
-- Every route behind `auth.guard()` answers `403 ACCOUNT_PENDING`. `GET` and `PATCH /auth/me` answer, with `pending: true`, so the web app can show "Your account is waiting for approval" (or "No account exists for you").
+- Every route behind `auth.guard()` answers `403 ACCOUNT_PENDING`. `GET /auth/me` answers, with `pending: true`, so the web app can show "Your account is waiting for approval" (or "No account exists for you").
 - Routes the application mounts behind `auth.guard().admit_pending()` answer pending accounts too (`user.pending` tells). Use them for a form that collects details the application needs, stored in its own tables that reference `auth.users (id)`, then approve in code:
 
   ```rust,ignore
@@ -525,7 +527,11 @@ The first request of someone without an account creates one (role `user`), linke
 - Or an administrator approves in the admin screens: `GET /admin/users` lists accounts with `pending`, and `POST /admin/users/{id}/approve` (`authRoutes.approveUser(id)`) approves one.
 - With `AUTH_MICROSOFT_NEW_ACCOUNTS=active`, new accounts can use the application at once; restrict who may sign in in Entra ID instead.
 
-Disabling an account (`PATCH /admin/users/{id}` with `disabled: true`) refuses its next request with `403`, even while its Microsoft token is still valid.
+Disabling an account (`PATCH /admin/users/{id}` with `disabled: true`) refuses its next request with `403`, even while its Microsoft token is still valid. Deleting it does not keep the person out: their next token creates a new account (pending by default), so disable instead, or remove them in Entra ID.
+
+With password sign-in on as well and registration open, usernames are first come, first served: someone may register the username a Microsoft account would get, which then gets a suffix (`jane_doe_2`). Accounts are never matched by username, but do not identify people by username alone.
+
+Code that authenticates a request outside the guard (a WebSocket upgrade, for example) calls `auth.service().verify(token)`, which refuses pending accounts with `ACCOUNT_PENDING`; `identify(token)` returns them for code that decides itself.
 
 ### First Administrator
 
@@ -549,7 +555,7 @@ let auth = RustAuth::builder().ports(fakes.ports()).config(config).build().await
 // Requests with `Authorization: Bearer jwt.jane` now sign in as jane.
 ```
 
-Against a real database, pass a verifier of your own to `RustAuth::builder().pool(pool).microsoft_verifier(...)`. Never use one that skips signature checks in production.
+Against a real database, pass a verifier of your own to `RustAuth::builder().pool(pool).microsoft_verifier(...)`, available with the `testing` feature (enable it in `[dev-dependencies]` only), so production builds cannot skip signature checks this way.
 
 ## 11. Upgrade
 

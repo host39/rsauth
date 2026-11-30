@@ -310,7 +310,7 @@ fn write(manifest: &Path, sessions: Vec<Value>, microsoft: Vec<Value>) -> Result
 async fn seed_microsoft(service: &AuthService) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     for (subject, _, approve) in MICROSOFT {
-        let principal = service.verify(&format!("upgrade.{subject}")).await?;
+        let principal = service.identify(&format!("upgrade.{subject}")).await?;
         if approve {
             service.approve(principal.user_id).await?;
         }
@@ -411,7 +411,7 @@ async fn check_microsoft(service: &AuthService, manifest: &Value) -> Result {
     for identity in entries(manifest, "microsoft") {
         let subject = text(&identity, "subject")?;
         let principal = service
-            .verify(&format!("upgrade.{subject}"))
+            .identify(&format!("upgrade.{subject}"))
             .await
             .map_err(|error| format!("upgrade.check.failed identity {subject}: {error}"))?;
         assert_eq!(

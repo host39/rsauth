@@ -42,7 +42,7 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// any unknown path, and no handler of it runs.
 ///
 /// - Every method, public and rate limited per client IP: `GET /auth/setup`.
-/// - Every method, signed-in users including pending accounts: `GET` and `PATCH /auth/me`.
+/// - Every method, signed-in users: `PATCH /auth/me`; pending accounts too: `GET /auth/me`.
 /// - Every method, administrators: `GET /admin/users`, `GET`, `PATCH`, and `DELETE
 ///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
 /// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
@@ -62,7 +62,8 @@ where
     let limited = || middleware::from_fn_with_state(state.clone(), limit);
 
     let mut public = OpenApiRouter::default().routes(routes!(auth::setup));
-    let mut pending = OpenApiRouter::default().routes(routes!(auth::me, auth::update_me));
+    let mut pending = OpenApiRouter::default().routes(routes!(auth::me));
+    let mut signed_in = OpenApiRouter::default().routes(routes!(auth::update_me));
     let mut admin = OpenApiRouter::default()
         .routes(routes!(admin::list))
         .routes(routes!(admin::get, admin::update, admin::delete))
@@ -76,14 +77,11 @@ where
         admin = admin
             .routes(routes!(admin::create))
             .routes(routes!(admin::unlock));
-        router = router.merge(
-            OpenApiRouter::default()
-                .routes(routes!(password::change_password))
-                .routes(routes!(password::sessions))
-                .routes(routes!(password::revoke))
-                .routes(routes!(password::revoke_others))
-                .route_layer(state.guard()),
-        );
+        signed_in = signed_in
+            .routes(routes!(password::change_password))
+            .routes(routes!(password::sessions))
+            .routes(routes!(password::revoke))
+            .routes(routes!(password::revoke_others));
     }
     if microsoft {
         // The rate limit runs before the guard, so a flood never reaches token checks.
@@ -97,6 +95,7 @@ where
     let mut router = router
         .merge(public.route_layer(limited()))
         .merge(pending.route_layer(state.guard().admit_pending()))
+        .merge(signed_in.route_layer(state.guard()))
         .merge(admin.route_layer(state.guard().require(Role::Administrator)))
         .layer(middleware::from_fn(request_scope));
     document(router.get_openapi_mut());

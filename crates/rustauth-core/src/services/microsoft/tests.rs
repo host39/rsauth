@@ -43,14 +43,14 @@ async fn the_first_sign_in_creates_a_pending_account_once() {
     let fakes = Fakes::new();
     accept(&fakes, "jwt.jane", "oid-jane", "Jane.Doe@example.com");
     let auth = start(&fakes, &[AuthMethod::Microsoft], NewAccounts::Pending).await;
-    let first = auth.verify("jwt.jane").await.expect("verified");
+    let first = auth.identify("jwt.jane").await.expect("verified");
     assert!(first.pending);
     assert_eq!(first.role, Role::User);
     assert_eq!(first.username, Username::new("jane_doe").expect("valid"));
     let user = auth.me(&first).await.expect("stored");
     assert_eq!(user.display_name.as_str(), "Jane.Doe@example.com");
     assert!(user.is_pending());
-    let again = auth.verify("jwt.jane").await.expect("verified");
+    let again = auth.identify("jwt.jane").await.expect("verified");
     assert_eq!(again.user_id, first.user_id);
     assert_eq!(fakes.store.count().await.expect("counted"), 1);
 }
@@ -60,7 +60,7 @@ async fn active_mode_creates_accounts_that_work_at_once() {
     let fakes = Fakes::new();
     accept(&fakes, "jwt.jane", "oid-jane", "jane@example.com");
     let auth = start(&fakes, &[AuthMethod::Microsoft], NewAccounts::Active).await;
-    let principal = auth.verify("jwt.jane").await.expect("verified");
+    let principal = auth.identify("jwt.jane").await.expect("verified");
     assert!(!principal.pending);
     assert_eq!(principal.role, Role::User);
 }
@@ -74,11 +74,11 @@ async fn accounts_follow_the_object_id_not_the_email() {
     // The same person after an address change keeps theirs.
     accept(&fakes, "jwt.renamed", "oid-jane", "jane.smith@example.com");
     let auth = start(&fakes, &[AuthMethod::Microsoft], NewAccounts::Active).await;
-    let jane = auth.verify("jwt.jane").await.expect("verified");
-    let other = auth.verify("jwt.other").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
+    let other = auth.identify("jwt.other").await.expect("verified");
     assert_ne!(jane.user_id, other.user_id);
     assert_eq!(other.username, Username::new("jane_2").expect("valid"));
-    let renamed = auth.verify("jwt.renamed").await.expect("verified");
+    let renamed = auth.identify("jwt.renamed").await.expect("verified");
     assert_eq!(renamed.user_id, jane.user_id);
     assert_eq!(renamed.username, jane.username);
 }
@@ -111,14 +111,14 @@ async fn invalid_tokens_and_disabled_accounts_are_refused() {
     let fakes = Fakes::new();
     accept(&fakes, "jwt.jane", "oid-jane", "jane@example.com");
     let auth = start(&fakes, &[AuthMethod::Microsoft], NewAccounts::Active).await;
-    let error = auth.verify("jwt.unknown").await.expect_err("invalid");
+    let error = auth.identify("jwt.unknown").await.expect_err("invalid");
     assert!(matches!(error, AuthError::Unauthorized));
     assert_eq!(
         fakes.store.count().await.expect("counted"),
         0,
         "nothing created"
     );
-    let jane = auth.verify("jwt.jane").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
     let disable = UserPatch {
         disabled: Some(true),
         ..UserPatch::default()
@@ -128,7 +128,7 @@ async fn invalid_tokens_and_disabled_accounts_are_refused() {
         .update(jane.user_id, &disable, fakes.clock.now())
         .await
         .expect("disabled");
-    let error = auth.verify("jwt.jane").await.expect_err("disabled");
+    let error = auth.identify("jwt.jane").await.expect_err("disabled");
     assert_eq!(error.code(), "FORBIDDEN");
     assert_eq!(error.to_string(), "This account is disabled.");
 }
@@ -140,7 +140,7 @@ async fn setup_makes_the_first_administrator_with_the_token() {
     accept(&fakes, "jwt.sam", "oid-sam", "sam@example.com");
     let auth = start(&fakes, &[AuthMethod::Microsoft], NewAccounts::Pending).await;
     let microsoft = auth.microsoft().expect("microsoft");
-    let jane = auth.verify("jwt.jane").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
     let error = microsoft.setup(&jane, None).await.expect_err("no token");
     assert!(matches!(error, AuthError::SetupRequired));
     let error = microsoft
@@ -151,11 +151,11 @@ async fn setup_makes_the_first_administrator_with_the_token() {
     let admin = microsoft.setup(&jane, Some(SETUP)).await.expect("claimed");
     assert_eq!(admin.role, Role::Administrator);
     assert!(!admin.is_pending());
-    let jane = auth.verify("jwt.jane").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
     assert_eq!(jane.role, Role::Administrator);
     assert!(!jane.pending);
     // Setup is over: nobody else can claim it, token or not.
-    let sam = auth.verify("jwt.sam").await.expect("verified");
+    let sam = auth.identify("jwt.sam").await.expect("verified");
     let error = microsoft.setup(&sam, Some(SETUP)).await.expect_err("done");
     assert_eq!(error.code(), "FORBIDDEN");
     assert_eq!(error.to_string(), "Setup is already complete.");
@@ -195,7 +195,7 @@ async fn password_setup_stays_open_while_only_pending_accounts_exist() {
         NewAccounts::Pending,
     )
     .await;
-    auth.verify("jwt.jane").await.expect("pending account");
+    auth.identify("jwt.jane").await.expect("pending account");
     let signed = auth
         .password()
         .expect("password")
@@ -204,7 +204,7 @@ async fn password_setup_stays_open_while_only_pending_accounts_exist() {
         .expect("first administrator");
     assert_eq!(signed.user.role, Role::Administrator);
     // Now setup is over for Microsoft sign-in too.
-    let jane = auth.verify("jwt.jane").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
     let error = auth
         .microsoft()
         .expect("microsoft")

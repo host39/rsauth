@@ -102,6 +102,29 @@ async fn concurrent_first_sign_ins_link_one_account(pool: PgPool) {
 
 #[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
+async fn concurrent_first_sign_ins_with_one_username_link_one_account(pool: PgPool) {
+    // The same person and the same derived username, as two browser tabs signing in at once.
+    let mut running = JoinSet::new();
+    for _ in 0..4 {
+        let identities = SqlxIdentityRepository::new(pool.clone());
+        running.spawn(async move {
+            identities
+                .link(&key("oid-jane"), new_user("jane", Role::User), true)
+                .await
+        });
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut created = 0;
+    while let Some(result) = running.join_next().await {
+        let (user, new) = result.expect("no panic").expect("linked without a retry");
+        ids.insert(user.id);
+        created += usize::from(new);
+    }
+    assert_eq!((created, ids.len()), (1, 1));
+}
+
+#[sqlx::test(migrator = "rustauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
 async fn a_taken_username_links_nothing(pool: PgPool) {
     let (users, identities) = repositories(&pool);
     create(&users, "jane", Role::User).await;
@@ -270,11 +293,11 @@ async fn microsoft_sign_in_runs_on_postgres(pool: PgPool) {
         .build()
         .expect("valid");
     let auth = AuthService::new(ports, config).await.expect("starts");
-    let jane = auth.verify("jwt.jane").await.expect("verified");
+    let jane = auth.identify("jwt.jane").await.expect("verified");
     assert!(jane.pending);
     assert_eq!(jane.username.as_str(), "jane");
     assert_eq!(
-        auth.verify("jwt.jane").await.expect("again").user_id,
+        auth.identify("jwt.jane").await.expect("again").user_id,
         jane.user_id
     );
     let admin = auth

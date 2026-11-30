@@ -23,7 +23,8 @@ const MAX_EMAIL_CHARS: usize = 320;
 ///
 /// - the signature: RS256 only, with a key from the tenant's published key set;
 /// - `ver` `2.0`, `iss` `https://<host>/<tenant-id>/v2.0`, and `tid` the tenant id;
-/// - `aud` one of [`MicrosoftConfig::audiences`];
+/// - `aud` one of [`MicrosoftConfig::audiences`], and `azp` one of [`MicrosoftConfig::clients`]
+///   when that list is set;
 /// - `exp` and `nbf`, with a minute of clock skew;
 /// - `scp` (delegated tokens only, so app-only tokens are refused) lists
 ///   [`MicrosoftConfig::scope`];
@@ -37,6 +38,7 @@ pub struct MicrosoftVerifier {
     issuer: String,
     tenant: String,
     audiences: Vec<String>,
+    clients: Vec<String>,
     scope: String,
 }
 
@@ -67,6 +69,7 @@ impl MicrosoftVerifier {
             issuer,
             tenant: config.tenant_id().to_owned(),
             audiences: config.audiences(),
+            clients: config.clients().to_vec(),
             scope: config.scope().to_owned(),
         }
     }
@@ -88,6 +91,16 @@ impl MicrosoftVerifier {
             .is_some_and(|audience| audience.any(&self.audiences))
         {
             return Err("wrong audience");
+        }
+        if !self.clients.is_empty() {
+            let client = claims
+                .azp
+                .as_deref()
+                .and_then(|azp| Uuid::try_parse(azp).ok())
+                .map(|azp| azp.hyphenated().to_string());
+            if !client.is_some_and(|client| self.clients.contains(&client)) {
+                return Err("client app not allowed");
+            }
         }
         let expires = claims.exp.ok_or("no expiry")?;
         if now >= expires.saturating_add(LEEWAY_SECS) {

@@ -34,7 +34,7 @@ const RATE_LIMIT_PER_MINUTE: &str = "AUTH_RATE_LIMIT_PER_MINUTE";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 19] = [
+const ORDER: [&str; 20] = [
     METHODS,
     REGISTRATION_OPEN,
     SETUP_TOKEN,
@@ -50,6 +50,7 @@ const ORDER: [&str; 19] = [
     microsoft::CLIENT_ID,
     microsoft::CLOUD,
     microsoft::AUDIENCES,
+    microsoft::CLIENTS,
     microsoft::SCOPE,
     microsoft::NEW_ACCOUNTS,
     FAILURE_WINDOW,

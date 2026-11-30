@@ -78,11 +78,25 @@ impl AuthService {
         })
     }
 
-    /// Checks a bearer token and returns the caller. A token with a `.` is a JSON Web Token,
-    /// which only Microsoft sign-in accepts; any other is a session token of password sign-in.
-    /// Each kind goes only to its own method, and while that method is not enabled the token is
-    /// refused (`Unauthorized`) without being read.
+    /// Checks a bearer token and returns the caller, who may use the application: a pending
+    /// account fails with `AccountPending`. Use it where a request is authenticated outside the
+    /// guard (a WebSocket upgrade, a background job handed a token). See
+    /// [`AuthService::identify`] for the rules.
     pub async fn verify(&self, bearer: &str) -> AuthResult<Principal> {
+        let principal = self.identify(bearer).await?;
+        if principal.pending {
+            return Err(AuthError::AccountPending);
+        }
+        Ok(principal)
+    }
+
+    /// Checks a bearer token and returns the caller, pending accounts included
+    /// (`Principal::pending` tells), for routes where the application decides what a pending
+    /// account may do. A token with a `.` is a JSON Web Token, which only Microsoft sign-in
+    /// accepts; any other is a session token of password sign-in. Each kind goes only to its own
+    /// method, and while that method is not enabled the token is refused (`Unauthorized`)
+    /// without being read.
+    pub async fn identify(&self, bearer: &str) -> AuthResult<Principal> {
         if bearer.is_empty() {
             return Err(AuthError::Unauthorized);
         }
@@ -138,6 +152,14 @@ impl AuthService {
     /// decision (at once, or after it collected more details from the person). An account that
     /// is not pending is returned unchanged. `NotFound` when it does not exist.
     pub async fn approve(&self, id: UserId) -> AuthResult<User> {
+        let user = self
+            .users
+            .get(id)
+            .await?
+            .ok_or(AuthError::not_found("User"))?;
+        if !user.is_pending() {
+            return Ok(user);
+        }
         let patch = UserPatch {
             approve: true,
             ..UserPatch::default()

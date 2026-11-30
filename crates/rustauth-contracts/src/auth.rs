@@ -6,7 +6,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -60,9 +60,21 @@ pub struct SetupStatusResponse {
     pub needs_setup: bool,
     /// Anyone may sign up with a password once the first account exists.
     pub registration_open: bool,
-    /// The sign-in methods this server accepts, so a client offers only those.
-    #[serde(default)]
+    /// The sign-in methods this server accepts, so a client offers only those. A method this
+    /// release does not know (from a newer server) is skipped when reading.
+    #[serde(default, deserialize_with = "known_methods")]
     pub methods: Vec<SignInMethod>,
+}
+
+/// The methods of a list whose values this release knows; the others are skipped.
+fn known_methods<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SignInMethod>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    Ok(values
+        .iter()
+        .filter_map(|value| SignInMethod::parse(value))
+        .collect())
 }
 
 /// `POST /auth/microsoft/setup`: the setup token that makes the caller, signed in with
@@ -298,6 +310,11 @@ mod tests {
         let older: SetupStatusResponse =
             serde_json::from_str(r#"{"needsSetup":true,"registrationOpen":false}"#).expect("reads");
         assert!(older.methods.is_empty());
+        let newer: SetupStatusResponse = serde_json::from_str(
+            r#"{"needsSetup":false,"registrationOpen":false,"methods":["passkey","microsoft"]}"#,
+        )
+        .expect("reads");
+        assert_eq!(newer.methods, [SignInMethod::Microsoft]);
         for method in SignInMethod::ALL {
             assert_eq!(SignInMethod::parse(method.as_str()), Some(method));
         }

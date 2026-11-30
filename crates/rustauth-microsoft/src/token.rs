@@ -108,6 +108,8 @@ pub(crate) struct Claims {
     pub(crate) ver: Option<String>,
     pub(crate) iss: Option<String>,
     pub(crate) aud: Option<Audience>,
+    /// The Application (client) id of the app that requested the token.
+    pub(crate) azp: Option<String>,
     pub(crate) tid: Option<String>,
     pub(crate) oid: Option<String>,
     pub(crate) scp: Option<String>,

@@ -13,6 +13,7 @@ pub(crate) const TENANT_ID: &str = "AUTH_MICROSOFT_TENANT_ID";
 pub(crate) const CLIENT_ID: &str = "AUTH_MICROSOFT_CLIENT_ID";
 pub(crate) const CLOUD: &str = "AUTH_MICROSOFT_CLOUD";
 pub(crate) const AUDIENCES: &str = "AUTH_MICROSOFT_AUDIENCES";
+pub(crate) const CLIENTS: &str = "AUTH_MICROSOFT_CLIENTS";
 pub(crate) const SCOPE: &str = "AUTH_MICROSOFT_SCOPE";
 pub(crate) const NEW_ACCOUNTS: &str = "AUTH_MICROSOFT_NEW_ACCOUNTS";
 
@@ -127,6 +128,7 @@ pub struct MicrosoftConfig {
     client_id: String,
     cloud: MicrosoftCloud,
     audiences: Vec<String>,
+    clients: Vec<String>,
     scope: String,
     new_accounts: NewAccounts,
 }
@@ -140,6 +142,7 @@ impl MicrosoftConfig {
             client_id: client_id.into(),
             cloud: MicrosoftCloud::default(),
             audiences: Vec::new(),
+            clients: Vec::new(),
             scope: DEFAULT_SCOPE.to_owned(),
             new_accounts: NewAccounts::default(),
         }
@@ -169,6 +172,12 @@ impl MicrosoftConfig {
             }
         }
         audiences
+    }
+
+    /// The Application (client) ids of the apps allowed to call the API (the token's `azp`), as
+    /// lowercase GUIDs. Empty (the default) allows every app the tenant consented to.
+    pub fn clients(&self) -> &[String] {
+        &self.clients
     }
 
     /// The scope every token must list in `scp`. Default `access_as_user`.
@@ -209,11 +218,13 @@ impl MicrosoftConfig {
         }
         let cloud = reader.choice(CLOUD, MicrosoftCloud::default());
         let audiences = reader.list::<String>(AUDIENCES);
+        let clients = reader.list::<String>(CLIENTS);
         let scope = reader.text(SCOPE);
         let new_accounts = reader.choice(NEW_ACCOUNTS, NewAccounts::default());
         let mut builder = Self::builder(tenant_id?, client_id?)
             .cloud(cloud)
             .audiences(audiences)
+            .clients(clients)
             .new_accounts(new_accounts);
         if let Some(scope) = scope {
             builder = builder.scope(scope);
@@ -238,6 +249,7 @@ pub struct MicrosoftBuilder {
     client_id: String,
     cloud: MicrosoftCloud,
     audiences: Vec<String>,
+    clients: Vec<String>,
     scope: String,
     new_accounts: NewAccounts,
 }
@@ -257,6 +269,14 @@ impl MicrosoftBuilder {
         self
     }
 
+    /// Only tokens these apps requested (`azp`, Application (client) ids) are accepted, for
+    /// example the web app's own registration. Empty allows every app the tenant consented to.
+    #[must_use]
+    pub fn clients(mut self, clients: Vec<String>) -> Self {
+        self.clients = clients;
+        self
+    }
+
     /// The scope every token must list in `scp`.
     #[must_use]
     pub fn scope(mut self, scope: impl Into<String>) -> Self {
@@ -273,6 +293,7 @@ impl MicrosoftBuilder {
     pub fn build(self) -> Result<MicrosoftConfig, ConfigError> {
         let tenant_id = guid(&self.tenant_id);
         let client_id = guid(&self.client_id);
+        let clients: Option<Vec<String>> = self.clients.iter().map(|client| guid(client)).collect();
         let plain = |value: &str| {
             !value.is_empty()
                 && value.chars().count() <= MAX_VALUE_CHARS
@@ -284,6 +305,7 @@ impl MicrosoftBuilder {
             (TENANT_ID, tenant_id.is_some()),
             (CLIENT_ID, client_id.is_some()),
             (AUDIENCES, self.audiences.iter().all(|value| plain(value))),
+            (CLIENTS, clients.is_some()),
             (SCOPE, plain(&self.scope)),
         ];
         let fields: Vec<&'static str> = checks
@@ -291,15 +313,18 @@ impl MicrosoftBuilder {
             .filter(|(_, ok)| !ok)
             .map(|(field, _)| field)
             .collect();
-        match (tenant_id, client_id) {
-            (Some(tenant_id), Some(client_id)) if fields.is_empty() => Ok(MicrosoftConfig {
-                tenant_id,
-                client_id,
-                cloud: self.cloud,
-                audiences: self.audiences,
-                scope: self.scope,
-                new_accounts: self.new_accounts,
-            }),
+        match (tenant_id, client_id, clients) {
+            (Some(tenant_id), Some(client_id), Some(clients)) if fields.is_empty() => {
+                Ok(MicrosoftConfig {
+                    tenant_id,
+                    client_id,
+                    cloud: self.cloud,
+                    audiences: self.audiences,
+                    clients,
+                    scope: self.scope,
+                    new_accounts: self.new_accounts,
+                })
+            }
             _ => Err(ConfigError { fields }),
         }
     }
@@ -400,6 +425,27 @@ mod tests {
             .build()
             .expect_err("invalid");
         assert_eq!(error.fields, [CLIENT_ID, AUDIENCES, SCOPE]);
+    }
+
+    #[test]
+    fn client_apps_are_guids() {
+        let config = MicrosoftConfig::builder(TENANT, CLIENT)
+            .clients(vec!["BBBBBBBB-0000-4000-8000-000000000001".to_owned()])
+            .build()
+            .expect("valid");
+        assert_eq!(config.clients(), ["bbbbbbbb-0000-4000-8000-000000000001"]);
+        assert!(
+            MicrosoftConfig::builder(TENANT, CLIENT)
+                .build()
+                .expect("valid")
+                .clients()
+                .is_empty()
+        );
+        let error = MicrosoftConfig::builder(TENANT, CLIENT)
+            .clients(vec!["web-app".to_owned()])
+            .build()
+            .expect_err("not a GUID");
+        assert_eq!(error.fields, [CLIENTS]);
     }
 
     #[test]

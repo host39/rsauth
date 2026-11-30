@@ -70,8 +70,6 @@ impl IdentityRepository for Sealed {
     }
 }
 
-/// Session storage where only the clean-up an administrator's change runs is allowed: looking
-/// up, issuing, or listing a session is the password method's work.
 #[async_trait]
 impl SessionRepository for Sealed {
     async fn insert(&self, _session: &Session) -> AuthResult<()> {
@@ -100,7 +98,7 @@ impl SessionRepository for Sealed {
     }
 
     async fn delete_all(&self, _user: UserId, _except: Option<SessionId>) -> AuthResult<u64> {
-        Ok(0)
+        self.touched()
     }
 
     async fn purge_expired(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
@@ -224,7 +222,7 @@ async fn with_microsoft_only_password_code_never_runs() {
         let error = auth.verify(token).await.expect_err("refused");
         assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
     }
-    let principal = auth.verify("jwt.alice").await.expect("verified");
+    let principal = auth.identify("jwt.alice").await.expect("verified");
     assert_eq!(principal.method, AuthMethod::Microsoft);
     assert_eq!(principal.session_id, None);
     // The password operations of administration fail before hashing.
@@ -313,7 +311,7 @@ async fn each_token_kind_reaches_its_own_method_when_both_are_on() {
     );
     assert_eq!(fakes.verifier.calls(), 0);
     assert_eq!(
-        auth.verify("jwt.alice").await.expect("token").method,
+        auth.identify("jwt.alice").await.expect("token").method,
         AuthMethod::Microsoft
     );
     assert_eq!(fakes.verifier.calls(), 1);
@@ -347,7 +345,7 @@ async fn setup_status_reports_the_methods_and_active_administrators() {
     );
     assert_eq!(status.methods, [AuthMethod::Microsoft]);
     // A pending account is no administrator: setup stays open.
-    let principal = auth.verify("jwt.alice").await.expect("verified");
+    let principal = auth.identify("jwt.alice").await.expect("verified");
     assert!(principal.pending);
     assert!(auth.setup_status().await.expect("status").needs_setup);
     auth.microsoft()
@@ -365,11 +363,15 @@ async fn the_application_approves_pending_accounts() {
     let auth = AuthService::new(fakes.ports(), config(&[AuthMethod::Microsoft]))
         .await
         .expect("starts");
-    let pending = auth.verify("jwt.alice").await.expect("verified");
+    let pending = auth.identify("jwt.alice").await.expect("verified");
     assert!(pending.pending);
+    // `verify` is for callers that may use the application: pending ones fail.
+    let error = auth.verify("jwt.alice").await.expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
     let user = auth.approve(pending.user_id).await.expect("approved");
     assert!(!user.is_pending());
-    assert!(!auth.verify("jwt.alice").await.expect("verified").pending);
+    assert!(auth.verify("jwt.alice").await.is_ok());
+    assert!(!auth.identify("jwt.alice").await.expect("verified").pending);
     // Approving again changes nothing; a missing account is not found.
     assert!(
         !auth

@@ -1,9 +1,12 @@
 //! The tenant's signing keys: parsed from the JSON Web Key Set Microsoft publishes, and cached.
 //!
-//! Keys are fresh for a day. A token signed with a key id the cache does not know (Microsoft
-//! rotates keys) refreshes the set, at most once per cooldown, so a flood of tokens with made-up
-//! key ids cannot make the library hammer Microsoft. Concurrent refreshes wait for one fetch.
-//! When a refresh fails, the stored keys stay in use for up to three days after their fetch.
+//! Keys are fresh for a day; after that the stored keys keep answering while one refresh runs in
+//! the background. A token signed with a key id the cache does not know (Microsoft rotates keys)
+//! refreshes the set, at most once per cooldown, so a flood of tokens with made-up key ids cannot
+//! make the library hammer Microsoft. A refresh runs in its own task, holding the refresh lock
+//! until it ends, so concurrent requests wait for one fetch and a request that is cancelled (the
+//! client disconnects) cannot abort the fetch and skip the cooldown. When a refresh fails, the
+//! stored keys stay in use for up to three days after their fetch.
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
@@ -138,10 +141,13 @@ struct State {
 #[derive(Debug, Eq, PartialEq)]
 enum Lookup {
     Found(RsaKey),
+    /// Usable but no longer fresh, and a refresh may start: answer with it, refresh behind.
+    Stale(RsaKey),
     /// The stored keys are usable but do not hold the id.
     Unknown,
     /// No usable keys are stored and no refresh may be tried yet.
     Unavailable,
+    /// Wait for a refresh: the id is unknown, or no usable keys are stored.
     Refresh,
 }
 
@@ -157,66 +163,32 @@ impl State {
         let key = if usable { self.keys.get(kid) } else { None };
         match key {
             Some(key) if fresh || !cooled => Lookup::Found(key.clone()),
-            _ if cooled => Lookup::Refresh,
+            Some(key) => Lookup::Stale(key.clone()),
+            None if cooled => Lookup::Refresh,
             None if usable => Lookup::Unknown,
-            _ => Lookup::Unavailable,
+            None => Lookup::Unavailable,
         }
     }
 }
 
-/// The cached key set of one tenant.
-pub(crate) struct Keys {
+/// What a refresh task needs, shared with the cache.
+struct Inner {
     source: Arc<dyn KeySource>,
     issuer: String,
     tenant: String,
     timing: Timing,
     state: RwLock<State>,
-    /// Held while a refresh runs, so concurrent requests wait for one fetch.
-    refreshing: tokio::sync::Mutex<()>,
+    /// Held by the refresh task until it ends, so concurrent requests wait for one fetch.
+    refreshing: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl Keys {
-    pub(crate) fn new(
-        source: Arc<dyn KeySource>,
-        issuer: &str,
-        tenant: &str,
-        timing: Timing,
-    ) -> Self {
-        Self {
-            source,
-            issuer: issuer.to_owned(),
-            tenant: tenant.to_owned(),
-            timing,
-            state: RwLock::new(State::default()),
-            refreshing: tokio::sync::Mutex::new(()),
-        }
+impl Inner {
+    fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The key with id `kid`, refreshing the set when it is stale or does not hold the id (at
-    /// most once per cooldown). `None` for an id the tenant does not use; an internal error when
-    /// no usable keys could be fetched.
-    pub(crate) async fn get(&self, kid: &str) -> AuthResult<Option<RsaKey>> {
-        match self.read().lookup(kid, Instant::now(), &self.timing, true) {
-            Lookup::Found(key) => return Ok(Some(key)),
-            Lookup::Unknown => return Ok(None),
-            Lookup::Unavailable => return Err(unavailable()),
-            Lookup::Refresh => {}
-        }
-        self.refresh(kid).await;
-        match self.read().lookup(kid, Instant::now(), &self.timing, false) {
-            Lookup::Found(key) => Ok(Some(key)),
-            Lookup::Unknown => Ok(None),
-            Lookup::Unavailable | Lookup::Refresh => Err(unavailable()),
-        }
-    }
-
-    /// Fetches the key set, unless a refresh that ran while this one waited for its turn
-    /// already settled the lookup of `kid`.
-    async fn refresh(&self, kid: &str) {
-        let _turn = self.refreshing.lock().await;
-        if self.read().lookup(kid, Instant::now(), &self.timing, true) != Lookup::Refresh {
-            return;
-        }
+    /// Fetches and stores the key set (the caller holds the refresh lock).
+    async fn fetch(&self) {
         let started = Instant::now();
         let fetched = match tokio::time::timeout(self.timing.timeout, self.source.fetch()).await {
             Ok(Ok(body)) => parse(&body, &self.issuer, &self.tenant),
@@ -234,9 +206,81 @@ impl Keys {
             Err(error) => tracing::warn!(error = %error, "rustauth.microsoft.keys.fetch-failed"),
         }
     }
+}
 
-    fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.state.read().unwrap_or_else(PoisonError::into_inner)
+/// The cached key set of one tenant.
+pub(crate) struct Keys {
+    inner: Arc<Inner>,
+}
+
+impl Keys {
+    pub(crate) fn new(
+        source: Arc<dyn KeySource>,
+        issuer: &str,
+        tenant: &str,
+        timing: Timing,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                source,
+                issuer: issuer.to_owned(),
+                tenant: tenant.to_owned(),
+                timing,
+                state: RwLock::new(State::default()),
+                refreshing: Arc::new(tokio::sync::Mutex::new(())),
+            }),
+        }
+    }
+
+    /// The key with id `kid`. Stale keys answer at once while a refresh runs behind them; an
+    /// unknown id waits for a refresh (at most one per cooldown). `None` for an id the tenant
+    /// does not use; an internal error when no usable keys could be fetched.
+    pub(crate) async fn get(&self, kid: &str) -> AuthResult<Option<RsaKey>> {
+        match self.lookup(kid, true) {
+            Lookup::Found(key) => return Ok(Some(key)),
+            Lookup::Stale(key) => {
+                // One background refresh is enough; while it runs, others answer from the cache.
+                if self.inner.refreshing.try_lock().is_ok() {
+                    drop(self.refresh(kid));
+                }
+                return Ok(Some(key));
+            }
+            Lookup::Unknown => return Ok(None),
+            Lookup::Unavailable => return Err(unavailable()),
+            Lookup::Refresh => {}
+        }
+        // A failed join means the task panicked; the lookup below then reports what is stored.
+        let _ = self.refresh(kid).await;
+        match self.lookup(kid, false) {
+            Lookup::Found(key) | Lookup::Stale(key) => Ok(Some(key)),
+            Lookup::Unknown => Ok(None),
+            Lookup::Unavailable | Lookup::Refresh => Err(unavailable()),
+        }
+    }
+
+    fn lookup(&self, kid: &str, may_refresh: bool) -> Lookup {
+        self.inner
+            .read()
+            .lookup(kid, Instant::now(), &self.inner.timing, may_refresh)
+    }
+
+    /// Starts a refresh task for `kid`: it waits for the refresh lock, skips the fetch when a
+    /// refresh that ran meanwhile settled the lookup, and otherwise fetches while holding the
+    /// lock. The task runs to its end even when nobody awaits the returned handle.
+    fn refresh(&self, kid: &str) -> tokio::task::JoinHandle<()> {
+        let inner = self.inner.clone();
+        let kid = kid.to_owned();
+        tokio::spawn(async move {
+            let _turn = inner.refreshing.clone().lock_owned().await;
+            let now = Instant::now();
+            let needed = matches!(
+                inner.read().lookup(&kid, now, &inner.timing, true),
+                Lookup::Refresh | Lookup::Stale(_)
+            );
+            if needed {
+                inner.fetch().await;
+            }
+        })
     }
 }
 
@@ -351,6 +395,13 @@ mod tests {
         assert!(!key.verify(b"message", b"short"));
     }
 
+    /// Lets spawned refresh tasks run (the test runtime has one thread and paused time).
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn fetches_once_and_serves_from_the_cache() {
         let source = Served::new(Ok(set(&[jwks("key-1")])));
@@ -359,8 +410,28 @@ mod tests {
         assert!(keys.get("key-1").await.expect("cached").is_some());
         assert_eq!(source.fetches(), 1);
         tokio::time::advance(25 * HOUR).await;
-        assert!(keys.get("key-1").await.expect("refreshed").is_some());
+        // Stale keys answer at once; the refresh runs behind them.
+        assert!(keys.get("key-1").await.expect("stale").is_some());
+        settle().await;
         assert_eq!(source.fetches(), 2);
+        assert!(keys.get("key-1").await.expect("fresh again").is_some());
+        settle().await;
+        assert_eq!(source.fetches(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_request_does_not_skip_the_cooldown() {
+        let source = Served::new(Ok(set(&[jwks("key-1")])));
+        let keys = Arc::new(keys(source.clone()));
+        keys.get("key-1").await.expect("fetched");
+        tokio::time::advance(6 * MINUTE).await;
+        for _ in 0..20 {
+            // Each request is dropped as soon as it waits, as when the client disconnects.
+            let request = keys.get("made-up");
+            let _ = tokio::time::timeout(Duration::ZERO, request).await;
+            settle().await;
+        }
+        assert_eq!(source.fetches(), 2, "one refresh for all the made-up ids");
     }
 
     #[tokio::test(start_paused = true)]
@@ -404,6 +475,7 @@ mod tests {
         source.set(Err("Microsoft is down".to_owned()));
         tokio::time::advance(25 * HOUR).await;
         assert!(keys.get("key-1").await.expect("stale but usable").is_some());
+        settle().await;
         assert_eq!(source.fetches(), 2);
         // Within the cooldown, no new attempt.
         assert!(keys.get("key-1").await.expect("stale but usable").is_some());

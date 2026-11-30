@@ -167,6 +167,31 @@ async fn falls_back_through_the_email_claims() {
 }
 
 #[tokio::test]
+async fn only_listed_client_apps_get_in_when_a_list_is_set() {
+    let web = "bbbbbbbb-0000-4000-8000-000000000001";
+    let config = MicrosoftConfig::builder(TENANT, CLIENT)
+        .clients(vec![web.to_owned()])
+        .build()
+        .expect("valid");
+    let verifier = MicrosoftVerifier::with_source(&config, fixed());
+    let now = DateTime::from_timestamp(NOW, 0).expect("valid time");
+    let allowed = changed(|claims| claims["azp"] = web.to_uppercase().into());
+    assert!(verifier.verify(&allowed, now).await.is_ok());
+    for azp in [
+        json!("cccccccc-0000-4000-8000-000000000001"),
+        Value::Null,
+        json!("web"),
+    ] {
+        let token = changed(|claims| claims["azp"] = azp.clone());
+        let error = verifier.verify(&token, now).await.expect_err("not allowed");
+        assert!(matches!(error, AuthError::Unauthorized), "{azp}");
+    }
+    // Without a list, any app's token passes.
+    let other = changed(|claims| claims["azp"] = "cccccccc-0000-4000-8000-000000000001".into());
+    assert!(verify(&other).await.is_ok());
+}
+
+#[tokio::test]
 async fn normalizes_the_object_id() {
     let token = changed(|claims| claims["oid"] = OBJECT.to_uppercase().into());
     assert_eq!(verify(&token).await.expect("valid").key.subject, OBJECT);

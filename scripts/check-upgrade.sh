@@ -4,7 +4,7 @@
 # the current code:
 #
 # 1. Checks out the previous release tag into a temporary git worktree and runs its upgrade
-#    harness (`cargo run -p rustauth --example upgrade -- seed`): a fresh database, that
+#    harness (`cargo run -p rustauth --features testing --example upgrade -- seed`): a fresh database, that
 #    release's migrations, and sample data written through that release's code.
 # 2. Runs the current harness (`-- check`): the current migrate step on that database, then the
 #    sample accounts, sessions, lockouts, and application rows through the current code.
@@ -77,8 +77,8 @@ else
 fi
 
 # Run from the release's own directory, so its rust-toolchain.toml and Cargo.lock apply.
-(cd "$seed_dir" && cargo run --locked -p rustauth --example upgrade -- seed)
-cargo run --locked -p rustauth --example upgrade -- check
+(cd "$seed_dir" && cargo run --locked -p rustauth --features testing --example upgrade -- seed)
+cargo run --locked -p rustauth --features testing --example upgrade -- check
 make test-db DATABASE_URL="$RUSTAUTH_UPGRADE_DATABASE_URL"
 
 if [ -n "$previous" ]; then

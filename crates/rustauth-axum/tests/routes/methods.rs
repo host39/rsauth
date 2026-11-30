@@ -7,7 +7,9 @@ use axum::http::StatusCode;
 use axum::routing::get as get_route;
 use rustauth_axum::{AuthUser, OptionalAuthUser};
 use rustauth_core::testing::{FAKE_TENANT, FakeVerifier};
-use rustauth_core::{AuthConfig, AuthMethod, MicrosoftConfig, NewAccounts};
+use rustauth_core::{
+    AuthConfig, AuthMethod, MicrosoftConfig, NewAccounts, Principal, Role, UserChanges, Username,
+};
 use serde_json::json;
 
 use crate::support::{App, SETUP, delete, get, patch, post, send};
@@ -126,7 +128,7 @@ async fn first_microsoft_sign_in_creates_a_pending_account() {
                 .json(json!({ "displayName": "Jane Doe" })),
         )
         .await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply.assert_error(StatusCode::FORBIDDEN, "ACCOUNT_PENDING");
     let reply = app.send(get("/admin/users").token("jwt.jane")).await;
     reply.assert_error(StatusCode::FORBIDDEN, "ACCOUNT_PENDING");
     // A token Microsoft did not sign for this registration is refused.
@@ -280,4 +282,21 @@ async fn application_routes_choose_whether_pending_accounts_get_in() {
     assert_eq!(reply.body, "jane");
     let reply = send(&routes, get("/feed").token("jwt.jane")).await;
     assert_eq!(reply.body, "jane");
+    // A disabled account is refused, and anonymous where anonymous callers are welcome.
+    let disable = UserChanges::new().disabled(true);
+    let admin = Principal::external(
+        id,
+        Username::new("root").expect("valid"),
+        Role::Administrator,
+        AuthMethod::Microsoft,
+    );
+    app.state
+        .admin()
+        .update(&admin, id, disable)
+        .await
+        .expect("disabled");
+    let reply = send(&routes, get("/widgets").token("jwt.jane")).await;
+    reply.assert_error(StatusCode::FORBIDDEN, "FORBIDDEN");
+    let reply = send(&routes, get("/feed").token("jwt.jane")).await;
+    assert_eq!(reply.body, "anonymous");
 }

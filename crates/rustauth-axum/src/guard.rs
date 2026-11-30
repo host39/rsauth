@@ -1,4 +1,4 @@
-//! The guard layer: reads `Authorization: Bearer`, calls `AuthService::verify` (which sends the
+//! The guard layer: reads `Authorization: Bearer`, calls `AuthService::identify` (which sends the
 //! token to the one enabled sign-in method that issues its kind), and inserts `AuthUser` into the
 //! request extensions, or answers `401` with the error body.
 
@@ -66,9 +66,10 @@ impl Guard {
         }
     }
 
-    /// Also admits anonymous requests: a missing or invalid token passes without a user (other
-    /// failures, such as a database error, still answer with an error), and so does a pending
-    /// account unless [`Guard::admit_pending`] lets it in as a user. A signed-in user must still
+    /// Also admits anonymous requests: a missing or invalid token, or one of a disabled account,
+    /// passes without a user (other failures, such as a database error, still answer with an
+    /// error), and so does a pending account unless [`Guard::admit_pending`] lets it in as a
+    /// user. A signed-in user must still
     /// have the role from [`Guard::require`].
     #[must_use]
     pub fn optional(mut self) -> Self {
@@ -126,9 +127,10 @@ impl Guard {
                 Err(AuthError::Unauthorized)
             };
         };
-        match self.auth.verify(token).await {
+        match self.auth.identify(token).await {
             Ok(principal) => Ok(Some(AuthUser::new(principal))),
-            Err(AuthError::Unauthorized) if self.optional => Ok(None),
+            // An invalid token, or the token of a disabled account (Microsoft sign-in).
+            Err(AuthError::Unauthorized | AuthError::Forbidden { .. }) if self.optional => Ok(None),
             Err(error) => Err(error),
         }
     }

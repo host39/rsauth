@@ -2,7 +2,9 @@
 //!
 //! The operations that belong to password sign-in (creating an account with a temporary
 //! password, resetting a password, unlocking) hold the password hasher only while `password` is
-//! enabled; otherwise they fail before any password code runs.
+//! enabled; otherwise they fail before any password code runs. Sessions belong to password
+//! sign-in too: changes revoke them only while it is enabled (while it is off, no session
+//! verifies anyway).
 
 use std::sync::Arc;
 
@@ -17,20 +19,22 @@ use crate::values::{AuthMethod, Page, Role, UserId};
 
 pub struct AdminService {
     users: Arc<dyn UserRepository>,
-    sessions: Arc<dyn SessionRepository>,
     clock: Arc<dyn Clock>,
     /// Present only while password sign-in is enabled.
     hasher: Option<Arc<dyn PasswordHasher>>,
+    /// Present only while password sign-in is enabled.
+    sessions: Option<Arc<dyn SessionRepository>>,
 }
 
 impl AdminService {
     /// Administration over `ports`, with the password operations only while `config` enables
     /// password sign-in.
     pub fn new(ports: Ports, config: &AuthConfig) -> Self {
+        let password = config.enabled(AuthMethod::Password);
         Self {
-            hasher: config.enabled(AuthMethod::Password).then_some(ports.hasher),
+            hasher: password.then_some(ports.hasher),
+            sessions: password.then_some(ports.sessions),
             users: ports.users,
-            sessions: ports.sessions,
             clock: ports.clock,
         }
     }
@@ -115,7 +119,10 @@ impl AdminService {
         if let Some(hash) = hash {
             self.reset_password(actor, &mut user, hash, now).await?;
         }
-        let revoked = self.sessions.delete_all(id, None).await?;
+        let revoked = match &self.sessions {
+            Some(sessions) => sessions.delete_all(id, None).await?,
+            None => 0,
+        };
         tracing::info!(
             actor_id = %actor.user_id,
             user_id = %id,
@@ -158,6 +165,10 @@ impl AdminService {
     /// pending is returned unchanged.
     pub async fn approve(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
         actor.require(Role::Administrator)?;
+        let user = self.fetch(id).await?;
+        if !user.is_pending() {
+            return Ok(user);
+        }
         let patch = UserPatch {
             approve: true,
             ..UserPatch::default()

@@ -15,8 +15,8 @@ username: string, displayName: string, role: UserRole,
 disabled: boolean, 
 /**
  * A first sign-in with an identity provider created the account, and it waits for
- * approval: only `GET` and `PATCH /auth/me` (and routes the application opens to pending
- * accounts) answer it.
+ * approval: only `GET /auth/me` (and routes the application opens to pending accounts)
+ * answer it.
  */
 pending: boolean, 
 /**
