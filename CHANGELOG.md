@@ -44,7 +44,8 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
   - Move password calls from `auth.service()` to `auth.password()` (the old ones are deprecated, see above).
   - `AdminService::new(ports)` became `AdminService::new(ports, &config)`.
   - `SetupStatus` gained `methods`, is `#[non_exhaustive]`, and is no longer `Copy`.
-  - Custom storage: `User` gained `pending_since` (set it to `None`), `UserPatch` gained `approve` (clear `pending_since` when set), and `UserRepository::administrators` has a default that counts any account as one, which is right only while no pending accounts exist. Microsoft sign-in also needs an `IdentityRepository` (`Ports::identities`).
+  - Custom storage: `User` gained `pending_since` (set it to `None`), `UserPatch` gained `approve` (clear `pending_since` when set), and `UserRepository::administrators` has a default that counts any account as one, which is right only while no pending accounts exist. Microsoft sign-in also needs an `IdentityRepository` (`Ports::identities`). A custom `TokenIssuer` must issue tokens without `.`, which now marks Microsoft tokens.
+  - Code that builds the contract structs by hand (tests, mostly): `UserResponse` gained `pending`, `SetupStatusResponse` gained `methods` and is no longer `Copy`.
 - Web clients: regenerate nothing; `@rustauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
 - To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#10-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
 - The upgrade harness writes manifest format 2 (with Microsoft-linked accounts); its `check` still reads format 1.
