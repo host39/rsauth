@@ -113,7 +113,8 @@ export default {
     {
       name: "microsoft-reqwest-free",
       severity: "error",
-      comment: "the key fetch uses hyper and rustls, which the stack already has; keep it reqwest-free",
+      comment:
+        "the key fetch uses hyper and rustls, which the stack already has; keep it reqwest-free",
       from: "rustauth-microsoft",
       to: ["reqwest"],
     },

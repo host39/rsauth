@@ -40,7 +40,11 @@ function issue(result: { success: boolean; error?: { issues: { message: string }
 describe("responses", () => {
   test("setup status lists the known sign-in methods", () => {
     const body = setupStatusBodySchema.parse({
-      data: { needsSetup: true, registrationOpen: false, methods: ["microsoft", "saml", "password"] },
+      data: {
+        needsSetup: true,
+        registrationOpen: false,
+        methods: ["microsoft", "saml", "password"],
+      },
     });
     assert.deepEqual(body.data, {
       needsSetup: true,

@@ -176,7 +176,8 @@ async fn concurrent_open_registrations_still_produce_one_administrator(pool: PgP
 #[ignore = "requires Postgres: run make test-db"]
 async fn usernames_are_unique_case_insensitively(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
-    create(&users, "Alice", Role::User).await;
+    // An administrator, so setup is over and open registration reaches the insert.
+    create(&users, "Alice", Role::Administrator).await;
     let taken = users
         .create(new_user("aLiCe", Role::Manager), credential("hash"))
         .await
