@@ -2,7 +2,7 @@
 
 All notable changes to RsAuth are recorded here. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with tags `vMAJOR.MINOR.PATCH`. The `rsauth` crate and the npm package `@rsauth/contracts` share one version.
 
-Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rsauth.md#upgrades-and-compatibility).
+The owner decides every version: before `1.0.0` it changes only when the owner asks (a breaking change alone does not bump it), and from `1.0.0` on it follows semver. Before `1.0`, a minor release may break. Every release lists its breaking changes, its schema changes, and whether it may be skipped under "Upgrade Notes", with the exact steps. The compatibility rules behind them are in [Upgrades and Compatibility](./docs/design/rsauth.md#upgrades-and-compatibility).
 
 ## [Unreleased]
 

@@ -1,6 +1,6 @@
 # RsAuth Design
 
-Status: draft v1 (2026-11-26), revised for `v0.2.0` (the rename and [ADR-003](../adr/003-functions-first.md)). Working spec.
+Status: draft v1 (2026-11-26), revised for the rename and [ADR-003](../adr/003-functions-first.md). Working spec for `0.1.0`.
 
 ## Goal
 
@@ -234,7 +234,7 @@ The library takes a `PgPool`. It can be the application's pool (same database, s
 
 Column order follows the template's `postgres-column-alignment` rule. Constraints use `text` plus `CHECK` rather than enum types, so adding values later is a plain migration.
 
-The repositories (`SqlxUserRepository`, `SqlxSessionRepository`) use runtime-checked queries, never the `query!` macros, so building needs no database. `register`, `update`, and `delete` run in one transaction that first takes `pg_advisory_xact_lock` on a fixed key (the ASCII bytes of `rustauth`, the library's name before v0.2, kept so that every release takes the same lock) and then locks the row, so the first-administrator decision and the last-administrator guard are serialized across connections and processes. `reserve`, `lock`, `clear`, `unlock`, and `prune` are single statements (`reserve` and `clear` read the stored state afterwards only when they refuse). Driver errors become `AuthError::Internal` with `rsauth.<table>.<operation>.failed` keys; a violation of the `lower(username)` unique index becomes `UsernameTaken`. Client IPs are bound as text and cast to `inet` (read back with `host(ip)`), so the crate needs no sqlx `ipnet` feature.
+The repositories (`SqlxUserRepository`, `SqlxSessionRepository`) use runtime-checked queries, never the `query!` macros, so building needs no database. `register`, `update`, and `delete` run in one transaction that first takes `pg_advisory_xact_lock` on a fixed key (the ASCII bytes of `rustauth`, the library's earlier name, kept so that every release takes the same lock) and then locks the row, so the first-administrator decision and the last-administrator guard are serialized across connections and processes. `reserve`, `lock`, `clear`, `unlock`, and `prune` are single statements (`reserve` and `clear` read the stored state afterwards only when they refuse). Driver errors become `AuthError::Internal` with `rsauth.<table>.<operation>.failed` keys; a violation of the `lower(username)` unique index becomes `UsernameTaken`. Client IPs are bound as text and cast to `inet` (read back with `host(ip)`), so the crate needs no sqlx `ipnet` feature.
 
 ### `auth.users`
 
@@ -390,7 +390,7 @@ The library is developed and released on its own schedule. New features (for exa
 ### Versions and Releases
 
 - Semantic version tags `vMAJOR.MINOR.PATCH`. Before 1.0, a minor bump may break; every break is listed in [`CHANGELOG.md`](../../CHANGELOG.md) under "Upgrade Notes" with the exact steps.
-- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "v0.2.0" }` (a `rev` is fine before the tag; `v0.1.0` shipped as the package `rustauth`). The npm package `@rsauth/contracts` carries the same version.
+- Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "<release>" }` (a `rev` until a release tag is on GitHub; versions stay `0.1.0` until the owner names the next one). The npm package `@rsauth/contracts` carries the same version.
 - The facade crate `rsauth` is the only supported Rust surface. The inner crates may change in any release.
 
 ### Schema Ownership

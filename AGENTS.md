@@ -54,6 +54,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Functions first: every operation is reachable through the services and the core's request helpers without axum. Anything security-relevant that an HTTP adapter needs (token parsing, proxy handling, status codes) goes into the core on plain types, never only into `rsauth-axum`. The facade's default features stay free of HTTP crates.
 - Compatibility: public enums that may grow are `#[non_exhaustive]`; configuration and inputs use builders or constructors; routes, JSON fields, and error codes are only added within a major version; removals go through `#[deprecated]` first. See "Upgrades and Compatibility" in the design.
 - Migrations: every table lives in the `auth` schema; use `text` plus `CHECK` instead of enum types; a migration is append-only once a release tag includes it; breaking schema changes ship as expand, then contract.
+- Versions: everything stays at its current version (`0.1.0`) until the owner asks for a new one; then follow the `version-bump` skill. Until `1.0.0` a breaking change does not bump the version by itself; from `1.0.0` on, versions follow semver.
 - Releases: record every change under "Unreleased" in `CHANGELOG.md`, with upgrade notes for anything an application must do. The upgrade harness (`crates/rsauth/examples/upgrade.rs`) is a contract between releases: its `check` must keep reading what older releases' `seed` wrote.
 - Never log passwords, tokens, or hashes. Log with `tracing` macros and `rsauth.*` dotted keys; no `println!` / `eprintln!` / `dbg!` (Clippy denies them). Library crates never install a subscriber.
 - Dependency versions match the RustInit template (`axum` 0.8.9, `sqlx` 0.9.1, `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48) so applications compile one copy of each crate. Crates enable only the features they use; the application picks the sqlx TLS backend. No `reqwest`: the library makes no outbound HTTP calls in v0.1.
@@ -76,7 +77,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 | Kind | Location |
 | --- | --- |
 | Rules | `.ai/rules/*.md`, loaded by path through `.claude/rules/*.md` wrappers |
-| Skills | `.claude/skills/agent-workflows`: the owner's settings for multi-agent work (2 agents at a time, risk-based reviews, when a smaller model is allowed, smallest CI runners). Use it whenever you plan or run agents, reviews, or CI jobs |
+| Skills | `.claude/skills/version-bump`: where the version lives and how to change it, only when the owner asks. `.claude/skills/agent-workflows`: the owner's settings for multi-agent work (2 agents at a time, risk-based reviews, when a smaller model is allowed, smallest CI runners). Use it whenever you plan or run agents, reviews, or CI jobs |
 
 ## Project Rules
 

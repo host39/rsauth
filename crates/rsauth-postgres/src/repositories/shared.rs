@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 
 /// Key of the transaction-scoped advisory lock that serializes self-registration and every
 /// change the last-administrator guard checks: the ASCII bytes of `rustauth`, the library's
-/// name before v0.2. The value never changes, so every release takes the same lock while old and
+/// earlier name. The value never changes, so every release takes the same lock while old and
 /// new instances run side by side. The two-integer form of `pg_advisory_xact_lock` uses a
 /// separate key space, so applications that lock on their own keys do not collide with it
 /// unless they pick this exact number.
@@ -53,7 +53,7 @@ mod tests {
     use super::*;
 
     /// Every release must take the same lock, or old and new instances race during a rolling
-    /// deploy. The value is `rustauth` in ASCII, the library's name before v0.2.
+    /// deploy. The value is `rustauth` in ASCII, the library's earlier name.
     #[test]
     fn the_lock_key_never_changes() {
         assert_eq!(LOCK_KEY, 0x7275_7374_6175_7468);

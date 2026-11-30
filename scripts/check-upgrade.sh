@@ -17,13 +17,13 @@
 # current code as well, so the harness the first tag ships is known to work, and passes with a
 # notice.
 #
-# Releases before v0.2 were named rustauth: their harness is the package `rustauth`, reads
+# Releases from before the rename were named rustauth: their harness is the package `rustauth`, reads
 # RUSTAUTH_UPGRADE_* variables, and seeds only a database whose name starts with
 # `rustauth_upgrade`. The check picks the package and the database name to match the seeding
 # release and sets both sets of variables.
 #
 # DATABASE_URL names the server's maintenance database, as for `make test-db`. The upgrade
-# database `rsauth_upgrade` (`rustauth_upgrade` when the seeding release predates v0.2;
+# database `rsauth_upgrade` (`rustauth_upgrade` when the seeding release predates the rename;
 # RSAUTH_UPGRADE_DATABASE_URL overrides it) is dropped and recreated next to it, and left in
 # place afterwards for inspection. Needs the full git history with tags (in CI,
 # actions/checkout with `fetch-depth: 0`).
