@@ -1,6 +1,6 @@
 [package]
 name = "rsauth"
-description = "Reusable authentication and authorization for axum + sqlx + Postgres applications."
+description = "Reusable authentication and authorization for Rust applications on sqlx and Postgres, with an optional axum adapter."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,9 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["axum", "postgres", "microsoft"]
-# HTTP routes, guard layer, and extractors for axum.
+default = ["postgres"]
+# Opt-in axum adapter: HTTP routes, guard layer, and extractors. Applications on another framework
+# (or none) leave it off and call the services directly.
 axum = ["contracts", "dep:rsauth-axum", "dep:utoipa-axum"]
 # The request and response DTOs (`rsauth::contracts`), with utoipa schemas.
 contracts = ["dep:rsauth-contracts"]

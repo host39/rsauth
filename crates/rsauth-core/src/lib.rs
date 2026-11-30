@@ -9,6 +9,10 @@
 //! This crate must not depend on HTTP, database, OpenAPI, TypeScript, or hashing crates, or on any
 //! other rsauth crate (`make boundaries`). See `docs/design/rsauth.md` for the domain model.
 //!
+//! [`bearer`] and [`client_ip`] read a request on plain strings and addresses, and
+//! [`AuthError::status`] and [`AuthError::public_message`] answer one, so applications on any
+//! HTTP framework (or none) handle requests the way the axum adapter does.
+//!
 //! The `testing` feature adds in-memory fakes of every port ([`testing`]) for unit tests here, in
 //! the adapter crates, and in applications.
 
@@ -16,6 +20,7 @@ pub mod config;
 pub mod entities;
 pub mod error;
 pub mod ports;
+pub mod request;
 pub mod services;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -34,6 +39,7 @@ pub use crate::ports::{
     Clock, IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
     SystemClock, TokenIssuer, UserRepository,
 };
+pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
     AdminService, AuthService, LoginGuard, MicrosoftService, NewAccount, PasswordService,
     RateLimiter, Registration, SetupStatus, SignedIn, Slot, UserChanges,
