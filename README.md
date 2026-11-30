@@ -101,8 +101,6 @@ pnpm add "@rustauth/contracts@github:host39/lib-rustauth#<commit-or-tag>&path:pa
 
 Relative to where you mount the router (for example `/api`). Full request and response shapes are in the OpenAPI document and the [design](./docs/design/rustauth.md#http-rustauth-axum).
 
-| Route | Auth | Purpose |
-| --- | --- | --- |
 Only the routes of the enabled sign-in methods exist (the Method column).
 
 | Route | Method | Auth | Purpose |

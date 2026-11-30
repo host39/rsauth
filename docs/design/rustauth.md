@@ -366,8 +366,6 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 
 Relative to where the application mounts the router (for example `/api`):
 
-| Route | Auth | Purpose |
-| --- | --- | --- |
 Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted).
 
 | Route | Method | Auth | Purpose |
