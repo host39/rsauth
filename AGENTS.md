@@ -1,6 +1,6 @@
 # AGENTS.md
 
-RsAuth: a reusable authentication and authorization library for Rust applications built on axum, sqlx, and Postgres. Applications add the `rsauth` crate, run its migrations, mount its router, and put its guard in front of protected routes. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior.
+RsAuth: a reusable authentication and authorization library for Rust applications on sqlx and Postgres. It is functions first: applications add the `rsauth` crate, run its migrations, and call its services and request helpers from any HTTP framework (or none); axum applications can turn on the opt-in `axum` feature to mount its router and guard. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior, and [ADR-003](./docs/adr/003-functions-first.md) for why axum is opt-in.
 
 ## Commands
 
@@ -34,12 +34,12 @@ Run `make check` before considering work done. If a check needs infrastructure t
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService`, `AdminService`, `LoginGuard`, `RateLimiter`), `AuthError`; in-memory fakes under the `testing` feature |
+| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService`, `AdminService`, `LoginGuard`, `RateLimiter`), `AuthError` (with `status` and `public_message`), framework-free request helpers (`bearer`, `client_ip`); in-memory fakes under the `testing` feature |
 | `crates/rsauth-crypto` | Argon2id `PasswordHasher` and session `TokenIssuer` (implements core ports) |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema, tracked in `auth._sqlx_migrations` |
 | `crates/rsauth-contracts` | Request and response DTOs (serde + utoipa; `ts-rs` under the `ts` feature) |
-| `crates/rsauth-axum` | Router (`OpenApiRouter<S>` with its own state), guard layer, `AuthUser` extractors, client IP, `AuthError` to HTTP mapping; route tests in `tests/routes` |
-| `crates/rsauth` | Facade: `RsAuth::builder()` (the composition root, with the startup schema check), `migrate`, curated re-exports; features `axum`, `postgres`, `migrate`, `contracts`, `crypto`, `testing`, `ts`; `examples/upgrade.rs` is the upgrade harness of CI, not an integration example |
+| `crates/rsauth-axum` | Opt-in axum adapter: router (`OpenApiRouter<S>` with its own state), guard layer, `AuthUser` extractors, `ConnectInfo` client info, `HttpError` responses; route tests in `tests/routes` |
+| `crates/rsauth` | Facade: `RsAuth::builder()` (the composition root, with the startup schema check), `migrate`, curated re-exports; features `postgres` (default), `axum` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts`; `examples/upgrade.rs` is the upgrade harness of CI, not an integration example |
 | `packages/contracts` | npm package `@rsauth/contracts`: generated TS types + Zod schemas |
 | `examples/server` | Minimal axum application that uses the facade (docs and smoke tests) |
 | `docs` | Design spec, integration guide, ADRs |
@@ -48,9 +48,10 @@ Run `make check` before considering work done. If a check needs infrastructure t
 
 - **Generic by design.** Code, docs, examples, tests, table and column names, error codes, and configuration never mention a particular application. Application-specific data stays in the application, in its own tables that reference `auth.users (id)`. Examples use neutral names (`example`, `my-app`, `widgets`).
 - Domain rules live in `rsauth-core`. Adapters (`rsauth-crypto`, `rsauth-postgres`, `rsauth-axum`) implement ports or translate HTTP; no domain logic in repositories or handlers.
-- `rsauth-core` must not depend on `axum`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, or any other rsauth crate; the other crates follow the table in the design (`make boundaries`).
+- `rsauth-core` must not depend on `axum`, `http`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, or any other rsauth crate; the other crates follow the table in the design (`make boundaries`).
 - The `rsauth` facade is the only supported Rust surface and the composition root: it wires the adapters into the core services. Applications and `examples/server` use the facade, never the inner crates.
-- Services fail with `AuthError` variants that carry human-readable messages and stable codes. Only `Internal` uses a dotted key (`AuthError::internal("rsauth.users.insert.failed", error)`). HTTP mapping lives in `rsauth-axum`.
+- Services fail with `AuthError` variants that carry human-readable messages and stable codes. Only `Internal` uses a dotted key (`AuthError::internal("rsauth.users.insert.failed", error)`). Each variant's HTTP status (a plain number, `AuthError::status`) and client-safe message (`public_message`) live in the core so every framework answers alike; axum responses (`HttpError`, headers, body) live in `rsauth-axum`.
+- Functions first: every operation is reachable through the services and the core's request helpers without axum. Anything security-relevant that an HTTP adapter needs (token parsing, proxy handling, status codes) goes into the core on plain types, never only into `rsauth-axum`. The facade's default features stay free of HTTP crates.
 - Compatibility: public enums that may grow are `#[non_exhaustive]`; configuration and inputs use builders or constructors; routes, JSON fields, and error codes are only added within a major version; removals go through `#[deprecated]` first. See "Upgrades and Compatibility" in the design.
 - Migrations: every table lives in the `auth` schema; use `text` plus `CHECK` instead of enum types; a migration is append-only once a release tag includes it; breaking schema changes ship as expand, then contract.
 - Releases: record every change under "Unreleased" in `CHANGELOG.md`, with upgrade notes for anything an application must do. The upgrade harness (`crates/rsauth/examples/upgrade.rs`) is a contract between releases: its `check` must keep reading what older releases' `seed` wrote.
@@ -65,6 +66,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Design spec: [docs/design/rsauth.md](./docs/design/rsauth.md)
 - Integration guide for applications (keep it in step with the facade and the package): [docs/integration.md](./docs/integration.md)
 - Architecture and storage decisions: [docs/adr/001-architecture.md](./docs/adr/001-architecture.md)
+- Functions first, axum opt-in, and the rename from RustAuth: [docs/adr/003-functions-first.md](./docs/adr/003-functions-first.md)
 - Brute-force protection and upgrade policy: [docs/adr/002-lockout-and-upgrades.md](./docs/adr/002-lockout-and-upgrades.md)
 - Release contents and upgrade notes: [CHANGELOG.md](./CHANGELOG.md)
 - Dependency boundaries: [boundaries.config.mjs](./boundaries.config.mjs)

@@ -1,6 +1,6 @@
 # RsAuth
 
-Reusable authentication and authorization for Rust applications built on axum, sqlx, and Postgres. An application adds the `rsauth` crate, runs its migrations, mounts its router, and puts its guard in front of protected routes. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
+Reusable authentication and authorization for Rust applications on sqlx and Postgres. An application adds the `rsauth` crate, runs its migrations, and calls its services from whatever serves its requests: any HTTP framework, or none. Axum applications can also turn on the optional axum adapter for ready routes and a guard layer. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
 
 ## Status
 
@@ -21,14 +21,66 @@ Two-factor (TOTP), passkeys, SSO, email recovery, and fine-grained permissions a
 
 ## Quick Integration
 
-The [integration guide](./docs/integration.md) walks through every step: dependency, migrate order, router and guard, error mapping, `auth.users` references, configuration, tests, and the web client. In short, pin a release tag (or a `rev` before the first tag):
+The [integration guide](./docs/integration.md) walks through every step: dependency, migrate order, `auth.users` references, configuration, calling the services, the optional axum adapter, error mapping, tests, and the web client. In short, pin a release tag (or a `rev` before the first tag):
 
 ```toml
 [dependencies]
-rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>" } # tag = "v0.1.0" once released
+rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>" } # tag once released
 ```
 
-Run the auth migrations before your own, build the library from your pool and configuration, merge its routes into your `OpenApiRouter`, and guard your own routes (this example is compiled as a test of the `rsauth` crate, so it stays in step with the API):
+### On Any Framework
+
+The default features give the services and Postgres storage, with no HTTP crate. Run the auth migrations before your own, build the library from your pool and configuration, and call its services from your handlers. `bearer` and `client_ip` read the request the same way the axum adapter does (these examples are compiled as tests of the `rsauth` crate, so they stay in step with the API):
+
+```rust
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+use rsauth::{
+    AuthConfig, AuthError, ClientInfo, Principal, Role, RsAuth, SignedIn, bearer, client_ip,
+};
+
+async fn start(pool: sqlx::PgPool) -> Result<RsAuth, Box<dyn std::error::Error>> {
+    // In your migrate step: the `auth` schema first, then your own migrations.
+    rsauth::migrate(&pool).await?;
+
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let auth = RsAuth::builder()
+        .pool(pool)
+        .config(AuthConfig::parse(&env)?) // or AuthConfig::builder()
+        .build() // checks the `auth` schema, wires the crypto and Postgres adapters
+        .await?;
+    Ok(auth)
+}
+
+/// A sign-in handler. `peer` is the connection's own address; `forwarded_for` holds the
+/// `X-Forwarded-For` values, trusted only from `AUTH_TRUSTED_PROXIES`.
+async fn sign_in(
+    auth: &RsAuth,
+    (peer, forwarded_for, user_agent): (Option<IpAddr>, &[&str], &str),
+    (username, password): (&str, String),
+) -> Result<SignedIn, AuthError> {
+    let proxies = auth.config().trusted_proxies();
+    let ip = client_ip(peer, forwarded_for.iter().copied(), proxies);
+    let client = ClientInfo::new(ip, user_agent);
+    auth.limiter().check(client.ip())?; // per-IP request limit of the public operations
+    auth.service().login(username, password, &client).await // send `token.expose()` to the client
+}
+
+/// Every protected request: the caller from the `Authorization` header, then a role check.
+async fn manager(auth: &RsAuth, authorization: Option<&str>) -> Result<Principal, AuthError> {
+    let token = authorization.and_then(bearer).ok_or(AuthError::Unauthorized)?;
+    let principal = auth.service().verify(token).await?;
+    principal.require(Role::Manager)?; // `Forbidden` below manager
+    Ok(principal)
+}
+```
+
+Answer a failure with `error.status()`, `error.public_message()` (a generic message for server errors), and `error.code()`, plus `WWW-Authenticate: Bearer` on `401` and `Retry-After` (`error.retry_after_secs()`) on `429`.
+
+### With axum
+
+Turn on the `axum` feature (`features = ["axum", "postgres"]`), merge the library's routes into your `OpenApiRouter`, and guard your own routes:
 
 ```rust
 use std::collections::HashMap;
@@ -83,9 +135,9 @@ async fn delete_widget(user: AuthUser) -> Result<StatusCode, HttpError> {
 - `AuthUser` used on a route without a guard answers `500` and logs `rsauth.guard.missing`, so a wiring mistake shows at once.
 - `build()` refuses to start when `auth` migrations are pending ("Auth schema is out of date: run migrations") or when the database is newer than the library (unless `allow_newer_schema(true)`).
 - While no account exists and no `AUTH_SETUP_TOKEN` is set, `build()` logs a generated setup token once (`rsauth.setup.token-issued`). Set `AUTH_SETUP_TOKEN` when several instances run.
-- `auth.service()` and `auth.admin()` are the core services, for calls from your own code (for example `auth.service().purge()` to delete expired sessions and stale sign-in failure records).
+- `auth.service()` and `auth.admin()` are the core services, also behind the routes (for example `auth.service().purge()` to delete expired sessions and stale sign-in failure records).
 
-Your own tables may reference `auth.users (id)`, for example `user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE`. Keep all rsauth usage in one adapter module of your application, which maps `AuthError` into your error type and `AuthUser` into your own actor type; an upgrade then touches one module.
+Your own tables may reference `auth.users (id)`, for example `user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE`. Keep all rsauth usage in one adapter module of your application, which maps `AuthError` into your error type and the caller (`Principal`, or `AuthUser` with axum) into your own actor type; an upgrade then touches one module.
 
 For tests without a database, enable the `testing` feature and build on the in-memory fakes: `RsAuth::builder().ports(rsauth::testing::Fakes::new().ports())`.
 
@@ -95,9 +147,9 @@ Web apps install `@rsauth/contracts` (generated TypeScript types, Zod schemas, r
 pnpm add "@rsauth/contracts@github:host39/rsauth#<commit-or-tag>&path:packages/contracts"
 ```
 
-## HTTP API
+## HTTP API (axum Adapter)
 
-Relative to where you mount the router (for example `/api`). Full request and response shapes are in the OpenAPI document and the [design](./docs/design/rsauth.md#http-rsauth-axum).
+With the `axum` feature, relative to where you mount the router (for example `/api`). Full request and response shapes are in the OpenAPI document and the [design](./docs/design/rsauth.md#http-rsauth-axum).
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
@@ -145,12 +197,12 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth` | Facade: the only supported Rust surface; features `axum`, `postgres`, `testing`, `ts` |
-| `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError` |
+| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `migrate`, `contracts`, `crypto`, `testing`, `ts` |
+| `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError`, request helpers (`bearer`, `client_ip`) |
 | `crates/rsauth-crypto` | Argon2id hasher and session token issuer |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
 | `crates/rsauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |
-| `crates/rsauth-axum` | Router, guard layer, extractors, HTTP error mapping |
+| `crates/rsauth-axum` | Opt-in axum adapter: router, guard layer, extractors, HTTP error responses |
 | `packages/contracts` | npm package `@rsauth/contracts`, installed from git |
 | `examples/server` | Minimal axum application that uses the facade |
 | `docs` | [Design](./docs/design/rsauth.md), [integration guide](./docs/integration.md), and [ADRs](./docs/adr/README.md) |

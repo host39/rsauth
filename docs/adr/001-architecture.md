@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. [ADR-003](./003-functions-first.md) makes `axum` opt-in, moves the status code of each `AuthError` into the core, and renames the crates from `rustauth` to `rsauth`.
 
 ## Context
 

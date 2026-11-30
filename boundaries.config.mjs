@@ -33,6 +33,7 @@ export default {
         "rsauth-postgres",
         "argon2",
         "axum",
+        "http",
         "hyper",
         "sqlx",
         "tower",

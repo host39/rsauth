@@ -4,7 +4,9 @@ Status: draft v1 (2026-11-26). Working spec for `v0.1.0`.
 
 ## Goal
 
-A reusable authentication and authorization library for the owner's Rust (axum + sqlx + Postgres) applications. An application adds the library, runs its migrations, mounts its router, and puts its guard in front of protected routes. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
+A reusable authentication and authorization library for the owner's Rust applications on sqlx and Postgres. An application adds the library, runs its migrations, and calls its services from whatever serves its requests: any HTTP framework, or none. Axum applications can instead turn on the axum adapter, mount its router, and put its guard in front of protected routes. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
+
+The library is functions first ([ADR-003](../adr/003-functions-first.md)): the services hold every operation, the core reads and answers requests on plain strings, and the axum adapter is an opt-in feature on top.
 
 ### Generic by Design
 
@@ -43,12 +45,12 @@ Each later feature adds tables and services; none changes the v0.1 tables except
 rsauth/
   Cargo.toml                  workspace (resolver 3, edition 2024)
   crates/
-    rsauth-core/            domain: entities, value objects, ports, services, AuthError
-    rsauth-crypto/          Argon2id hasher, token issuer (implements core ports)
-    rsauth-postgres/        sqlx repositories + migrations in schema `auth`
-    rsauth-contracts/       DTOs (serde + utoipa; optional ts-rs under the `ts` feature)
-    rsauth-axum/            router, guard layer, extractors, HTTP error mapping
-    rsauth/                 facade: re-exports + `RsAuth::builder()`; features `axum`, `postgres`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
+    rsauth-core/              domain: entities, value objects, ports, services, AuthError, request helpers
+    rsauth-crypto/            Argon2id hasher, token issuer (implements core ports)
+    rsauth-postgres/          sqlx repositories + migrations in schema `auth`
+    rsauth-contracts/         DTOs (serde + utoipa; optional ts-rs under the `ts` feature)
+    rsauth-axum/              opt-in: router, guard layer, extractors, HTTP error responses
+    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
   packages/contracts/         npm package `@rsauth/contracts`: generated TS types + Zod schemas
   examples/server/            minimal axum app using the facade (docs and smoke tests)
   docs/                       design, ADRs, integration guide
@@ -197,7 +199,7 @@ Tradeoff: lockout lets an attacker who knows a username lock that person out tem
 
 ### Errors
 
-`AuthError` variants carry human-readable messages and stable codes (dotted keys only for `Internal`):
+`AuthError` variants carry human-readable messages and stable codes (dotted keys only for `Internal`). `AuthError::status` gives the HTTP status as a plain number, and `AuthError::public_message` the message clients see (the generic "An unexpected error occurred." for `Internal`, whose key and source belong in the log only), so applications on any framework answer the way the axum adapter does. The core depends on no HTTP crate for this:
 
 | Variant | HTTP | Code |
 | --- | --- | --- |
@@ -214,7 +216,15 @@ Tradeoff: lockout lets an attacker who knows a username lock that person out tem
 | `AccountLocked { retry_after_secs }` | 429 + `Retry-After` | `ACCOUNT_LOCKED` |
 | `Internal { key, source }` | 500 | `INTERNAL_ERROR` |
 
-Applications that have their own error type map `AuthError` with a `From` impl in their adapter layer.
+Applications that have their own error type map `AuthError` with a `From` impl in their adapter layer. `401` answers also carry `WWW-Authenticate: Bearer`, and `429` answers `Retry-After` (`AuthError::retry_after_secs`).
+
+### Request Helpers
+
+What any HTTP framework needs from a request, as functions on plain strings and addresses in the core (re-exported by the facade), so no application rewrites security-relevant parsing:
+
+- `bearer(authorization)` reads the token of an `Authorization` header value `Bearer <token>`: scheme in any letter case, at most 512 characters, no whitespace inside; anything else is `None`. The caller passes the token to `AuthService::verify`, which rebuilds the `Principal` from the database.
+- `client_ip(peer, forwarded_for, trusted_proxies)` resolves the client address: the peer address of the connection, or, when the peer is a trusted proxy, the nearest `X-Forwarded-For` hop that is not one (see Client IP under [HTTP](#http-rsauth-axum)). The result feeds `ClientInfo::new` and `RateLimiter::check`.
+- The public operations (`setup_status`, `register`, `login`) are rate limited per client IP by `RateLimiter::check` (`auth.limiter()`), which the caller runs first; the axum adapter does this in a layer over the public routes.
 
 ## Storage (`rsauth-postgres`)
 
@@ -281,10 +291,12 @@ The lockout state of usernames without an account (see [Brute-Force Protection](
 
 ## HTTP (`rsauth-axum`)
 
+The axum adapter is the opt-in `axum` feature of the facade. It turns the services and the request helpers into routes, a guard layer, and extractors; applications on another framework build the same on the [request helpers](#request-helpers).
+
 ### Integration Shape
 
 ```rust
-rsauth::migrate(&pool).await?;        // in the migrate step, before the application's migrations
+rsauth::migrate(&pool).await?;          // in the migrate step, before the application's migrations
 
 let auth = RsAuth::builder()
     .pool(pool.clone())
@@ -305,7 +317,7 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 - `auth.router::<S>()` returns a `utoipa_axum::router::OpenApiRouter<S>` for any application state `S`: the routes run on their own state (applied with `with_state`), so applications merge them into their own router and OpenAPI document without adding the auth services to their state. Schemas are named `rsauth.*` and operation ids `rsauth_*`, so they cannot collide with the application's; the signed-in routes use the `bearerAuth` security scheme.
 - `auth.guard()` is a `tower` layer: it reads `Authorization: Bearer`, calls `AuthService::verify`, and inserts `AuthUser` (wrapping `Principal`) into request extensions; otherwise it answers `401` with the error body. `auth.guard().require(Role::Manager)` answers `403` below a role; `auth.guard().optional()` also admits anonymous requests and stale tokens (but not storage failures). A request an outer guard verified is not verified again.
 - `AuthUser` and `OptionalAuthUser` are extractors; `AuthUser::require(role)` checks a role in a handler. Used on a route without a guard in front, they answer `500` and log `rsauth.guard.missing`. (`RequireRole<const R>` would need const generics over an enum, which stable Rust lacks; the guard's `require` covers it.)
-- Client IP: the peer address from `ConnectInfo<SocketAddr>` (so the server must run with `into_make_service_with_connect_info`; without it per-IP limits are off and `rsauth.client.peer-unknown` is logged once). When the peer is in `trusted_proxies`, the `X-Forwarded-For` hops are read from the right (nearest proxy first) while they are trusted proxies too; the first untrusted hop is the client, or the left-most hop when all are trusted. Hops left of the first untrusted one are ignored, because the client could have written them.
+- Client IP: `client_ip` on the peer address from `ConnectInfo<SocketAddr>` (so the server must run with `into_make_service_with_connect_info`; without it per-IP limits are off and `rsauth.client.peer-unknown` is logged once). When the peer is in `trusted_proxies`, the `X-Forwarded-For` hops are read from the right (nearest proxy first) while they are trusted proxies too; the first untrusted hop is the client, or the left-most hop when all are trusted. Hops left of the first untrusted one are ignored, because the client could have written them.
 
 ### Routes
 

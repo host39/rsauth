@@ -1,11 +1,13 @@
 # Integration Guide
 
-How an axum + sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the router and guard, error mapping, the database contract, configuration, tests, and the web client. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, and the web client. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+
+The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
 Two rules make upgrades cheap:
 
 - Use the `rsauth` facade crate only. The inner crates (`rsauth-core`, `rsauth-axum`, and so on) may change in any release.
-- Keep all rsauth usage in one adapter module of the application. It maps `AuthError` into the application's error type and `AuthUser` into the application's own actor type, so an upgrade touches one module.
+- Keep all rsauth usage in one adapter module of the application. It maps `AuthError` into the application's error type and the caller (`Principal`, or `AuthUser` with axum) into the application's own actor type, so an upgrade touches one module.
 
 ## 1. Add the Rust Dependency
 
@@ -18,18 +20,19 @@ rsauth = { git = "https://github.com/host39/rsauth", rev = "<commit>", default-f
 # After the first release: tag = "v0.1.0" instead of rev.
 
 # Same versions as rsauth, so Cargo builds one copy of each.
-axum = "0.8.9"
 sqlx = { version = "0.9.1", default-features = false }
+# Only with the `axum` feature:
+axum = "0.8.9"
 utoipa = "6.0.0"
 utoipa-axum = "0.3.0"
 ```
 
-Each member enables only the features it needs:
+Each member enables only the features it needs. The default is `postgres` alone: the services, the request helpers, and Postgres storage, with no HTTP crate.
 
 | Feature | Gives | Typical member |
 | --- | --- | --- |
-| `axum` | `RsAuth::router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `request_scope` (turns on `contracts`) | HTTP crate |
-| `postgres` | `RsAuth::builder().pool`, the startup schema check (turns on `migrate` and `crypto`) | HTTP crate |
+| `postgres` (default) | `RsAuth::builder().pool`, the startup schema check (turns on `migrate` and `crypto`) | the crate that serves requests |
+| `axum` (opt-in) | `RsAuth::router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `request_scope` (turns on `contracts`) | an axum HTTP crate |
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
 | `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
 | `crypto` | `rsauth::ports::{Argon2Hasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
@@ -37,7 +40,7 @@ Each member enables only the features it needs:
 | `ts` | `ts_rs::TS` on `rsauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
 
 ```toml
-# apps/api/Cargo.toml
+# apps/api/Cargo.toml: an axum application. On another framework, `features = ["postgres"]`.
 rsauth = { workspace = true, features = ["axum", "postgres"] }
 
 [dev-dependencies]
@@ -49,7 +52,7 @@ rsauth = { workspace = true, features = ["migrate"] }
 
 Depend on the facade with the `migrate` feature there, not on `rsauth-postgres`: the inner crates may change in any release. Dependency rules of the application (for example a boundaries check that keeps the database crate free of HTTP crates) should allow `rsauth` in that crate.
 
-The library turns on no sqlx TLS backend: the application builds the `PgPool` and picks one, for example `features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"]` on its own `sqlx` line. `cargo tree -d` should list no second copy of `axum`, `sqlx`, or `utoipa`; if it does, align the application's versions with the library's `Cargo.toml`.
+The library turns on no sqlx TLS backend: the application builds the `PgPool` and picks one, for example `features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"]` on its own `sqlx` line. `cargo tree -d` should list no second copy of `sqlx` (or of `axum` and `utoipa` with the `axum` feature); if it does, align the application's versions with the library's `Cargo.toml`.
 
 ## 2. Run the Auth Migrations First
 
@@ -123,13 +126,12 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 - Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
 - Document the `AUTH_*` variables with the application's own environment variables.
 
-## 5. Build and Mount
+## 5. Call the Services
+
+Build the library once at startup and keep it in the application state; it is cheap to clone.
 
 ```rust
-use rsauth::{AuthConfig, Role, RsAuth};
-use utoipa::OpenApi;
-use utoipa_axum::router::OpenApiRouter;
-use utoipa_axum::routes;
+use rsauth::{AuthConfig, RsAuth};
 
 let env: HashMap<String, String> = std::env::vars().collect();
 let auth = RsAuth::builder()
@@ -137,29 +139,95 @@ let auth = RsAuth::builder()
     .config(AuthConfig::parse(&env)?)
     .build() // checks the `auth` schema, wires the crypto and Postgres adapters
     .await?;
-
-let signed_in = OpenApiRouter::new()
-    .routes(routes!(list_widgets))
-    .layer(auth.guard()); // 401 unless a valid bearer token
-let managers = OpenApiRouter::new()
-    .routes(routes!(delete_widget))
-    .layer(auth.guard().require(Role::Manager)); // and 403 below manager
-let (router, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-    .nest("/api", auth.router().merge(signed_in).merge(managers))
-    .split_for_parts();
-let app = router.with_state(AppState { pool });
-
-// The peer address feeds the per-IP limits and AUTH_TRUSTED_PROXIES.
-axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 ```
 
-- `auth.router::<S>()` works with any application state `S`: the auth routes carry their own state. Their schemas are named `rsauth.*`, their operation ids `rsauth_*`, and their tags `rsauth.auth` and `rsauth.admin` (`rsauth::AUTH_TAG`, `rsauth::ADMIN_TAG`), so they join the application's OpenAPI document without collisions. The signed-in routes use the `bearerAuth` security scheme (`rsauth::SECURITY_SCHEME`); list it on the application's guarded routes too: `security(("bearerAuth" = []))`.
-- `build()` needs a reachable database: it checks the `auth` schema (and counts accounts when no setup token is configured) once, without retrying. An application that starts with a lazy pool while Postgres may be down (for example to report itself not ready instead of exiting) builds `RsAuth` once the database answers, retrying with a backoff, and mounts the auth routes after that; or it fails startup and lets the orchestrator restart it.
-- `auth.guard()` loads the session and user on every request, so a disabled account or a revoked session loses access at once. `auth.guard().optional()` also lets anonymous requests through, for routes that read the caller with `OptionalAuthUser`.
-- Without `into_make_service_with_connect_info`, per-IP limits are off and `rsauth.client.peer-unknown` is logged once.
-- Error bodies echo the `X-Request-Id` request header as `requestId`, and `rsauth.http.*` logs carry it as `request_id`. An application middleware that generates ids for requests without one must write the id into that request header (not only into a request extension or its own task-local) and run outside the auth router and the guard, for example as the outermost layer.
-- A web app on another origin needs CORS that allows the `Authorization` and `Content-Type` request headers. Bodies of `429` responses repeat `Retry-After` as `details.retryAfterSecs`, so the header need not be exposed.
-- Delete expired sessions, and the sign-in failure records of usernames without an account that no longer count, now and then with `auth.service().purge()`:
+`build()` needs a reachable database: it checks the `auth` schema (and counts accounts when no setup token is configured) once, without retrying. An application that starts with a lazy pool while Postgres may be down (for example to report itself not ready instead of exiting) builds `RsAuth` once the database answers, retrying with a backoff; or it fails startup and lets the orchestrator restart it.
+
+Every operation is a method on `auth.service()` (`AuthService`) or `auth.admin()` (`AdminService`). The application's handlers, whatever serves them, call these:
+
+| Operation | Method | Caller |
+| --- | --- | --- |
+| First-run status | `service().setup_status()` | anyone; rate limited |
+| Create an account and sign in | `service().register(Registration::new(username, display_name, password)?, setup_token, &client)` | anyone; rate limited; the first account needs the setup token |
+| Sign in | `service().login(username, password, &client)` | anyone; rate limited |
+| Check a request | `service().verify(token)` | every signed-in request |
+| Sign out | `service().logout(&principal)` | signed in |
+| Own account | `service().me(&principal)`, `service().update_profile(&principal, display_name)` | signed in |
+| Change password | `service().change_password(&principal, current, new, &client)` | signed in; revokes the other sessions |
+| Own sessions (devices) | `service().sessions(&principal)`, `service().revoke(&principal, id)`, `service().revoke_others(&principal)` | signed in |
+| Account administration | `admin().list`, `get`, `create`, `update`, `unlock`, `delete`, each with the caller's `&principal` first | administrator (the service checks) |
+| Accounts for background work | `service().user(id)`, `service().users(&ids)` | the application itself |
+| Cleanup | `service().purge()` | the application itself |
+
+`login` and `register` return `SignedIn`: the session token (`signed.token.expose()`, sent to the client once and stored only as a hash), the session, and the user.
+
+### Read a Request
+
+Three things come from each request: the bearer token, the client address, and the user agent. The request helpers read them the way the axum adapter does, so the security rules are the same everywhere:
+
+```rust
+use std::net::IpAddr;
+
+use rsauth::{AuthError, ClientInfo, Principal, RsAuth, SignedIn, bearer, client_ip};
+
+/// Where a request came from. `peer` is the address of the connection itself, never a header;
+/// `forwarded_for` holds every `X-Forwarded-For` header value in the order they arrived.
+fn client(auth: &RsAuth, peer: Option<IpAddr>, forwarded_for: &[&str], user_agent: &str) -> ClientInfo {
+    let ip = client_ip(peer, forwarded_for.iter().copied(), auth.config().trusted_proxies());
+    ClientInfo::new(ip, user_agent)
+}
+
+/// The signed-in caller: your framework's middleware, extractor, or interceptor.
+async fn caller(auth: &RsAuth, authorization: Option<&str>) -> Result<Principal, AuthError> {
+    let token = authorization.and_then(bearer).ok_or(AuthError::Unauthorized)?;
+    auth.service().verify(token).await
+}
+
+/// A sign-in handler. The public operations (setup status, register, sign in) check the per-IP
+/// request limit first.
+async fn sign_in(auth: &RsAuth, client: &ClientInfo, username: &str, password: String) -> Result<SignedIn, AuthError> {
+    auth.limiter().check(client.ip())?;
+    auth.service().login(username, password, client).await
+}
+```
+
+- `verify` loads the session and the user from the database on every call, so a disabled account or a revoked session loses access at once. Check roles on the principal: `principal.require(Role::Manager)?` fails with `Forbidden` below a role.
+- `client_ip` trusts `X-Forwarded-For` only when the connection comes from one of `AUTH_TRUSTED_PROXIES`, and then takes the nearest hop that is not a proxy, so a client cannot fake its address to get around the per-IP limits. Without a peer address (`None`) per-IP limits do not apply.
+- Keep the caller in the request (your framework's request extensions or context) instead of verifying twice.
+
+### Answer Errors
+
+Every service fails with `AuthError`. `status()` is the HTTP status, `public_message()` the message to show (a generic one for server errors), and `code()` the stable code to branch on:
+
+```rust
+use std::error::Error as _;
+
+use rsauth::AuthError;
+use serde_json::{Value, json};
+
+/// Status, extra headers, and body for an `AuthError`, for your framework's response type.
+fn answer(error: &AuthError) -> (u16, Vec<(&'static str, String)>, Value) {
+    let status = error.status();
+    if status >= 500 {
+        // The dotted key and the source go to the log, never to the client.
+        tracing::error!(error = %error, source = ?error.source(), "my-app.auth.failed");
+    }
+    let mut headers = Vec::new();
+    if status == 401 {
+        headers.push(("WWW-Authenticate", "Bearer".to_owned()));
+    }
+    if let Some(secs) = error.retry_after_secs() {
+        headers.push(("Retry-After", secs.to_string()));
+    }
+    (status, headers, json!({ "error": error.public_message(), "code": error.code() }))
+}
+```
+
+To send the same envelope as the axum adapter (which the web package parses), turn on the `contracts` feature and fill `rsauth::contracts::ErrorResponse`: `field` from `AuthError::Validation`, `details.entityName` from `AuthError::NotFound`, and `details.retryAfterSecs` from `retry_after_secs()`. `AuthError` is `#[non_exhaustive]`; `status()` and `code()` already cover variants added later.
+
+### Clean Up
+
+Delete expired sessions, and the sign-in failure records of usernames without an account that no longer count, now and then with `auth.service().purge()`:
 
 ```rust
 fn purge_hourly(auth: &RsAuth) {
@@ -176,11 +244,42 @@ fn purge_hourly(auth: &RsAuth) {
 }
 ```
 
-## 6. Map `AuthError` Into Your Error Type
+## 6. Mount the axum Adapter (Optional)
 
-Services and `AuthUser::require` fail with `AuthError`. It is `#[non_exhaustive]`: match with a wildcard arm and fall back on `error.code()`.
+With the `axum` feature, the library brings the routes, a guard layer, and extractors on top of the same services and helpers:
 
-The simplest mapping wraps `HttpError`, which answers like the auth routes (status, error body, `Retry-After`, `WWW-Authenticate: Bearer`, and the `rsauth.http.*` log line). Its body echoes the request id as `requestId` in handlers behind `auth.guard()`; for application routes without a guard, add `.layer(axum::middleware::from_fn(rsauth::request_scope))` (see the request id note in step 5):
+```rust
+use rsauth::Role;
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+let signed_in = OpenApiRouter::new()
+    .routes(routes!(list_widgets))
+    .layer(auth.guard()); // 401 unless a valid bearer token
+let managers = OpenApiRouter::new()
+    .routes(routes!(delete_widget))
+    .layer(auth.guard().require(Role::Manager)); // and 403 below manager
+let (router, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+    .nest("/api", auth.router().merge(signed_in).merge(managers))
+    .split_for_parts();
+let app = router.with_state(AppState { pool, auth });
+
+// The peer address feeds the per-IP limits and AUTH_TRUSTED_PROXIES.
+axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+```
+
+- `auth.router::<S>()` works with any application state `S`: the auth routes carry their own state. Their schemas are named `rsauth.*`, their operation ids `rsauth_*`, and their tags `rsauth.auth` and `rsauth.admin` (`rsauth::AUTH_TAG`, `rsauth::ADMIN_TAG`), so they join the application's OpenAPI document without collisions. The signed-in routes use the `bearerAuth` security scheme (`rsauth::SECURITY_SCHEME`); list it on the application's guarded routes too: `security(("bearerAuth" = []))`.
+- `auth.guard()` loads the session and user on every request, so a disabled account or a revoked session loses access at once. `auth.guard().optional()` also lets anonymous requests through, for routes that read the caller with `OptionalAuthUser`.
+- Without `into_make_service_with_connect_info`, per-IP limits are off and `rsauth.client.peer-unknown` is logged once.
+- Error bodies echo the `X-Request-Id` request header as `requestId`, and `rsauth.http.*` logs carry it as `request_id`. An application middleware that generates ids for requests without one must write the id into that request header (not only into a request extension or its own task-local) and run outside the auth router and the guard, for example as the outermost layer.
+- A web app on another origin needs CORS that allows the `Authorization` and `Content-Type` request headers. Bodies of `429` responses repeat `Retry-After` as `details.retryAfterSecs`, so the header need not be exposed.
+
+## 7. Map `AuthError` Into Your Error Type
+
+Services and `AuthUser::require` fail with `AuthError`. It is `#[non_exhaustive]`: match with a wildcard arm and fall back on `error.code()`. Without the axum feature, map it with `status()`, `public_message()`, and `code()` as in step 5; the rest of this step uses the axum adapter's `HttpError`.
+
+The simplest mapping wraps `HttpError`, which answers like the auth routes (status, error body, `Retry-After`, `WWW-Authenticate: Bearer`, and the `rsauth.http.*` log line). Its body echoes the request id as `requestId` in handlers behind `auth.guard()`; for application routes without a guard, add `.layer(axum::middleware::from_fn(rsauth::request_scope))` (see the request id note in step 6):
 
 ```rust
 //! The application's rsauth adapter module.
@@ -237,7 +336,7 @@ impl From<AuthError> for ApiError {
 }
 ```
 
-## 7. Read the Caller in Handlers
+## 8. Read the Caller in axum Handlers
 
 `AuthUser` derefs to `Principal`: `user_id` (`UserId`, `.as_uuid()` for the raw `Uuid`), `username`, `role`, `session_id`, and `assurance`. It is rebuilt from the database on every request. `user.require(Role::Manager)?` answers `403` below a role.
 
@@ -271,26 +370,26 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 
 `AuthUser`, `OptionalAuthUser`, and therefore `Caller` answer `500` and log `rsauth.guard.missing` on a route without a guard in front, so a wiring mistake shows at once instead of exposing the route.
 
-## 8. Test the Application
+## 9. Test the Application
 
-The `testing` feature builds the real router and guard on in-memory fakes, so route tests need no database:
+The `testing` feature builds the real services (and, with axum, the real router and guard) on in-memory fakes, so tests need no database:
 
 ```rust
 use rsauth::testing::Fakes;
 
 let config = AuthConfig::builder().setup_token("a-long-enough-setup-token").build()?;
 let auth = RsAuth::builder().ports(Fakes::new().ports()).config(config).build().await?;
-// Register the first account through POST /api/auth/register with that setup token, then send
-// its token as `Authorization: Bearer <token>` to the guarded routes.
+// Register the first account with that setup token (`auth.service().register`, or with axum
+// POST /api/auth/register), then send its token as `Authorization: Bearer <token>`.
 ```
 
-Handler tests that skip the guard insert a caller directly: `request.extensions_mut().insert(AuthUser::new(Principal::new(user_id, username, Role::Manager, session_id)))`. `Principal` and `Ports` are built with their constructors (`Principal::new`, `Ports::new`), never struct literals, so fields added later do not break the application.
+Axum handler tests that skip the guard insert a caller directly: `request.extensions_mut().insert(AuthUser::new(Principal::new(user_id, username, Role::Manager, session_id)))`. `Principal` and `Ports` are built with their constructors (`Principal::new`, `Ports::new`), never struct literals, so fields added later do not break the application.
 
 The fakes hash and issue tokens insecurely on purpose: never use them outside tests. Tests that touch the application's tables use `#[sqlx::test(migrations = false)]` and the migrate function from step 2, then build `RsAuth` on the test pool.
 
-## 9. Use the Web Client Package
+## 10. Use the Web Client Package
 
-`@rsauth/contracts` holds the TypeScript types generated from the Rust DTOs, Zod schemas that `satisfies` them, route paths, error codes, and small helpers. Install it from the same commit or tag as the Rust crate:
+`@rsauth/contracts` holds the TypeScript types generated from the Rust DTOs, Zod schemas that `satisfies` them, route paths, error codes, and small helpers. The route paths and bodies are those of the axum adapter (step 6); an application that writes its own endpoints can still use the types and schemas, and the route paths too if it keeps the same paths and bodies (the `contracts` feature gives the Rust DTOs). Install it from the same commit or tag as the Rust crate:
 
 ```sh
 pnpm add "@rsauth/contracts@github:host39/rsauth#<commit-or-tag>&path:packages/contracts"
@@ -439,7 +538,7 @@ export function describe(error: unknown): { message: string; field?: string; wai
 
 The token is a bearer credential: whoever holds it acts as the user until it expires (sliding 30 days, at most 90 by default) or is revoked. Keeping it in memory loses it on reload; `sessionStorage` keeps it per tab; `localStorage` keeps it across restarts. Any script running on the page can read the two storages, so pair them with a strict Content Security Policy and no untrusted scripts. Signing out calls `POST /auth/logout`, which revokes the session on the server, not only in the browser.
 
-## 10. Upgrade
+## 11. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -448,11 +547,12 @@ The token is a bearer credential: whoever holds it acts as the user until it exp
 
 ## Checklist
 
-- [ ] `rsauth` from git, pinned by `rev` or `tag`, with only the needed features; one copy of `axum`, `sqlx`, and `utoipa` in `cargo tree -d`.
+- [ ] `rsauth` from git, pinned by `rev` or `tag`, with only the needed features (`axum` only for axum applications); one copy of `sqlx` (and of `axum` and `utoipa`) in `cargo tree -d`.
 - [ ] Migrate step runs `rsauth::migrate` before the application's migrations, in deployments and in database tests.
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
-- [ ] `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
-- [ ] One adapter module maps `AuthError` and `AuthUser` into the application's own types.
+- [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
+- [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
+- [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.
 - [ ] Expired sessions and stale failure records purged periodically (`auth.service().purge()`).
 - [ ] Web app installs `@rsauth/contracts` at the same ref, compiles its sources, and parses responses with its schemas.

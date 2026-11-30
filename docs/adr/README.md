@@ -12,3 +12,4 @@ To add a new ADR:
 
 - [001 - Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
 - [002 - Brute-Force Protection and Upgrade Policy](./002-lockout-and-upgrades.md)
+- [003 - Functions First, Axum Opt-In, and the Name RsAuth](./003-functions-first.md)
