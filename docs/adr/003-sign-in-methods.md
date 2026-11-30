@@ -67,5 +67,5 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 ## References
 
 - [Design: Sign-In Methods](../design/rsauth.md#sign-in-methods)
-- [Integration guide: Microsoft Sign-In](../integration.md#10-microsoft-sign-in)
+- [Integration guide: Microsoft Sign-In](../integration.md#11-microsoft-sign-in)
 - Microsoft identity platform: access token claims reference and signing key rollover

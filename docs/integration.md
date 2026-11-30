@@ -122,7 +122,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
-- The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#10-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`.
+- The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`.
 - While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
 - Behind a reverse proxy, list the proxy in `AUTH_TRUSTED_PROXIES`, or every client shares the proxy's address in the per-IP limits.
 - Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
