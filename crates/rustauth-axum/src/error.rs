@@ -141,9 +141,11 @@ impl IntoResponse for HttpError {
 pub fn status(error: &AuthError) -> StatusCode {
     match error {
         AuthError::InvalidCredentials | AuthError::Unauthorized => StatusCode::UNAUTHORIZED,
-        AuthError::Forbidden { .. } | AuthError::SetupRequired | AuthError::RegistrationClosed => {
-            StatusCode::FORBIDDEN
-        }
+        AuthError::Forbidden { .. }
+        | AuthError::SetupRequired
+        | AuthError::RegistrationClosed
+        | AuthError::AccountPending
+        | AuthError::MethodDisabled { .. } => StatusCode::FORBIDDEN,
         AuthError::Validation { .. } => StatusCode::BAD_REQUEST,
         AuthError::NotFound { .. } => StatusCode::NOT_FOUND,
         AuthError::UsernameTaken | AuthError::UserInUse => StatusCode::CONFLICT,
@@ -244,6 +246,8 @@ mod tests {
             (AuthError::UserInUse, 409),
             (AuthError::SetupRequired, 403),
             (AuthError::RegistrationClosed, 403),
+            (AuthError::AccountPending, 403),
+            (AuthError::MethodDisabled { method: "password" }, 403),
             (AuthError::LastAdministrator, 422),
             (
                 AuthError::RateLimited {

@@ -32,10 +32,10 @@ impl App {
         let config = config.setup_token(SETUP).build().expect("valid config");
         let fakes = Fakes::new();
         let limiter = RateLimiter::new(fakes.clock.clone(), config.rate_limit_per_minute());
+        let admin = AdminService::new(fakes.ports(), &config);
         let auth = AuthService::new(fakes.ports(), config)
             .await
             .expect("service starts");
-        let admin = AdminService::new(fakes.ports());
         let state = AuthState::new(Arc::new(auth), Arc::new(admin), Arc::new(limiter));
         let router = router::<()>(state.clone()).into();
         Self {
@@ -189,6 +189,11 @@ pub fn delete(uri: &str) -> Call {
 }
 
 impl Call {
+    /// `METHOD /path`, for assertion messages.
+    pub fn describe(&self) -> String {
+        format!("{} {}", self.method, self.uri)
+    }
+
     pub fn token(mut self, token: &str) -> Self {
         self.token = Some(token.to_owned());
         self

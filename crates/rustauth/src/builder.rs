@@ -1,10 +1,14 @@
 //! `RustAuth::builder()`: the composition root. Wires the crypto and Postgres adapters (or the
-//! ports a caller supplies) into the core services.
+//! ports a caller supplies) into the core services, and the Microsoft verifier only while
+//! Microsoft sign-in is enabled.
 
 use std::fmt;
 use std::sync::Arc;
 
-use rustauth_core::{AdminService, AuthConfig, AuthError, AuthService, Ports, RateLimiter};
+use rustauth_core::{
+    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, MicrosoftService,
+    PasswordService, Ports, RateLimiter,
+};
 
 /// Why [`RustAuthBuilder::build`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +31,14 @@ pub enum BuildError {
     /// Applied migrations differ from the embedded files, which a release never does.
     #[error("Auth schema does not match this version of rustauth: applied migrations changed")]
     SchemaChanged { changed: Vec<i64> },
+
+    /// The configuration enables a sign-in method this build cannot serve: `microsoft` without
+    /// the `microsoft` feature, or custom ports without the identity storage it needs.
+    #[error("The {method} sign-in method is enabled but {missing}")]
+    MethodUnavailable {
+        method: &'static str,
+        missing: &'static str,
+    },
 
     /// The services could not start (for example the database is unreachable).
     #[error(transparent)]
@@ -62,9 +74,22 @@ impl RustAuth {
         RustAuthBuilder::default()
     }
 
-    /// Setup, registration, sign-in, token verification, and the caller's account and sessions.
+    /// What every sign-in method shares: token verification, setup status, the caller's
+    /// account, approval of pending accounts, and account reads for background work.
     pub fn service(&self) -> &Arc<AuthService> {
         &self.auth
+    }
+
+    /// Password sign-in (registration, sign-in, sessions, password changes), while `password`
+    /// is enabled.
+    pub fn password(&self) -> Option<&Arc<PasswordService>> {
+        self.auth.password()
+    }
+
+    /// Microsoft sign-in (first-run setup with a Microsoft account), while `microsoft` is
+    /// enabled. Its tokens are checked by [`AuthService::verify`] and the guard.
+    pub fn microsoft(&self) -> Option<&Arc<MicrosoftService>> {
+        self.auth.microsoft()
     }
 
     /// Account administration (administrators only).
@@ -81,9 +106,9 @@ impl RustAuth {
         self.auth.config()
     }
 
-    /// The `/auth/*` and `/admin/users` routes with their state applied, for any application
-    /// state `S`: merge them into the application's `OpenApiRouter<S>` (and so its OpenAPI
-    /// document), usually under `/api`.
+    /// The `/auth/*` and `/admin/users` routes of the enabled sign-in methods, with their state
+    /// applied, for any application state `S`: merge them into the application's
+    /// `OpenApiRouter<S>` (and so its OpenAPI document), usually under `/api`.
     #[cfg(feature = "axum")]
     pub fn router<S>(&self) -> utoipa_axum::router::OpenApiRouter<S>
     where
@@ -92,9 +117,9 @@ impl RustAuth {
         rustauth_axum::router(self.state())
     }
 
-    /// A layer that answers `401` unless the request carries a valid bearer token, and inserts
-    /// [`crate::AuthUser`] for the handlers. See [`crate::Guard`] for the optional and
-    /// minimum-role variants.
+    /// A layer that answers `401` unless the request carries a valid bearer token of an enabled
+    /// sign-in method (and `403` for a pending account), and inserts [`crate::AuthUser`] for the
+    /// handlers. See [`crate::Guard`] for the optional, pending, and minimum-role variants.
     #[cfg(feature = "axum")]
     pub fn guard(&self) -> rustauth_axum::Guard {
         rustauth_axum::Guard::new(self.auth.clone())
@@ -132,6 +157,9 @@ pub struct RustAuthBuilder {
     storage: Storage,
     config: Option<AuthConfig>,
     allow_newer_schema: bool,
+    #[cfg(feature = "microsoft")]
+    microsoft_keys: Option<Arc<dyn rustauth_microsoft::KeySource>>,
+    verifier: Option<Arc<dyn rustauth_core::IdentityVerifier>>,
 }
 
 impl RustAuthBuilder {
@@ -146,7 +174,9 @@ impl RustAuthBuilder {
     }
 
     /// Supplies every adapter: custom storage, or the in-memory fakes of the `testing` feature
-    /// (`rustauth::testing::Fakes::ports()`). No schema check runs.
+    /// (`rustauth::testing::Fakes::ports()`). No schema check runs. Microsoft sign-in also
+    /// needs `Ports::identities`; its token verifier is built from the configuration unless
+    /// `Ports::microsoft` is set.
     #[must_use]
     pub fn ports(mut self, ports: Ports) -> Self {
         self.storage = Storage::Ports(ports);
@@ -169,27 +199,72 @@ impl RustAuthBuilder {
         self
     }
 
-    /// Checks the schema (Postgres storage), then starts the services. While no account exists
-    /// and no setup token is configured, the service generates one and logs it once
+    /// Replaces the Microsoft token verifier altogether, also with [`RustAuthBuilder::pool`]:
+    /// for integration tests against a real database that sign in without Microsoft. Never use
+    /// one in production that does not check signatures. Used only while Microsoft sign-in is
+    /// enabled.
+    #[must_use]
+    pub fn microsoft_verifier(
+        mut self,
+        verifier: Arc<dyn rustauth_core::IdentityVerifier>,
+    ) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
+    /// Where Microsoft sign-in gets the tenant's signing keys, instead of the built-in HTTPS
+    /// client ([`crate::microsoft::HttpsKeys`]): a client of the application's own, or fixed
+    /// keys. Used only while Microsoft sign-in is enabled.
+    #[cfg(feature = "microsoft")]
+    #[must_use]
+    pub fn microsoft_keys(mut self, source: Arc<dyn rustauth_microsoft::KeySource>) -> Self {
+        self.microsoft_keys = Some(source);
+        self
+    }
+
+    /// Checks the schema (Postgres storage), then starts the services of the enabled sign-in
+    /// methods (`AUTH_METHODS`) and only those. While no active administrator exists and no
+    /// setup token is configured, the service generates one and logs it once
     /// (`rustauth.setup.token-issued`); configure `AUTH_SETUP_TOKEN` when several instances run.
     ///
-    /// Needs a reachable database (the schema check, and an account count without a configured
-    /// setup token, run here without retries): with a lazy pool, call it once the database
-    /// answers.
+    /// Needs a reachable database (the schema check, and an administrator count without a
+    /// configured setup token, run here without retries): with a lazy pool, call it once the
+    /// database answers. Microsoft's signing keys are fetched on the first Microsoft token, not
+    /// here.
     pub async fn build(self) -> Result<RustAuth, BuildError> {
+        let config = self.config.unwrap_or_default();
         let ports = match self.storage {
             Storage::Missing => return Err(BuildError::MissingStorage),
             #[cfg(feature = "postgres")]
             Storage::Pool(pool) => {
                 check_schema(&pool, self.allow_newer_schema).await?;
-                postgres_ports(pool)
+                postgres_ports(pool, &config)
             }
             Storage::Ports(ports) => ports,
         };
-        let config = self.config.unwrap_or_default();
+        let ports = match self.verifier {
+            Some(verifier) if config.enabled(AuthMethod::Microsoft) => ports.microsoft(verifier),
+            _ => ports,
+        };
+        #[cfg(feature = "microsoft")]
+        let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
+        if config.enabled(AuthMethod::Microsoft) {
+            if ports.microsoft.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Microsoft.as_str(),
+                    missing: "the rustauth `microsoft` feature is off",
+                });
+            }
+            if ports.identities.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Microsoft.as_str(),
+                    missing: "the ports have no identity storage (Ports::identities)",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
-        let auth = AuthService::new(ports.clone(), config).await?;
-        let admin = AdminService::new(ports);
+        let admin = AdminService::new(ports.clone(), &config);
+        let auth = AuthService::new(ports, config).await?;
         Ok(RustAuth {
             auth: Arc::new(auth),
             admin: Arc::new(admin),
@@ -211,7 +286,7 @@ impl fmt::Debug for RustAuthBuilder {
             .field("storage", &storage)
             .field("config", &self.config)
             .field("allow_newer_schema", &self.allow_newer_schema)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -240,13 +315,43 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
     Ok(())
 }
 
+/// The Postgres repositories with the default crypto adapters, plus identity storage while
+/// Microsoft sign-in is enabled.
 #[cfg(feature = "postgres")]
-fn postgres_ports(pool: sqlx::PgPool) -> Ports {
-    Ports::new(
+fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
+    let ports = Ports::new(
         Arc::new(rustauth_postgres::SqlxUserRepository::new(pool.clone())),
-        Arc::new(rustauth_postgres::SqlxSessionRepository::new(pool)),
+        Arc::new(rustauth_postgres::SqlxSessionRepository::new(pool.clone())),
         Arc::new(rustauth_crypto::Argon2Hasher::new()),
         Arc::new(rustauth_crypto::RandomTokens),
         Arc::new(rustauth_core::SystemClock),
-    )
+    );
+    if config.enabled(AuthMethod::Microsoft) {
+        ports.identities(Arc::new(rustauth_postgres::SqlxIdentityRepository::new(
+            pool,
+        )))
+    } else {
+        ports
+    }
+}
+
+/// `ports` with the Microsoft token verifier while Microsoft sign-in is enabled and the ports
+/// have none: on the keys from `source`, or fetched over HTTPS.
+#[cfg(feature = "microsoft")]
+fn microsoft_ports(
+    ports: Ports,
+    config: &AuthConfig,
+    source: Option<Arc<dyn rustauth_microsoft::KeySource>>,
+) -> Result<Ports, BuildError> {
+    let Some(settings) = config.microsoft() else {
+        return Ok(ports);
+    };
+    if ports.microsoft.is_some() {
+        return Ok(ports);
+    }
+    let verifier = match source {
+        Some(source) => rustauth_microsoft::MicrosoftVerifier::with_source(settings, source),
+        None => rustauth_microsoft::MicrosoftVerifier::new(settings)?,
+    };
+    Ok(ports.microsoft(Arc::new(verifier)))
 }

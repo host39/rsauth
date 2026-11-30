@@ -5,4 +5,5 @@ mod admin;
 mod auth;
 mod limits;
 mod merge;
+mod methods;
 mod support;

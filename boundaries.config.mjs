@@ -13,8 +13,12 @@ const LIBRARY_CRATES = [
   "rustauth-contracts",
   "rustauth-core",
   "rustauth-crypto",
+  "rustauth-microsoft",
   "rustauth-postgres",
 ];
+
+/** HTTP client crates. Only `rustauth-microsoft` makes outbound requests (the tenant's keys). */
+const HTTP_CLIENTS = ["hyper-rustls", "hyper-util", "reqwest", "rustls-native-certs"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
 export default {
@@ -30,10 +34,13 @@ export default {
         "rustauth-axum",
         "rustauth-contracts",
         "rustauth-crypto",
+        "rustauth-microsoft",
         "rustauth-postgres",
         "argon2",
         "axum",
         "hyper",
+        "ring",
+        "rustls",
         "sqlx",
         "tower",
         "tower-http",
@@ -51,11 +58,19 @@ export default {
       to: ["rustauth-axum", "rustauth-postgres", "axum", "sqlx"],
     },
     {
+      name: "microsoft-no-infrastructure",
+      severity: "error",
+      comment:
+        "rustauth-microsoft implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
+      from: "rustauth-microsoft",
+      to: ["rustauth-axum", "rustauth-crypto", "rustauth-postgres", "axum", "sqlx", "argon2"],
+    },
+    {
       name: "postgres-no-http",
       severity: "error",
       comment: "rustauth-postgres implements core ports only: no HTTP, OpenAPI, or crypto crates",
       from: "rustauth-postgres",
-      to: ["rustauth-axum", "rustauth-crypto", "axum", "utoipa"],
+      to: ["rustauth-axum", "rustauth-crypto", "rustauth-microsoft", "axum", "utoipa"],
     },
     {
       name: "contracts-transport-only",
@@ -70,7 +85,7 @@ export default {
       comment:
         "rustauth-axum talks to core services only; the facade wires the storage and crypto adapters",
       from: "rustauth-axum",
-      to: ["rustauth-crypto", "rustauth-postgres", "sqlx"],
+      to: ["rustauth-crypto", "rustauth-microsoft", "rustauth-postgres", "sqlx"],
     },
     {
       name: "example-uses-facade",
@@ -83,15 +98,24 @@ export default {
         "rustauth-contracts",
         "rustauth-core",
         "rustauth-crypto",
+        "rustauth-microsoft",
         "rustauth-postgres",
       ],
     },
-    ...LIBRARY_CRATES.map((from) => ({
+    ...LIBRARY_CRATES.filter((from) => from !== "rustauth-microsoft").map((from) => ({
       name: "no-outbound-http",
       severity: "error",
-      comment: "the library makes no outbound HTTP calls in v0.1 (keep it reqwest-free)",
+      comment:
+        "only rustauth-microsoft makes outbound HTTP calls (the tenant's signing keys); everything else stays client-free",
       from,
-      to: ["reqwest"],
+      to: HTTP_CLIENTS,
     })),
+    {
+      name: "microsoft-reqwest-free",
+      severity: "error",
+      comment: "the key fetch uses hyper and rustls, which the stack already has; keep it reqwest-free",
+      from: "rustauth-microsoft",
+      to: ["reqwest"],
+    },
   ],
 };

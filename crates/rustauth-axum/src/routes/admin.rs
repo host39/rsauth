@@ -178,6 +178,32 @@ pub(crate) async fn unlock(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Approves a pending account (one that a first sign-in with an identity provider created), so
+/// it can use the application. An account that is not pending is returned unchanged.
+#[utoipa::path(
+    post,
+    path = "/admin/users/{id}/approve",
+    operation_id = "rustauth_approve_user",
+    tag = "rustauth.admin",
+    security(("bearerAuth" = [])),
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 200, description = "The approved account", body = DetailsResponse<UserResponse>),
+        (status = 400, description = "Malformed id (`VALIDATION_ERROR`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 404, description = "No such account (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn approve(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    IdPath(id): IdPath,
+) -> Result<Details<UserResponse>, HttpError> {
+    let account = state.admin().approve(&user, UserId::from(id)).await?;
+    Ok(details(to_user(&account)))
+}
+
 /// Deletes the account with its sessions. Application rows that reference `auth.users (id)`
 /// with `ON DELETE CASCADE` go with it; any other reference refuses the deletion (`409`).
 #[utoipa::path(

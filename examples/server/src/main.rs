@@ -4,8 +4,10 @@
 //! 1. Reads `DATABASE_URL` and the `AUTH_*` variables (`AuthConfig::parse`).
 //! 2. Runs `rustauth::migrate` (an application would run its own migrations right after).
 //! 3. Builds `RustAuth` on the pool, which checks the `auth` schema.
-//! 4. Mounts the auth routes and a guarded `GET /api/widgets` under `/api`, merged into one
-//!    OpenAPI document served at `/api/openapi.json`.
+//! 4. Mounts the auth routes of the enabled sign-in methods (`AUTH_METHODS`), a guarded
+//!    `GET /api/widgets`, and `GET /api/welcome`, which also answers pending accounts (a first
+//!    Microsoft sign-in creates those), under `/api`, merged into one OpenAPI document served at
+//!    `/api/openapi.json`.
 //! 5. Serves with `ConnectInfo`, so per-IP limits see the client address.
 //!
 //! `EXAMPLE_ADDR` sets the listen address (default `127.0.0.1:3100`).
@@ -87,13 +89,24 @@ struct WidgetsResponse {
     items: Vec<String>,
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct WelcomeResponse {
+    username: String,
+    /// The account waits for approval: the application shows a notice instead of its screens.
+    pending: bool,
+}
+
 /// The application's routes and the auth routes under `/api`, plus `/health`.
 fn app(auth: &RustAuth) -> Router {
     let widgets = OpenApiRouter::new()
         .routes(routes!(list_widgets))
         .layer(auth.guard());
+    let welcome = OpenApiRouter::new()
+        .routes(routes!(welcome))
+        .layer(auth.guard().admit_pending());
     let (api, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .nest("/api", auth.router().merge(widgets))
+        .nest("/api", auth.router().merge(widgets).merge(welcome))
         .split_for_parts();
     let openapi = Arc::new(openapi);
     api.route(
@@ -127,6 +140,21 @@ async fn list_widgets(State(state): State<AppState>, user: AuthUser) -> Json<Wid
     })
 }
 
+/// Who the caller is and whether their account still waits for approval. Pending accounts get
+/// in here (and only here, besides `GET /api/auth/me`), so the web app can tell them.
+#[utoipa::path(
+    get,
+    path = "/welcome",
+    security(("bearerAuth" = [])),
+    responses((status = 200, description = "The caller and their state", body = WelcomeResponse))
+)]
+async fn welcome(user: AuthUser) -> Json<WelcomeResponse> {
+    Json(WelcomeResponse {
+        username: user.username.to_string(),
+        pending: user.pending,
+    })
+}
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -146,7 +174,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
-    use rustauth::testing::Fakes;
+    use rustauth::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+    use rustauth::{AuthMethod, MicrosoftConfig};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -226,6 +255,46 @@ mod tests {
             body,
             json!({ "owner": "root", "items": ["sprocket", "gear", "flange"] })
         );
+    }
+
+    #[tokio::test]
+    async fn pending_microsoft_accounts_only_reach_the_welcome_route() {
+        let fakes = Fakes::new();
+        fakes.verifier.accept(
+            "jwt.jane",
+            FakeVerifier::identity("oid-jane", Some("jane@example.com"), None),
+        );
+        let microsoft =
+            MicrosoftConfig::builder(FAKE_TENANT, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+                .build()
+                .expect("valid");
+        let config = AuthConfig::builder()
+            .methods(vec![AuthMethod::Microsoft])
+            .microsoft(microsoft)
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config");
+        let auth = RustAuth::builder()
+            .ports(fakes.ports())
+            .config(config)
+            .build()
+            .await
+            .expect("built");
+        let router = app(&auth);
+        let call = |path: &str| {
+            Request::get(path)
+                .header("authorization", "Bearer jwt.jane")
+                .body(Body::empty())
+                .expect("valid request")
+        };
+        let (status, body) = send(&router, call("/api/welcome")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "username": "jane", "pending": true }));
+        let (status, body) = send(&router, call("/api/widgets")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "ACCOUNT_PENDING");
+        let (status, _) = send(&router, call("/api/auth/login")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "password sign-in is off");
     }
 
     #[tokio::test]

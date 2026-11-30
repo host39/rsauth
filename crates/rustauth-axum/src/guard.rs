@@ -1,5 +1,6 @@
-//! The guard layer: reads `Authorization: Bearer`, calls `AuthService::verify`, and inserts
-//! `AuthUser` into the request extensions, or answers `401` with the error body.
+//! The guard layer: reads `Authorization: Bearer`, calls `AuthService::verify` (which sends the
+//! token to the one enabled sign-in method that issues its kind), and inserts `AuthUser` into the
+//! request extensions, or answers `401` with the error body.
 
 use std::convert::Infallible;
 use std::fmt;
@@ -19,8 +20,9 @@ use crate::error::HttpError;
 use crate::extract::{AuthUser, Guarded};
 use crate::request_id::{request_id, within};
 
-/// Longest bearer token read; issued tokens have 43 characters.
-const MAX_TOKEN_CHARS: usize = 512;
+/// Longest bearer token read: session tokens have 43 characters, Microsoft access tokens a few
+/// KiB.
+const MAX_TOKEN_CHARS: usize = 16 * 1024;
 
 /// A `tower` layer that admits requests with a valid bearer token.
 ///
@@ -38,6 +40,9 @@ const MAX_TOKEN_CHARS: usize = 512;
 ///
 /// - Without a valid token the guard answers `401` (`UNAUTHORIZED`), and with a role below
 ///   [`Guard::require`] it answers `403` (`FORBIDDEN`), both with the shared error body.
+/// - A pending account (created by a first sign-in with an identity provider and not approved
+///   yet) gets `403` (`ACCOUNT_PENDING`), unless the guard [`Guard::admit_pending`]: mount the
+///   application's own registration or "waiting for approval" routes behind such a guard.
 /// - The session and user are loaded on every request, so a disabled user or a revoked session
 ///   loses access at once. A request an outer guard already verified is not verified again.
 /// - Handlers read the caller with the [`AuthUser`] or `OptionalAuthUser` extractor, and their
@@ -46,25 +51,37 @@ const MAX_TOKEN_CHARS: usize = 512;
 pub struct Guard {
     auth: Arc<AuthService>,
     optional: bool,
+    pending: bool,
     minimum: Role,
 }
 
 impl Guard {
-    /// Admits every signed-in user.
+    /// Admits every signed-in user whose account is approved.
     pub fn new(auth: Arc<AuthService>) -> Self {
         Self {
             auth,
             optional: false,
+            pending: false,
             minimum: Role::User,
         }
     }
 
     /// Also admits anonymous requests: a missing or invalid token passes without a user (other
-    /// failures, such as a database error, still answer with an error). A signed-in user must
-    /// still have the role from [`Guard::require`].
+    /// failures, such as a database error, still answer with an error), and so does a pending
+    /// account unless [`Guard::admit_pending`] lets it in as a user. A signed-in user must still
+    /// have the role from [`Guard::require`].
     #[must_use]
     pub fn optional(mut self) -> Self {
         self.optional = true;
+        self
+    }
+
+    /// Also admits pending accounts (`AuthUser::pending` tells), for the routes where the
+    /// application decides what a new person may do: a notice that the account waits for
+    /// approval, a form for more details, or its own approval step (`AuthService::approve`).
+    #[must_use]
+    pub fn admit_pending(mut self) -> Self {
+        self.pending = true;
         self
     }
 
@@ -85,6 +102,15 @@ impl Guard {
         let user = match verified {
             Some(user) => Some(user),
             None => self.verify(headers).await?,
+        };
+        let user = match user {
+            Some(user) if user.pending && !self.pending => {
+                if self.optional {
+                    return Ok(None);
+                }
+                return Err(AuthError::AccountPending);
+            }
+            other => other,
         };
         if let Some(user) = &user {
             user.require(self.minimum)?;
@@ -113,6 +139,7 @@ impl fmt::Debug for Guard {
         formatter
             .debug_struct("Guard")
             .field("optional", &self.optional)
+            .field("pending", &self.pending)
             .field("minimum", &self.minimum)
             .finish_non_exhaustive()
     }
@@ -161,8 +188,14 @@ where
             match guard.check(verified, request.headers()).await {
                 Ok(user) => {
                     request.extensions_mut().insert(Guarded);
-                    if let Some(user) = user {
-                        request.extensions_mut().insert(user);
+                    match user {
+                        Some(user) => {
+                            request.extensions_mut().insert(user);
+                        }
+                        // A pending caller an outer guard admitted is anonymous here.
+                        None => {
+                            request.extensions_mut().remove::<AuthUser>();
+                        }
                     }
                     // `HttpError` responses of the handlers behind the guard echo the id too.
                     within(id, inner.call(request))
@@ -219,9 +252,12 @@ mod tests {
         assert_eq!(bearer(&headers("Bearer a b")), None);
         assert_eq!(bearer(&headers("abc")), None);
         assert_eq!(
-            bearer(&headers(&format!("Bearer {}", "a".repeat(513)))),
+            bearer(&headers(&format!(
+                "Bearer {}",
+                "a".repeat(MAX_TOKEN_CHARS + 1)
+            ))),
             None
         );
-        assert!(bearer(&headers(&format!("Bearer {}", "a".repeat(512)))).is_some());
+        assert!(bearer(&headers(&format!("Bearer {}", "a".repeat(MAX_TOKEN_CHARS)))).is_some());
     }
 }

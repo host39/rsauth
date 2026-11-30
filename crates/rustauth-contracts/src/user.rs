@@ -50,6 +50,11 @@ pub struct UserResponse {
     pub role: UserRole,
     /// A disabled account cannot sign in and its sessions stop working.
     pub disabled: bool,
+    /// A first sign-in with an identity provider created the account, and it waits for
+    /// approval: only `GET` and `PATCH /auth/me` (and routes the application opens to pending
+    /// accounts) answer it.
+    #[serde(default)]
+    pub pending: bool,
     /// End of the most recent lockout after repeated wrong passwords. The account is locked
     /// while this lies in the future.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +99,7 @@ mod tests {
             display_name: "Alice".to_owned(),
             role: UserRole::User,
             disabled: false,
+            pending: true,
             locked_until: None,
             created_at: at,
             updated_at: at,
@@ -106,6 +112,7 @@ mod tests {
                 "displayName": "Alice",
                 "role": "user",
                 "disabled": false,
+                "pending": true,
                 "createdAt": "1970-01-01T00:00:00Z",
                 "updatedAt": "1970-01-01T00:00:00Z",
             })

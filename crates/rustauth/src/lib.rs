@@ -55,9 +55,16 @@
 //!   (`default-features = false, features = ["migrate"]` pulls in no HTTP, OpenAPI, or hashing
 //!   crates).
 //! - `contracts`: the request and response DTOs (`contracts`).
+//! - `microsoft` (default): Microsoft sign-in's token verifier (`microsoft`), with the HTTPS
+//!   client for the tenant's signing keys. Whether it runs is decided at startup
+//!   (`AUTH_METHODS`).
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
+//!
+//! Sign-in methods are chosen at startup with `AUTH_METHODS` (`password`, `microsoft`, or both).
+//! A method that is not enabled gets no service, no routes, and no token checks: its code never
+//! runs.
 //!
 //! See `docs/integration.md` for the integration guide and `docs/design/rustauth.md` for the design.
 
@@ -66,8 +73,9 @@ mod builder;
 pub use crate::builder::{BuildError, RustAuth, RustAuthBuilder};
 pub use rustauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, DisplayName, IpRange, Lockout, NewAccount, Page,
-    Password, Principal, RateLimiter, Registration, Role, Session, SessionId, SessionToken,
+    AuthService, ClientInfo, ConfigError, DisplayName, IpRange, Lockout, MicrosoftBuilder,
+    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, Page, Password,
+    PasswordService, Principal, RateLimiter, Registration, Role, Session, SessionId, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username,
 };
 
@@ -89,8 +97,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod contracts {
     pub use rustauth_contracts::{
         ChangePasswordRequest, CreateUserRequest, DetailsResponse, ErrorResponse, ListResponse,
-        ListUsersQuery, LoginRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
-        SignInResponse, UpdateProfileRequest, UpdateUserRequest, UserResponse, UserRole,
+        ListUsersQuery, LoginRequest, MicrosoftSetupRequest, RegisterRequest, SessionResponse,
+        SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest, UpdateUserRequest,
+        UserResponse, UserRole,
     };
 }
 
@@ -98,9 +107,9 @@ pub mod contracts {
 /// from [`testing`]. The default crypto adapters are here too, to combine with custom storage.
 pub mod ports {
     pub use rustauth_core::{
-        Clock, NewPassword, NewUser, PasswordCredential, PasswordHasher, Ports, RegisterPolicy,
-        Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
-        UserRepository,
+        Clock, Identity, IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
+        PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, Reservation,
+        SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch, UserRepository,
     };
     #[cfg(feature = "crypto")]
     pub use rustauth_crypto::{Argon2Hasher, RandomTokens};
@@ -111,7 +120,17 @@ pub mod ports {
 /// hasher keeps passwords almost in the clear and the tokens are predictable.
 #[cfg(feature = "testing")]
 pub mod testing {
-    pub use rustauth_core::testing::{FakeClock, FakeHasher, FakeTokens, Fakes, MemoryStore};
+    pub use rustauth_core::testing::{
+        FAKE_TENANT, FakeClock, FakeHasher, FakeTokens, FakeVerifier, Fakes, MemoryStore,
+    };
+}
+
+/// Microsoft sign-in's token verifier and the sources of the tenant's signing keys, for
+/// [`RustAuthBuilder::microsoft_keys`] or custom ports. The builder makes the default verifier
+/// from the configuration.
+#[cfg(feature = "microsoft")]
+pub mod microsoft {
+    pub use rustauth_microsoft::{HttpsKeys, KeySource, MicrosoftVerifier};
 }
 
 #[cfg(all(test, feature = "axum"))]

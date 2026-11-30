@@ -4,7 +4,8 @@
 //! - `upgrade seed` recreates the database, runs this version's migrate step (the auth
 //!   migrations, then an application table that references `auth.users (id)`), and writes sample
 //!   data through the facade: accounts in every state, sessions, lockouts of an account and of an
-//!   unknown username, and application rows. It records what it wrote in a manifest.
+//!   unknown username, accounts linked to Microsoft identities (pending and approved), and
+//!   application rows. It records what it wrote in a manifest.
 //! - `upgrade check` runs this version's migrate step on that database and checks, through the
 //!   facade, that everything the manifest lists still works.
 //!
@@ -23,9 +24,14 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rustauth::ports::{Identity, IdentityKey, IdentityVerifier, Provider};
 use rustauth::{
-    AuthConfig, AuthResult, AuthService, ClientInfo, NewAccount, Page, Principal, Registration,
-    Role, RustAuth, UserChanges,
+    AuthConfig, AuthError, AuthResult, AuthService, ClientInfo, NewAccount, Page, PasswordService,
+    Principal, Registration, Role, RustAuth, UserChanges, UserId,
 };
 use serde_json::{Value, json};
 use sqlx::migrate::MigrateDatabase;
@@ -40,8 +46,9 @@ const MANIFEST_VAR: &str = "RUSTAUTH_UPGRADE_MANIFEST";
 /// `seed` drops the database, so it refuses one whose name does not start with this.
 const DATABASE_PREFIX: &str = "rustauth_upgrade";
 
-/// The manifest shape this version writes. `check` reads this one and every older one.
-const FORMAT: u64 = 1;
+/// The manifest shape this version writes. `check` reads this one and every older one: format 2
+/// added `microsoft`.
+const FORMAT: u64 = 2;
 
 const SETUP_TOKEN: &str = "upgrade-setup-token-0123456789";
 const WRONG_PASSWORD: &str = "not the right password";
@@ -61,6 +68,24 @@ const ACCOUNTS: [(&str, Role, &str); 5] = [
 
 /// Usernames without an account that `seed` locks.
 const UNKNOWN_LOCKED: [&str; 1] = ["ghost"];
+
+/// The Microsoft tenant and application registration of the sample identities.
+const MICROSOFT_TENANT: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+const MICROSOFT_CLIENT: &str = "0a1b2c3d-0000-4000-8000-000000000002";
+
+/// Accounts a first Microsoft sign-in creates: object id, email, and whether `seed` approves it.
+const MICROSOFT: [(&str, &str, bool); 2] = [
+    (
+        "0a1b2c3d-0000-4000-8000-0000000000a1",
+        "entra.pending@example.com",
+        false,
+    ),
+    (
+        "0a1b2c3d-0000-4000-8000-0000000000a2",
+        "entra.member@example.com",
+        true,
+    ),
+];
 
 /// Application rows: owner and name.
 const WIDGETS: [(&str, &str); 3] = [
@@ -89,6 +114,49 @@ async fn main() -> Result {
         Some("check") => check(&url, &manifest).await,
         _ => Err("usage: upgrade seed|check".into()),
     }
+}
+
+/// Stands in for Microsoft: accepts `upgrade.<object id>` for the sample identities. Linking
+/// depends only on the tenant and object id, so no signature is involved.
+struct SampleVerifier;
+
+#[async_trait]
+impl IdentityVerifier for SampleVerifier {
+    async fn verify(&self, token: &str, _now: DateTime<Utc>) -> AuthResult<Identity> {
+        let subject = token
+            .strip_prefix("upgrade.")
+            .ok_or(AuthError::Unauthorized)?;
+        let (_, email, _) = MICROSOFT
+            .iter()
+            .find(|(sample, _, _)| *sample == subject)
+            .ok_or(AuthError::Unauthorized)?;
+        let key = IdentityKey {
+            provider: Provider::Microsoft,
+            tenant: MICROSOFT_TENANT.to_owned(),
+            subject: subject.to_owned(),
+        };
+        Ok(Identity::new(key, Some((*email).to_owned()), None))
+    }
+}
+
+/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`].
+async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RustAuth> {
+    let mut env: HashMap<&str, &str> = env.iter().copied().collect();
+    env.insert("AUTH_METHODS", "password,microsoft");
+    env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
+    env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
+    Ok(RustAuth::builder()
+        .pool(pool.clone())
+        .config(AuthConfig::parse(&env)?)
+        .microsoft_verifier(Arc::new(SampleVerifier))
+        .build()
+        .await?)
+}
+
+fn passwords(auth: &RustAuth) -> Result<&PasswordService> {
+    Ok(auth
+        .password()
+        .ok_or("upgrade.config.invalid password sign-in is off")?)
 }
 
 /// Every sample account signs in with its own password.
@@ -146,22 +214,19 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     sqlx::raw_sql(WIDGETS_TABLE).execute(&pool).await?;
 
     let threshold = LOCKOUT_THRESHOLD.to_string();
-    let env = HashMap::from([
+    let env = [
         ("AUTH_SETUP_TOKEN", SETUP_TOKEN),
         ("AUTH_LOCKOUT_THRESHOLD", threshold.as_str()),
         // Long enough that the locks still hold when `check` runs.
         ("AUTH_LOCKOUT_MINUTES", "720"),
-    ]);
-    let auth = RustAuth::builder()
-        .pool(pool.clone())
-        .config(AuthConfig::parse(&env)?)
-        .build()
-        .await?;
+    ];
+    let auth = facade(&pool, &env).await?;
     let service = auth.service();
+    let password_service = passwords(&auth)?;
     let client = client();
 
     let (first, _, _) = ACCOUNTS[0];
-    let registered = service
+    let registered = password_service
         .register(
             Registration::new(first, "Sample administrator", password(first))?,
             Some(SETUP_TOKEN),
@@ -177,28 +242,45 @@ async fn seed(url: &str, manifest: &Path) -> Result {
         ids.insert(*username, user.id);
         match *state {
             "active" => {
-                let signed = service.login(username, password(username), &client).await?;
+                let signed = password_service
+                    .login(username, password(username), &client)
+                    .await?;
                 sessions.push(json!({ "username": username, "token": signed.token.expose() }));
             }
             "disabled" => {
                 let changes = UserChanges::new().disabled(true);
                 auth.admin().update(&admin, user.id, changes).await?;
             }
-            "locked" => lock(service, username, &client).await?,
+            "locked" => lock(password_service, username, &client).await?,
             other => return Err(format!("upgrade.seed.failed unknown state {other}").into()),
         }
     }
     for username in UNKNOWN_LOCKED {
-        lock(service, username, &client).await?;
+        lock(password_service, username, &client).await?;
     }
+    let microsoft = seed_microsoft(service).await?;
+    seed_widgets(&pool, &ids).await?;
+
+    write(manifest, sessions, microsoft)?;
+    pool.close().await;
+    tracing::info!(version = rustauth::VERSION, "upgrade.seed.done");
+    Ok(())
+}
+
+/// The application's rows, owned by the sample accounts in `ids`.
+async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
     for (owner, name) in WIDGETS {
         sqlx::query("INSERT INTO widgets (user_id, name) VALUES ($1::uuid, $2)")
             .bind(ids[owner].to_string())
             .bind(name)
-            .execute(&pool)
+            .execute(pool)
             .await?;
     }
+    Ok(())
+}
 
+/// Writes the manifest of what `seed` stored.
+fn write(manifest: &Path, sessions: Vec<Value>, microsoft: Vec<Value>) -> Result {
     let accounts: Vec<Value> = ACCOUNTS
         .iter()
         .map(|(username, role, state)| {
@@ -216,16 +298,34 @@ async fn seed(url: &str, manifest: &Path) -> Result {
         "accounts": accounts,
         "sessions": sessions,
         "unknownLocked": UNKNOWN_LOCKED,
+        "microsoft": microsoft,
         "widgets": WIDGETS.len(),
     });
     std::fs::write(manifest, serde_json::to_string_pretty(&written)?)?;
-    pool.close().await;
-    tracing::info!(version = rustauth::VERSION, "upgrade.seed.done");
     Ok(())
 }
 
+/// Signs in the sample Microsoft identities (which creates their pending accounts) and approves
+/// the ones [`MICROSOFT`] says. Returns their manifest entries.
+async fn seed_microsoft(service: &AuthService) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    for (subject, _, approve) in MICROSOFT {
+        let principal = service.verify(&format!("upgrade.{subject}")).await?;
+        if approve {
+            service.approve(principal.user_id).await?;
+        }
+        entries.push(json!({
+            "subject": subject,
+            "id": principal.user_id.to_string(),
+            "username": principal.username.as_str(),
+            "pending": !approve,
+        }));
+    }
+    Ok(entries)
+}
+
 /// Fails sign-in until the lockout holds, then makes sure even the right password is refused.
-async fn lock(service: &AuthService, username: &str, client: &ClientInfo) -> Result {
+async fn lock(service: &PasswordService, username: &str, client: &ClientInfo) -> Result {
     for _ in 0..LOCKOUT_THRESHOLD {
         let attempt = service
             .login(username, WRONG_PASSWORD.to_owned(), client)
@@ -257,15 +357,16 @@ fn entries(manifest: &Value, key: &str) -> Vec<Value> {
 async fn check(url: &str, manifest: &Path) -> Result {
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(manifest)?)?;
     let format = manifest["format"].as_u64();
-    if format != Some(FORMAT) {
+    if !format.is_some_and(|format| (1..=FORMAT).contains(&format)) {
         return Err(format!("upgrade.check.failed unknown manifest format {format:?}").into());
     }
     let pool = connect(url).await?;
     rustauth::migrate(&pool).await?;
     let status = rustauth::schema_status(&pool).await?;
     assert!(status.is_current(), "auth schema after migrate: {status:?}");
-    let auth = RustAuth::builder().pool(pool.clone()).build().await?;
+    let auth = facade(&pool, &[]).await?;
     let service = auth.service();
+    let password_service = passwords(&auth)?;
     let client = client();
 
     for session in entries(&manifest, "sessions") {
@@ -276,17 +377,22 @@ async fn check(url: &str, manifest: &Path) -> Result {
             .map_err(|error| format!("upgrade.check.failed session of {username}: {error}"))?;
         assert_eq!(principal.username.as_str(), username, "session owner");
     }
-    let admin = check_accounts(service, &manifest, &client).await?;
+    let admin = check_accounts(service, password_service, &manifest, &client).await?;
     for username in entries(&manifest, "unknownLocked") {
         let username = username.as_str().unwrap_or_default();
-        let attempt = service
+        let attempt = password_service
             .login(username, WRONG_PASSWORD.to_owned(), &client)
             .await;
         expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
     }
+    check_microsoft(service, &manifest).await?;
     let (_, total) = auth.admin().list(&admin, Page::default()).await?;
-    let accounts = u64::try_from(entries(&manifest, "accounts").len())?;
-    assert_eq!(total, accounts, "accounts after the upgrade");
+    let accounts = entries(&manifest, "accounts").len() + entries(&manifest, "microsoft").len();
+    assert_eq!(
+        total,
+        u64::try_from(accounts)?,
+        "accounts after the upgrade"
+    );
     let widgets = manifest["widgets"].as_i64().unwrap_or_default();
     check_widgets(&auth, &admin, &pool, widgets).await?;
 
@@ -299,16 +405,45 @@ async fn check(url: &str, manifest: &Path) -> Result {
     Ok(())
 }
 
+/// The accounts linked to Microsoft identities still belong to them, with the same pending
+/// state (format 2 and later).
+async fn check_microsoft(service: &AuthService, manifest: &Value) -> Result {
+    for identity in entries(manifest, "microsoft") {
+        let subject = text(&identity, "subject")?;
+        let principal = service
+            .verify(&format!("upgrade.{subject}"))
+            .await
+            .map_err(|error| format!("upgrade.check.failed identity {subject}: {error}"))?;
+        assert_eq!(
+            principal.user_id.to_string(),
+            text(&identity, "id")?,
+            "linked account"
+        );
+        assert_eq!(
+            principal.username.as_str(),
+            text(&identity, "username")?,
+            "username"
+        );
+        assert_eq!(
+            Some(principal.pending),
+            identity["pending"].as_bool(),
+            "pending state of {subject}"
+        );
+    }
+    Ok(())
+}
+
 /// Signs in to every account and checks its role and state. Returns an administrator.
 async fn check_accounts(
     service: &AuthService,
+    password_service: &PasswordService,
     manifest: &Value,
     client: &ClientInfo,
 ) -> Result<Principal> {
     let mut admin = None;
     for account in entries(manifest, "accounts") {
         let username = text(&account, "username")?;
-        let attempt = service
+        let attempt = password_service
             .login(username, text(&account, "password")?.to_owned(), client)
             .await;
         match text(&account, "state")? {

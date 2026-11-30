@@ -120,6 +120,11 @@ impl MemoryStore {
         self.state().sessions.values().cloned().collect()
     }
 
+    /// Every stored account, for assertions.
+    pub fn all_users(&self) -> Vec<User> {
+        self.state().users.values().cloned().collect()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

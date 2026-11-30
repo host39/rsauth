@@ -1,8 +1,8 @@
 //! Core entities to contract DTOs and back. Kept here because neither the core crate nor the
 //! contracts crate may know the other.
 
-use rustauth_contracts::{SessionResponse, SignInResponse, UserResponse, UserRole};
-use rustauth_core::{AuthResult, Role, Session, SessionId, SignedIn, User};
+use rustauth_contracts::{SessionResponse, SignInMethod, SignInResponse, UserResponse, UserRole};
+use rustauth_core::{AuthMethod, AuthResult, Role, Session, SessionId, SignedIn, User};
 
 /// The core role for a role sent by a client.
 pub(crate) fn to_role(role: UserRole) -> AuthResult<Role> {
@@ -22,17 +22,28 @@ pub(crate) fn to_user(user: &User) -> UserResponse {
         display_name: user.display_name.as_str().to_owned(),
         role: to_user_role(user.role),
         disabled: user.is_disabled(),
+        pending: user.is_pending(),
         locked_until: user.lockout.locked_until,
         created_at: user.created_at,
         updated_at: user.updated_at,
     }
 }
 
-/// A session of the caller; `current` is the session the request was made with.
-pub(crate) fn to_session(session: &Session, current: SessionId) -> SessionResponse {
+/// The wire methods for the enabled ones; a method the contracts do not know yet is left out,
+/// as clients are told to skip unknown values.
+pub(crate) fn to_methods(methods: &[AuthMethod]) -> Vec<SignInMethod> {
+    methods
+        .iter()
+        .filter_map(|method| SignInMethod::parse(method.as_str()))
+        .collect()
+}
+
+/// A session of the caller; `current` is the session the request was made with (none for a
+/// caller verified by an identity provider's token).
+pub(crate) fn to_session(session: &Session, current: Option<SessionId>) -> SessionResponse {
     SessionResponse {
         id: session.id.as_uuid(),
-        current: session.id == current,
+        current: Some(session.id) == current,
         methods: session
             .methods
             .iter()
@@ -67,5 +78,14 @@ mod tests {
         for role in UserRole::ALL {
             assert_eq!(to_user_role(to_role(role).expect("known role")), role);
         }
+    }
+
+    #[test]
+    fn every_method_has_a_wire_value() {
+        let methods = [AuthMethod::Password, AuthMethod::Microsoft];
+        assert_eq!(
+            to_methods(&methods),
+            [SignInMethod::Password, SignInMethod::Microsoft]
+        );
     }
 }

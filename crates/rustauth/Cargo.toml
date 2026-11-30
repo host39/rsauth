@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["axum", "postgres"]
+default = ["axum", "postgres", "microsoft"]
 # HTTP routes, guard layer, and extractors for axum.
 axum = ["contracts", "dep:rustauth-axum", "dep:utoipa-axum"]
 # The request and response DTOs (`rustauth::contracts`), with utoipa schemas.
@@ -17,6 +17,10 @@ contracts = ["dep:rustauth-contracts"]
 # The Argon2id hasher and random session tokens (`rustauth::ports`), to combine with custom
 # storage.
 crypto = ["dep:rustauth-crypto"]
+# Microsoft sign-in's token verifier (`rustauth::microsoft`), with the HTTPS client that fetches
+# the tenant's signing keys. Whether Microsoft sign-in runs is decided at startup
+# (`AUTH_METHODS`); without this feature it cannot be enabled.
+microsoft = ["dep:rustauth-microsoft"]
 # The embedded `auth` schema migrations and `schema_status` only, for a crate that runs the
 # migrate step: Postgres and sqlx, without HTTP, OpenAPI, or hashing crates.
 migrate = ["dep:rustauth-postgres", "dep:sqlx"]
@@ -32,6 +36,7 @@ rustauth-axum = { workspace = true, optional = true }
 rustauth-contracts = { workspace = true, optional = true }
 rustauth-core = { workspace = true }
 rustauth-crypto = { workspace = true, optional = true }
+rustauth-microsoft = { workspace = true, optional = true }
 rustauth-postgres = { workspace = true, optional = true }
 # Names `PgPool` in the builder; the application picks the TLS backend.
 sqlx = { workspace = true, optional = true, features = ["postgres"] }
@@ -40,7 +45,10 @@ tracing = { workspace = true }
 utoipa-axum = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The upgrade harness's stand-in for Microsoft (an `IdentityVerifier`).
+async-trait = { workspace = true }
 axum = { workspace = true }
+chrono = { workspace = true }
 http-body-util = { workspace = true }
 rustauth-core = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true }

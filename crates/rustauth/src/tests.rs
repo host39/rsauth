@@ -150,7 +150,8 @@ async fn does_not_log_a_setup_token_once_an_account_exists() {
     let registration =
         Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
     first
-        .service()
+        .password()
+        .expect("password sign-in")
         .register(registration, Some(SETUP), &ClientInfo::default())
         .await
         .expect("registered");

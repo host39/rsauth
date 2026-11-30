@@ -10,7 +10,8 @@
 // Request schemas repeat the server's input rules and messages for form validation; the server
 // stays the authority and answers `400 VALIDATION_ERROR` with the failing `field`. Response
 // schemas accept what a newer server may add within the same major version: unknown fields are
-// dropped, and an unknown role reads as `user`.
+// dropped, an unknown role reads as `user`, and an unknown sign-in method is skipped. They also
+// read an older server: fields it did not send yet take the value that server implied.
 
 import { z } from "zod";
 import type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
@@ -18,9 +19,11 @@ import type { CreateUserRequest } from "#generated/CreateUserRequest";
 import type { ErrorResponse } from "#generated/ErrorResponse";
 import type { ListUsersQuery } from "#generated/ListUsersQuery";
 import type { LoginRequest } from "#generated/LoginRequest";
+import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
+import type { SignInMethod } from "#generated/SignInMethod";
 import type { SignInResponse } from "#generated/SignInResponse";
 import type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 import type { UpdateUserRequest } from "#generated/UpdateUserRequest";
@@ -34,9 +37,11 @@ export type { ErrorResponse } from "#generated/ErrorResponse";
 export type { ListResponse } from "#generated/ListResponse";
 export type { ListUsersQuery } from "#generated/ListUsersQuery";
 export type { LoginRequest } from "#generated/LoginRequest";
+export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
+export type { SignInMethod } from "#generated/SignInMethod";
 export type { SignInResponse } from "#generated/SignInResponse";
 export type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 export type { UpdateUserRequest } from "#generated/UpdateUserRequest";
@@ -46,7 +51,10 @@ export type { UserRole } from "#generated/UserRole";
 /** Request header whose value error bodies echo as `requestId`. */
 export const REQUEST_ID_HEADER = "X-Request-Id";
 
-/** Routes relative to where the application mounts the auth router (for example `/api`). */
+/**
+ * Routes relative to where the application mounts the auth router (for example `/api`). Only the
+ * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`).
+ */
 export const authRoutes = {
   setup: "/auth/setup",
   register: "/auth/register",
@@ -60,6 +68,8 @@ export const authRoutes = {
   users: "/admin/users",
   user: (id: string) => `/admin/users/${encodeURIComponent(id)}`,
   unlockUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/unlock`,
+  approveUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/approve`,
+  microsoftSetup: "/auth/microsoft/setup",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -76,6 +86,8 @@ export const AUTH_ERROR_CODES = [
   "USER_IN_USE",
   "RATE_LIMITED",
   "ACCOUNT_LOCKED",
+  "ACCOUNT_PENDING",
+  "METHOD_DISABLED",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -90,6 +102,9 @@ export const USER_ROLES = [
   "manager",
   "user",
 ] as const satisfies readonly UserRole[];
+
+/** Every sign-in method a server may enable. */
+export const SIGN_IN_METHODS = ["password", "microsoft"] as const satisfies readonly SignInMethod[];
 
 /** Position in {@link USER_ROLES} (0 is the highest), or -1 for a value that is not a known role. */
 function rank(role: unknown): number {
@@ -194,15 +209,31 @@ export const userResponseSchema = z.object({
   displayName: z.string(),
   role: responseRole,
   disabled: z.boolean(),
+  /** Waits for approval; an older server has no pending accounts. */
+  pending: z.boolean().default(false),
   lockedUntil: timestamp.optional(),
   createdAt: timestamp,
   updatedAt: timestamp,
 }) satisfies z.ZodType<UserResponse>;
 
+/** A known sign-in method. */
+export const signInMethodSchema = z.enum(SIGN_IN_METHODS) satisfies z.ZodType<SignInMethod>;
+
 export const setupStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
   registrationOpen: z.boolean(),
+  /** Unknown methods (from a newer server) are skipped; an older server only had passwords. */
+  methods: z
+    .array(z.string())
+    .default(["password"])
+    .transform((values): SignInMethod[] =>
+      values.flatMap((value) => signInMethodSchema.safeParse(value).data ?? [])
+    ),
 }) satisfies z.ZodType<SetupStatusResponse>;
+
+export const microsoftSetupRequestSchema = z.object({
+  setupToken: z.string().min(1),
+}) satisfies z.ZodType<MicrosoftSetupRequest>;
 
 export const registerRequestSchema = z.object({
   username,
@@ -266,7 +297,10 @@ export const updateUserRequestSchema = z.object({
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
 /** `POST /auth/register` and `POST /auth/login` */
 export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
-/** `GET` and `PATCH /auth/me`, `GET`, `POST`, and `PATCH /admin/users[/{id}]` */
+/**
+ * `GET` and `PATCH /auth/me`, `GET`, `POST`, and `PATCH /admin/users[/{id}]`,
+ * `POST /admin/users/{id}/approve`, and `POST /auth/microsoft/setup`
+ */
 export const userBodySchema = detailsResponseSchema(userResponseSchema);
 /** `GET /auth/sessions` */
 export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);

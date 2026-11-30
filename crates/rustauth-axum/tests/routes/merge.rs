@@ -315,7 +315,7 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         .flat_map(|(_, item)| item.as_object().expect("path item").values())
         .map(|operation| operation["operationId"].as_str().expect("operation id"))
         .collect();
-    assert_eq!(operations.len(), 16);
+    assert_eq!(operations.len(), 17);
     let unique: std::collections::BTreeSet<&str> = operations.iter().copied().collect();
     assert_eq!(unique.len(), operations.len(), "{operations:?}");
     assert!(

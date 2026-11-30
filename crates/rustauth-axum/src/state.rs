@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use rustauth_core::{AdminService, AuthService, IpRange, RateLimiter};
+use rustauth_core::{
+    AdminService, AuthError, AuthMethod, AuthResult, AuthService, IpRange, MicrosoftService,
+    PasswordService, RateLimiter,
+};
 
 use crate::guard::Guard;
 
@@ -38,6 +41,26 @@ impl AuthState {
 
     pub fn admin(&self) -> &AdminService {
         &self.admin
+    }
+
+    /// Password sign-in; `MethodDisabled` while it is off (its routes are not mounted then).
+    pub fn password(&self) -> AuthResult<&PasswordService> {
+        self.auth
+            .password()
+            .map(AsRef::as_ref)
+            .ok_or(AuthError::MethodDisabled {
+                method: AuthMethod::Password.as_str(),
+            })
+    }
+
+    /// Microsoft sign-in; `MethodDisabled` while it is off (its routes are not mounted then).
+    pub fn microsoft(&self) -> AuthResult<&MicrosoftService> {
+        self.auth
+            .microsoft()
+            .map(AsRef::as_ref)
+            .ok_or(AuthError::MethodDisabled {
+                method: AuthMethod::Microsoft.as_str(),
+            })
     }
 
     pub fn limiter(&self) -> &RateLimiter {

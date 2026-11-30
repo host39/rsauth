@@ -1,4 +1,5 @@
-//! DTOs for the `/auth/*` routes: setup status, register, login, profile, password, and sessions.
+//! DTOs for the `/auth/*` routes: setup status, register, login, profile, password, sessions,
+//! and the Microsoft setup route.
 //!
 //! Types that carry a password or a token print `***` in `Debug`, so they cannot leak into logs.
 
@@ -14,17 +15,73 @@ use crate::user::UserResponse;
 /// What `Debug` prints instead of a secret.
 const REDACTED: &str = "***";
 
-/// `GET /auth/setup`: what a first-run screen needs to know.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+/// A sign-in method the server accepts. More may appear in a later release, so clients should
+/// skip a value they do not know.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "lowercase")]
+#[schema(as = rustauth::SignInMethod)]
+#[non_exhaustive]
+pub enum SignInMethod {
+    /// Username and password (`POST /auth/login`), then a session token.
+    Password,
+    /// A Microsoft Entra ID access token on every request.
+    Microsoft,
+}
+
+impl SignInMethod {
+    /// Every method.
+    pub const ALL: [SignInMethod; 2] = [SignInMethod::Password, SignInMethod::Microsoft];
+
+    /// The wire value: `password` or `microsoft`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Microsoft => "microsoft",
+        }
+    }
+
+    /// The method with this wire value, if there is one.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|method| method.as_str() == value)
+    }
+}
+
+/// `GET /auth/setup`: what a first-run or sign-in screen needs to know.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rustauth::SetupStatusResponse)]
 pub struct SetupStatusResponse {
-    /// No account exists yet: the next registration needs the setup token and becomes the
-    /// administrator.
+    /// No active administrator exists yet: the first one needs the setup token (with
+    /// `POST /auth/register`, or `POST /auth/microsoft/setup`).
     pub needs_setup: bool,
-    /// Anyone may sign up once the first account exists.
+    /// Anyone may sign up with a password once the first account exists.
     pub registration_open: bool,
+    /// The sign-in methods this server accepts, so a client offers only those.
+    #[serde(default)]
+    pub methods: Vec<SignInMethod>,
+}
+
+/// `POST /auth/microsoft/setup`: the setup token that makes the caller, signed in with
+/// Microsoft, the first administrator.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rustauth::MicrosoftSetupRequest)]
+pub struct MicrosoftSetupRequest {
+    pub setup_token: String,
+}
+
+impl fmt::Debug for MicrosoftSetupRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MicrosoftSetupRequest")
+            .field("setup_token", &REDACTED)
+            .finish()
+    }
 }
 
 /// `POST /auth/register`.
@@ -209,14 +266,42 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 role: UserRole::User,
                 disabled: false,
+                pending: false,
                 locked_until: None,
                 created_at: at,
                 updated_at: at,
             },
         };
-        let printed = format!("{register:?} {login:?} {change:?} {signed:?}");
+        let setup = MicrosoftSetupRequest {
+            setup_token: "secret-setup-token".to_owned(),
+        };
+        let printed = format!("{register:?} {login:?} {change:?} {signed:?} {setup:?}");
         assert!(!printed.contains("secret"), "{printed}");
         assert!(printed.contains("alice"));
+    }
+
+    #[test]
+    fn setup_status_lists_lowercase_methods_and_reads_older_servers() {
+        let status = SetupStatusResponse {
+            needs_setup: false,
+            registration_open: false,
+            methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
+        };
+        assert_eq!(
+            serde_json::to_value(&status).expect("serializes"),
+            serde_json::json!({
+                "needsSetup": false,
+                "registrationOpen": false,
+                "methods": ["microsoft", "password"],
+            })
+        );
+        let older: SetupStatusResponse =
+            serde_json::from_str(r#"{"needsSetup":true,"registrationOpen":false}"#).expect("reads");
+        assert!(older.methods.is_empty());
+        for method in SignInMethod::ALL {
+            assert_eq!(SignInMethod::parse(method.as_str()), Some(method));
+        }
+        assert_eq!(SignInMethod::parse("saml"), None);
     }
 
     #[test]

@@ -14,6 +14,8 @@
 mod admin;
 mod auth;
 mod convert;
+mod microsoft;
+mod password;
 
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -35,41 +37,67 @@ use crate::state::AuthState;
 /// `#[utoipa::path(..., security(("bearerAuth" = [])))]`.
 pub const SECURITY_SCHEME: &str = "bearerAuth";
 
-/// Every auth route, with its own state applied.
+/// The auth routes of the enabled sign-in methods, with their own state applied. A method that
+/// is not enabled has no routes at all: its paths answer as the application's router answers
+/// any unknown path, and no handler of it runs.
 ///
-/// - Public, rate limited per client IP: `GET /auth/setup`, `POST /auth/register`,
-///   `POST /auth/login`.
-/// - Signed-in users: `POST /auth/logout`, `GET` and `PATCH /auth/me`, `POST /auth/password`,
-///   `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`.
-/// - Administrators: `GET` and `POST /admin/users`, `GET`, `PATCH`, and `DELETE
-///   /admin/users/{id}`, `POST /admin/users/{id}/unlock`.
+/// - Every method, public and rate limited per client IP: `GET /auth/setup`.
+/// - Every method, signed-in users including pending accounts: `GET` and `PATCH /auth/me`.
+/// - Every method, administrators: `GET /admin/users`, `GET`, `PATCH`, and `DELETE
+///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
+/// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
+///   `POST /auth/logout` (pending accounts too), `POST /auth/password`, `GET /auth/sessions`,
+///   `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`, and for administrators
+///   `POST /admin/users` (temporary password) and `POST /admin/users/{id}/unlock`.
+/// - Microsoft sign-in: `POST /auth/microsoft/setup` (signed in, pending accounts too, rate
+///   limited).
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let public = OpenApiRouter::default()
-        .routes(routes!(auth::setup))
-        .routes(routes!(auth::register))
-        .routes(routes!(auth::login))
-        .route_layer(middleware::from_fn_with_state(state.clone(), limit));
-    let signed_in = OpenApiRouter::default()
-        .routes(routes!(auth::logout))
-        .routes(routes!(auth::me, auth::update_me))
-        .routes(routes!(auth::change_password))
-        .routes(routes!(auth::sessions))
-        .routes(routes!(auth::revoke))
-        .routes(routes!(auth::revoke_others))
-        .route_layer(state.guard());
-    let admin = OpenApiRouter::default()
-        .routes(routes!(admin::list, admin::create))
+    let password = state.auth().password().is_some();
+    let microsoft = state.auth().microsoft().is_some();
+    let limited = || middleware::from_fn_with_state(state.clone(), limit);
+
+    let mut public = OpenApiRouter::default().routes(routes!(auth::setup));
+    let mut pending = OpenApiRouter::default().routes(routes!(auth::me, auth::update_me));
+    let mut admin = OpenApiRouter::default()
+        .routes(routes!(admin::list))
         .routes(routes!(admin::get, admin::update, admin::delete))
-        .routes(routes!(admin::unlock))
-        .route_layer(state.guard().require(Role::Administrator));
-    let mut router = public
-        .merge(signed_in)
-        .merge(admin)
+        .routes(routes!(admin::approve));
+    let mut router = OpenApiRouter::default();
+    if password {
+        public = public
+            .routes(routes!(password::register))
+            .routes(routes!(password::login));
+        pending = pending.routes(routes!(password::logout));
+        admin = admin
+            .routes(routes!(admin::create))
+            .routes(routes!(admin::unlock));
+        router = router.merge(
+            OpenApiRouter::default()
+                .routes(routes!(password::change_password))
+                .routes(routes!(password::sessions))
+                .routes(routes!(password::revoke))
+                .routes(routes!(password::revoke_others))
+                .route_layer(state.guard()),
+        );
+    }
+    if microsoft {
+        // The rate limit runs before the guard, so a flood never reaches token checks.
+        router = router.merge(
+            OpenApiRouter::default()
+                .routes(routes!(microsoft::setup))
+                .route_layer(state.guard().admit_pending())
+                .route_layer(limited()),
+        );
+    }
+    let mut router = router
+        .merge(public.route_layer(limited()))
+        .merge(pending.route_layer(state.guard().admit_pending()))
+        .merge(admin.route_layer(state.guard().require(Role::Administrator)))
         .layer(middleware::from_fn(request_scope));
     document(router.get_openapi_mut());
     router.with_state(state)
@@ -102,7 +130,8 @@ fn document(openapi: &mut OpenApi) {
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "Session token from `POST /auth/login` or `POST /auth/register`.",
+                        "Session token from `POST /auth/login` or `POST /auth/register`, or a \
+                         Microsoft Entra ID access token, depending on the enabled sign-in methods.",
                     ))
                     .build(),
             ),

@@ -10,6 +10,7 @@ import {
   createUserRequestSchema,
   errorResponseSchema,
   hasRole,
+  microsoftSetupRequestSchema,
   registerRequestSchema,
   retryAfterSecs,
   sessionListBodySchema,
@@ -37,11 +38,27 @@ function issue(result: { success: boolean; error?: { issues: { message: string }
 }
 
 describe("responses", () => {
-  test("setup status", () => {
+  test("setup status lists the known sign-in methods", () => {
+    const body = setupStatusBodySchema.parse({
+      data: { needsSetup: true, registrationOpen: false, methods: ["microsoft", "saml", "password"] },
+    });
+    assert.deepEqual(body.data, {
+      needsSetup: true,
+      registrationOpen: false,
+      methods: ["microsoft", "password"],
+    });
+  });
+
+  test("an older server's setup status means password sign-in", () => {
     const body = setupStatusBodySchema.parse({
       data: { needsSetup: true, registrationOpen: false },
     });
-    assert.deepEqual(body.data, { needsSetup: true, registrationOpen: false });
+    assert.deepEqual(body.data.methods, ["password"]);
+  });
+
+  test("pending accounts, and an older server's users are approved", () => {
+    assert.equal(userBodySchema.parse({ data: { ...admin, pending: true } }).data.pending, true);
+    assert.equal(userBodySchema.parse({ data: admin }).data.pending, false);
   });
 
   test("sign-in with a nanosecond expiry", () => {
@@ -230,5 +247,12 @@ test("unknown roles fail closed", () => {
 test("routes encode ids", () => {
   assert.equal(authRoutes.user("a/b"), "/admin/users/a%2Fb");
   assert.equal(authRoutes.unlockUser("42"), "/admin/users/42/unlock");
+  assert.equal(authRoutes.approveUser("42"), "/admin/users/42/approve");
+  assert.equal(authRoutes.microsoftSetup, "/auth/microsoft/setup");
   assert.equal(authRoutes.session("42"), "/auth/sessions/42");
+});
+
+test("the Microsoft setup request needs a token", () => {
+  assert.equal(microsoftSetupRequestSchema.safeParse({ setupToken: "" }).success, false);
+  assert.equal(microsoftSetupRequestSchema.safeParse({ setupToken: "a-token" }).success, true);
 });
