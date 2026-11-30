@@ -86,7 +86,8 @@ if [ -d "$seed_dir/crates/rsauth" ]; then
 else
   seed_package=rustauth
 fi
-export RSAUTH_UPGRADE_DATABASE_URL="${RSAUTH_UPGRADE_DATABASE_URL:-${base%/*}/${seed_package}_upgrade$query}"
+# An override under either name wins over the default.
+export RSAUTH_UPGRADE_DATABASE_URL="${RSAUTH_UPGRADE_DATABASE_URL:-${RUSTAUTH_UPGRADE_DATABASE_URL:-${base%/*}/${seed_package}_upgrade$query}}"
 export RUSTAUTH_UPGRADE_DATABASE_URL="$RSAUTH_UPGRADE_DATABASE_URL"
 export RUSTAUTH_UPGRADE_MANIFEST="$RSAUTH_UPGRADE_MANIFEST"
 

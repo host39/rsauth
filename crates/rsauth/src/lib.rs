@@ -40,8 +40,8 @@
 //!     .build()
 //!     .await?;
 //!
-//! // Sign in. A handler reads these from its request: the connection's address, the
-//! // `X-Forwarded-For` values, and the `User-Agent`.
+//! // Sign in. A handler reads these from its request: the connection's own address, every
+//! // `X-Forwarded-For` header line in order, and the `User-Agent`.
 //! let peer: Option<IpAddr> = Some("203.0.113.9".parse()?);
 //! let ip = client_ip(peer, Vec::<&str>::new(), auth.config().trusted_proxies());
 //! let client = ClientInfo::new(ip, "example-agent/1.0");

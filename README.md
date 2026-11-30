@@ -4,7 +4,7 @@ Reusable authentication and authorization for Rust applications on sqlx and Post
 
 ## Status
 
-**v0.1 in progress.** The domain, Postgres storage, crypto, HTTP routes, guard, the `rsauth` facade, the `@rsauth/contracts` TypeScript package, and the [integration guide](./docs/integration.md) are in place and tested (unit tests with in-memory fakes, route tests, end-to-end tests against Postgres, Zod tests on captured responses, and a scratch application that installs the package from git). Still to come before `v0.1.0`: the first release tag. Until then, pin a `rev`. What each release adds and how to upgrade to it: [CHANGELOG.md](./CHANGELOG.md).
+**v0.2 in progress.** `v0.1.0` shipped under the earlier name `rustauth` (repository `lib-rustauth`); the next release, `v0.2.0`, is the first under the name `rsauth` and makes the library functions first with axum opt-in ([ADR-003](./docs/adr/003-functions-first.md)). The domain, Postgres storage, crypto, the request helpers, the axum adapter, the `rsauth` facade, the `@rsauth/contracts` TypeScript package, and the [integration guide](./docs/integration.md) are in place and tested (unit tests with in-memory fakes, route tests, end-to-end tests against Postgres, Zod tests on captured responses, and a scratch application that installs the package from git). Until the `v0.2.0` tag is on GitHub, pin a `rev`. What each release adds and how to upgrade to it: [CHANGELOG.md](./CHANGELOG.md).
 
 ## What v0.1 Covers
 
@@ -53,8 +53,8 @@ async fn start(pool: sqlx::PgPool) -> Result<RsAuth, Box<dyn std::error::Error>>
     Ok(auth)
 }
 
-/// A sign-in handler. `peer` is the connection's own address; `forwarded_for` holds the
-/// `X-Forwarded-For` values, trusted only from `AUTH_TRUSTED_PROXIES`.
+/// A sign-in handler. `peer` is the connection's own address; `forwarded_for` holds every
+/// `X-Forwarded-For` header line in order, trusted only from `AUTH_TRUSTED_PROXIES`.
 async fn sign_in(
     auth: &RsAuth,
     (peer, forwarded_for, user_agent): (Option<IpAddr>, &[&str], &str),

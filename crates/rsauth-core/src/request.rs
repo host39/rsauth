@@ -20,21 +20,25 @@
 //! ```
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::values::IpRange;
 
-/// Longest bearer token read; issued tokens have 43 characters.
-const MAX_TOKEN_CHARS: usize = 512;
+/// Longest bearer token read, in bytes; issued tokens have 43.
+const MAX_TOKEN_BYTES: usize = 512;
+
+/// Whether `rsauth.client.peer-unknown` was logged already (once per process).
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The token of an `Authorization` header value `Bearer <token>` (scheme in any letter case), or
 /// `None` for another scheme or a token that cannot be one the library issued (empty, longer
-/// than 512 characters, or with whitespace inside). Pass the token to `AuthService::verify`.
+/// than 512 bytes, or with whitespace inside). Pass the token to `AuthService::verify`.
 pub fn bearer(authorization: &str) -> Option<&str> {
     let (scheme, token) = authorization.trim().split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer")
         && !token.is_empty()
-        && token.len() <= MAX_TOKEN_CHARS
+        && token.len() <= MAX_TOKEN_BYTES
         && !token.contains(char::is_whitespace))
     .then_some(token)
 }
@@ -47,8 +51,10 @@ pub fn bearer(authorization: &str) -> Option<&str> {
 /// from the right while they are trusted proxies as well; the first untrusted hop is the client.
 /// If every hop is trusted, the left-most one is. Hops left of the first untrusted one are
 /// ignored, because the client could have written them. A malformed hop ends the walk at the
-/// last address read. Without a peer address the client is unknown (`None`), and per-IP limits
-/// do not apply to it.
+/// last address read. Pass every `X-Forwarded-For` header line: a proxy that adds its own line
+/// instead of appending to the client's would otherwise leave only a forged one. Without a peer
+/// address the client is unknown (`None`), and per-IP limits do not apply to it (logged once as
+/// `rsauth.client.peer-unknown`).
 pub fn client_ip<'a>(
     peer: Option<IpAddr>,
     forwarded_for: impl IntoIterator<Item = &'a str>,
@@ -72,6 +78,14 @@ pub fn client_ip<'a>(
         }
     }
     Some(client)
+}
+
+/// Logs once per process that a request reached a per-IP limit without a client address, so the
+/// limit did not apply (`rsauth.client.peer-unknown`): the application passes no peer address.
+pub(crate) fn unknown_client() {
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("rsauth.client.peer-unknown");
+    }
 }
 
 fn trusted(ip: IpAddr, proxies: &[IpRange]) -> bool {

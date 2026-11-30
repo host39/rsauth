@@ -11,7 +11,7 @@ Run these yourself from the repo root to verify work:
 | `make lint` | rustfmt, Clippy (`-D warnings`), Rust import paths, Biome, markdownlint |
 | `make type-check` | `cargo check` (all targets, all features) + `tsc` |
 | `make test` | `cargo test --workspace` + TypeScript tests |
-| `make boundaries` | Crate dependency rules in `boundaries.config.mjs` |
+| `make boundaries` | Crate dependency rules in `boundaries.config.mjs`, and no HTTP or OpenAPI crate under the facade's default features (`scripts/check-defaults.sh`) |
 | `make contracts` | Regenerates `packages/contracts/ts/generated/` after contract changes |
 | `make package` | Installs `@rsauth/contracts` from git (the committed HEAD) into a scratch app and type-checks it |
 | `make check` | format + lint + type-check + test + boundaries |

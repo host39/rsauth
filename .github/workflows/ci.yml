@@ -98,10 +98,15 @@ jobs:
         run: bash scripts/lint-rust-imports.sh
 
       - name: Enforce dependency boundaries
-        run: node scripts/boundaries.mjs
+        run: |
+          node scripts/boundaries.mjs
+          bash scripts/check-defaults.sh
 
       - name: Run unit tests
         run: cargo test --workspace --locked
+
+      - name: Test the facade with its default features alone
+        run: cargo test -p rsauth --locked
 
       - name: Run database tests
         run: make test-db
