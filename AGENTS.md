@@ -80,7 +80,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 | Kind | Location |
 | --- | --- |
 | Rules | `.ai/rules/*.md`, loaded by path through `.claude/rules/*.md` wrappers |
-| Skills | `.claude/skills/version-bump`: where the version lives and how to change it, only when the owner asks. `.claude/skills/agent-workflows`: the owner's settings for multi-agent work (2 agents at a time, risk-based reviews, when a smaller model is allowed, smallest CI runners). Use it whenever you plan or run agents, reviews, or CI jobs |
+| Skills | `.claude/skills/version-bump`: where the version lives and how to change it, only when the owner asks. `.claude/skills/agent-workflows`: the owner's settings for multi-agent work (2 agents at a time, risk-based reviews, model tiers, smallest CI runners). Use it whenever you plan or run agents, reviews, or CI jobs. `.claude/skills/feature-conductor`: plan and build a feature as its conductor, keeping the plan, interfaces, and high-risk code and routing every other task to the cheapest model tier that holds the quality bar (Rust compile and lint fix loops go to Haiku). Use it whenever you plan or build a feature that spans several files or steps |
 
 ## Project Rules
 
@@ -92,3 +92,4 @@ Run `make check` before considering work done. If a check needs infrastructure t
 | `markdown-title-case` | Title case for Markdown headings; no em-dashes |
 | `postgres-column-alignment` | Column order in `CREATE TABLE`; `auth` schema conventions |
 | `parallel-db-reads` | Parallel SELECTs outside transactions, bounded by a shared pool |
+| `model-routing` | Free fixes first, then the Rust compile and lint loop goes to a small model |

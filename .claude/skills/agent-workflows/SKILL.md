@@ -51,15 +51,23 @@ Goal: catch problems early with as few tokens as possible, without lowering qual
 
 ## Model Choice
 
-- **Smaller, cheaper model** (for example the current Sonnet), only when the task is low risk, involves no security concern, and a missed issue would be cheap to fix later:
+`/feature-conductor` holds the full tier table (tools, Haiku, Sonnet, Opus, Fable), how a conductor routes each task, and the escalation ladder. The standing limits:
+
+- **Tools first** (free): formatting, autofixable lints, and code generation run as commands before any model sees them.
+- **Haiku**, only for mechanical work that a command checks and that touches no high-risk area:
+  - Compile, Clippy, and lint fix loops, with design errors reported back instead of fixed.
+  - Renames, moving files, fixture and snapshot updates.
+  - Running a test suite and summarizing the failures; finding files.
+- **Sonnet**, only when the task is low risk, involves no security concern, and a missed issue would be cheap to fix later:
   - Diff reviews of docs, README, and changelog.
   - Diff reviews of display-only web screens (layout, styling, empty and loading states).
   - CI and workflow configuration whose own run proves it works.
   - Adding Bruno or other tests, checking generated contract drift.
-  - Mechanical follow-ups: renames, lint fixes, moving files.
-- **Full model** for everything else, always including the high-risk areas in the table above, all core logic, and the final review.
-- When unsure, use the full model.
-- Workflow summaries say which steps used the smaller model.
+  - Code that follows an existing pattern against types the full model already fixed.
+- **Full model** (Opus) for everything else, always including the high-risk areas in the table above, interfaces, all core logic, and the final review.
+- **Fable** for escalation only: a problem the full model failed on twice, a decision that is expensive to reverse, or a final high-risk review the owner asks for.
+- When unsure, use the higher tier.
+- Workflow summaries say which steps used which tier.
 
 ## GitHub Actions Runners
 
