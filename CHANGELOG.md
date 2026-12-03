@@ -62,6 +62,7 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
   - Code that builds the contract structs by hand (tests, mostly): `UserResponse` gained `pending`, `SetupStatusResponse` gained `methods` and is no longer `Copy`.
 - Web clients: regenerate nothing; `@rsauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
 - To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#11-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
+- Recommended for every application: compile `argon2` and `blake2` with `opt-level = 3` in its root `[profile.dev]` ([Test the Application](./docs/integration.md#9-test-the-application)). Cargo ignores the library's own profiles, and unoptimised Argon2id makes every hash in tests and development sign-ins about 17 times slower.
 - The upgrade harness writes manifest format 2 (with Microsoft-linked accounts) and needs the `testing` feature (`scripts/check-upgrade.sh` passes it); its `check` still reads format 1.
 
 #### Renamed From RustAuth

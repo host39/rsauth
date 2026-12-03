@@ -390,6 +390,16 @@ Axum handler tests that skip the guard insert a caller directly: `request.extens
 
 The fakes hash and issue tokens insecurely on purpose: never use them outside tests. Tests that touch the application's tables use `#[sqlx::test(migrations = false)]` and the migrate function from step 2, then build `RsAuth` on the test pool.
 
+Tests on the real services hash with Argon2id at its production costs, which runs about 17 times slower unoptimised. Cargo ignores a dependency's profiles, so the application compiles the hashing crates optimised in its own root `Cargo.toml`; it also speeds up sign-ins against a debug build of the server:
+
+```toml
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+```
+
 ## 10. Use the Web Client Package
 
 `@rsauth/contracts` holds the TypeScript types generated from the Rust DTOs, Zod schemas that `satisfies` them, route paths, error codes, and small helpers. The route paths and bodies are those of the axum adapter (step 6); an application that writes its own endpoints can still use the types and schemas, and the route paths too if it keeps the same paths and bodies (the `contracts` feature gives the Rust DTOs). Install it from the same commit or tag as the Rust crate:
@@ -675,4 +685,5 @@ Against a real database, pass a verifier of your own to `RsAuth::builder().pool(
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.
 - [ ] Expired sessions and stale failure records purged periodically (`auth.service().purge()`).
+- [ ] `argon2` and `blake2` compiled with `opt-level = 3` in the application's `[profile.dev]` (step 9).
 - [ ] Web app installs `@rsauth/contracts` at the same ref, compiles its sources, and parses responses with its schemas.

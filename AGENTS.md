@@ -92,4 +92,4 @@ Run `make check` before considering work done. If a check needs infrastructure t
 | `markdown-title-case` | Title case for Markdown headings; no em-dashes |
 | `postgres-column-alignment` | Column order in `CREATE TABLE`; `auth` schema conventions |
 | `parallel-db-reads` | Parallel SELECTs outside transactions, bounded by a shared pool |
-| `model-routing` | Free fixes first, then the Rust compile and lint loop goes to a small model |
+| `model-routing` | Free fixes first, the Rust compile and lint loop on a small model, Cargo habits that avoid rebuilds |
