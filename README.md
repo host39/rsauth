@@ -233,7 +233,7 @@ make contracts       # regenerate TypeScript bindings after changing a contract
 make package         # install @rsauth/contracts from git (HEAD) into a scratch app and type-check it
 ```
 
-`make help` lists every target. [AGENTS.md](./AGENTS.md) holds the project rules for people and coding assistants.
+`make help` lists every target. [CLAUDE.md](./CLAUDE.md) holds the project rules for people and Claude Code.
 
 ## License
 
