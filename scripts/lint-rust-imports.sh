@@ -10,7 +10,7 @@ matches="$(grep -rnE --include='*.rs' '^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]
   grep -vE 'use[[:space:]]+super::\*;' || true)"
 
 if [[ -n "$matches" ]]; then
-  echo "Use crate:: paths instead of super:: (see .ai/rules/rust-imports.md):" >&2
+  echo "Use crate:: paths instead of super:: (see .claude/rules/rust-imports.md):" >&2
   echo "$matches" >&2
   exit 1
 fi
