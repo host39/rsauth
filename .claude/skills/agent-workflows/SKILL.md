@@ -77,5 +77,8 @@ Use the smallest runner that finishes the job:
 | --- | --- |
 | Lint, Markdown, TypeScript type-check, web build, path filters | `ubuntu-slim` (1 vCPU, 5 GB, 15-minute cap, no Docker) |
 | Rust build, Clippy, tests, jobs that need a Postgres service | `ubuntu-latest` |
+| Linux desktop bundles (glibc floor matters) | a pinned `ubuntu-XX.04` |
+| Android builds | `ubuntu-latest` |
+| macOS or iOS builds | `macos-latest`, only when needed (tags or manual dispatch) |
 
 Check the current runner catalog before relying on these numbers; it changes.
