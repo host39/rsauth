@@ -35,7 +35,7 @@ Each member enables only the features it needs. The default is `postgres` alone:
 | `axum` (opt-in) | `RsAuth::router`, `guard`, `AuthUser`, `OptionalAuthUser`, `HttpError`, `request_scope` (turns on `contracts`) | an axum HTTP crate |
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
 | `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
-| `crypto` | `rsauth::ports::{Argon2Hasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
+| `crypto` | `rsauth::ports::{Argon2Hasher, HmacHasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
 | `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
 | `ts` | `ts_rs::TS` on `rsauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
 
@@ -121,6 +121,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_LOCKOUT_MAX_MINUTES` | `1440` | Longest lockout (at least the first) |
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
+| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for sensitive changes (an email address change, `REAUTH_REQUIRED` otherwise), 1 to 1440 |
 
 - The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`, and the `AUTH_OIDC_*` variables of [OpenID Connect sign-in](#12-openid-connect-sign-in) only while `oidc` is.
 - While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft or OpenID Connect setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
@@ -786,7 +787,7 @@ export async function callback(): Promise<string> {
 }
 ```
 
-The exchange answers `401 UNAUTHORIZED` for any token that fails a check (signature, issuer, audience, `azp`, expiry, a nonce that differs, a token older than `max_age`, a token already exchanged) and `403 FORBIDDEN` for a disabled account; the reason is logged at debug level as `rsauth.oidc.token-rejected`, never the token. Store the session token as in [Storing the Token](#storing-the-token); the provider's tokens can be dropped right after the exchange (each ID token is exchanged once, so a retry after a lost response needs a new sign-in at the provider).
+The exchange answers `401 UNAUTHORIZED` for any token that fails a check (signature, issuer, audience, `azp`, expiry, a nonce that differs, a token older than `max_age`, a token already exchanged) and `403 FORBIDDEN` for a disabled account; the reason is logged at debug level as `rsauth.oidc.token-rejected`, never the token. Store the session token as in [Storing the Token](#storing-the-token); the provider's tokens can be dropped right after the exchange (each ID token is exchanged once across every instance, recorded in `auth.oidc_exchanges`, so a retry after a lost response needs a new sign-in at the provider; an exchange that fails on the server's side, such as a disabled account, releases the token for another try). Custom ports need `Ports::replays` for this record.
 
 Applications without axum call the service with the same values: `auth.oidc().expect("oidc enabled").sign_in(&id_token, &nonce, &client).await?` returns the session token, its expiry, and the user.
 
@@ -869,20 +870,23 @@ let auth = RsAuth::builder()
     .await?;
 ```
 
-Never log `Mail` bodies, codes, or links in production: whoever reads them can sign in. The example server's `LogMailer` does exactly that, for development only.
+Never log `Mail` bodies, codes, or links in production: whoever reads them can sign in. The example server's `LogMailer` logs only the masked recipient and the subject; it writes codes and links to the log only with the explicit development flag `EXAMPLE_DEV_MAIL_LOG=true`.
 
 ### Configure the Server
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
+| `AUTH_EMAIL_SECRET` | required | Server secret that keys the HMAC-SHA256 hashes codes and link tokens are stored as, so a copy of the database alone does not reveal codes. At least 32 bytes of random text (`openssl rand -base64 32`), the same on every instance, kept in the secret store with the database password, never in the database. Weak values (short, few distinct characters, whitespace, placeholder words such as `changeme` or `secret`) fail at startup |
+| `AUTH_EMAIL_SECRET_PREVIOUS` | empty | The secret before a rotation: challenges issued under it still verify, new ones use `AUTH_EMAIL_SECRET`. To rotate, move the old value here and set a new `AUTH_EMAIL_SECRET` on every instance; remove this one after `AUTH_EMAIL_TTL_MINUTES` |
 | `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
 | `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`: only addresses of existing accounts get mail; `pending`: the first sign-in creates an account that waits for approval; `open`: it creates an active account |
 | `AUTH_EMAIL_TTL_MINUTES` | `15` | How long a code and its link work (1 to 60) |
-| `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per address per hour, counted in the database; over it, no mail (1 to 100) |
+| `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per address per hour, counted in the database; over it, no mail (1 to 100). Plus-addressed variants (`jane+tag@example.com`) count against their mailbox (`jane@example.com`); they stay separate addresses otherwise. The same number bounds address changes per account per hour |
 | `AUTH_EMAIL_IP_PER_HOUR` | `30` | Starts per client IP per hour on this instance, `429` over it |
+| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent the sign-in must be to start an address change (1 to 1440) |
 
-Configuration in code: `EmailConfig::builder(link_url)` and `AuthConfig::builder().email(...)`; the builder also sets `max_attempts`, the wrong codes that end a challenge (default 5). Failed redemptions also count toward `AUTH_IP_FAILURE_LIMIT`, as wrong passwords do.
+Configuration in code: `EmailConfig::builder(link_url, secret)` (and `previous_secret` during a rotation) and `AuthConfig::builder().email(...)`; the builder also sets `max_attempts`, the wrong codes that end a challenge (default 5). Failed redemptions also count toward `AUTH_IP_FAILURE_LIMIT`, as wrong passwords do.
 
 ### Sign In From the Web App
 
@@ -921,7 +925,9 @@ RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app.
 
 ### Add an Address to an Account
 
-Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
+Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user.
+
+Because a confirmed address can then sign in, `change` needs a recent sign-in: the session must have been created within `AUTH_RECENT_SIGNIN_MINUTES` (10 by default). Otherwise it answers `401 REAUTH_REQUIRED` ("Sign in again to continue."); the web app asks the person to sign in again (the old session keeps working for everything else) and retries with the new session. Callers without a session (Microsoft sign-in checks a token on every request, so RsAuth does not know when the person signed in) always get `REAUTH_REQUIRED` here; pending accounts get `403 ACCOUNT_PENDING`. `change` also works while `AUTH_EMAIL_NEW_ACCOUNTS=off`, since it confirms an address for an existing account, but it cannot be used to mail arbitrary addresses at volume: the per-IP start limit, the per-mailbox limit, and a per-account limit (`AUTH_EMAIL_PER_HOUR` changes an hour) all apply. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
 
 ### First Administrator
 
@@ -940,7 +946,7 @@ tokio::spawn(delivery.send()); // looks the address up, stores the challenge, ca
 let signed_in = email.verify_code(&address, &code, &client).await?; // or verify_token(&token, &client)
 ```
 
-`auth.service().purge()` also deletes old challenges.
+`auth.service().purge()` also deletes old challenges (and, with OpenID Connect sign-in, the records of exchanged ID tokens).
 
 ### Test Without a Mail Server
 
@@ -960,7 +966,7 @@ With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.port
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
-- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
+- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
