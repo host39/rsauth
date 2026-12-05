@@ -32,10 +32,10 @@ impl FakeMailer {
         self.sent().into_iter().rev().find(|mail| mail.to() == to)
     }
 
-    /// The token of a message's link (the `token` query parameter).
+    /// The token of a message's link (the `token` fragment parameter).
     pub fn token(mail: &Mail) -> Option<String> {
         let link = mail.link()?;
-        let (_, query) = link.split_once('?')?;
+        let (_, query) = link.split_once('#')?;
         query
             .split('&')
             .find_map(|pair| pair.strip_prefix("token="))

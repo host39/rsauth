@@ -91,7 +91,8 @@ pub struct EmailConfig {
 impl EmailConfig {
     /// Starts from the defaults with the application page the link opens (`link_url`, for
     /// example `https://app.example/auth/email`). The page shows a button that POSTs the token
-    /// to `/auth/email/verify`; RsAuth appends `token=<token>` as a query parameter.
+    /// to `/auth/email/verify`; RsAuth appends `#token=<token>` as a fragment, so the token never
+    /// reaches server, proxy, or CDN logs and is not sent in `Referer`.
     pub fn builder(link_url: impl Into<String>) -> EmailBuilder {
         EmailBuilder {
             config: Self {
@@ -111,14 +112,9 @@ impl EmailConfig {
         &self.link_url
     }
 
-    /// The link for `token`: the page with `token=<token>` appended as a query parameter.
+    /// The link for `token`: the page with `#token=<token>` appended as a fragment.
     pub fn link(&self, token: &str) -> String {
-        let separator = if self.link_url.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        format!("{}{separator}token={token}", self.link_url)
+        format!("{}#token={token}", self.link_url)
     }
 
     /// The product name the mail mentions (`AUTH_EMAIL_PRODUCT_NAME`); `None` (the default)
@@ -289,20 +285,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_links_with_a_token_parameter() {
+    fn builds_links_with_a_token_fragment() {
         let config = EmailConfig::builder("https://app.example/auth/email")
             .build()
             .expect("valid");
         assert_eq!(
             config.link("abc"),
-            "https://app.example/auth/email?token=abc"
+            "https://app.example/auth/email#token=abc"
         );
         let config = EmailConfig::builder("https://app.example/auth?step=email")
             .build()
             .expect("valid");
         assert_eq!(
             config.link("abc"),
-            "https://app.example/auth?step=email&token=abc"
+            "https://app.example/auth?step=email#token=abc"
         );
     }
 

@@ -127,7 +127,7 @@ async fn the_link_signs_in_and_burns_the_code() {
     let mail = last(&fakes, JANE);
     assert!(
         mail.link()
-            .is_some_and(|link| link.starts_with("https://app.example/auth/email?token="))
+            .is_some_and(|link| link.starts_with("https://app.example/auth/email#token="))
     );
     let signed = email
         .verify_token(&token(&mail), &client())

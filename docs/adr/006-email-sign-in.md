@@ -36,11 +36,11 @@ The forces besides those:
 ### Sending Mail
 
 - A `Mailer` port in the core, which the application implements with whatever it uses (SMTP with `lettre`, a provider's API, a queue): `async fn send(&self, mail: &Mail) -> AuthResult<()>`. `Mail` holds the recipient, subject, plain text, and HTML, and also the code and link on their own for applications that render their own template. RsAuth never sends mail itself and adds no mail or HTTP crate.
-- The text is generic: no application names. It names the product only when `AUTH_EMAIL_PRODUCT_NAME` is set, and the link goes to `AUTH_EMAIL_LINK_URL` with `token=<token>` appended as a query parameter.
+- The text is generic: no application names. It names the product only when `AUTH_EMAIL_PRODUCT_NAME` is set, and the link goes to `AUTH_EMAIL_LINK_URL` with `#token=<token>` appended as a fragment: browsers never send fragments to servers, so the token stays out of access, proxy, and CDN logs and out of `Referer`.
 
 ### The Link and Mail Scanners
 
-- RsAuth serves no HTML. The link points at a page of the application (for example `https://app.example/auth/email?token=...`). The page shows a button ("Continue signing in"), and only pressing it POSTs the token to `/auth/email/verify`. A scanner that fetches the link gets a page and consumes nothing; the token is redeemed only by `POST`, never by `GET`. The page should not POST on load (scanners that run scripts would), should send `Referrer-Policy: no-referrer`, and should drop the token from the address bar (`history.replaceState`).
+- RsAuth serves no HTML. The link points at a page of the application (for example `https://app.example/auth/email#token=...`). The page shows a button ("Continue signing in"), and only pressing it POSTs the token to `/auth/email/verify`. A scanner that fetches the link gets a page and consumes nothing; the token is redeemed only by `POST`, never by `GET`. The page should not POST on load (scanners that run scripts would), should send `Referrer-Policy: no-referrer`, and should read the token from `location.hash` and drop it from the address bar (`history.replaceState`).
 - **Cross-device behaviour.** The code signs in the device it is typed on, usually the one that asked, wherever the mail was read. The link signs in the device that opens it. Opening the link elsewhere consumes the challenge, so the code then fails on the first device; the person types the code instead of clicking when they want the first device signed in. Approving a waiting device from the link (a polling flow) is left for later.
 
 ### Enumeration Resistance

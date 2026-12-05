@@ -157,17 +157,17 @@ mod tests {
         assert_eq!(mail.code(), "ABCD-EFGH");
         assert_eq!(
             mail.link(),
-            Some("https://app.example/auth/email?token=tok")
+            Some("https://app.example/auth/email#token=tok")
         );
         assert!(mail.text().contains("ABCD-EFGH"));
         assert!(
             mail.text()
-                .contains("https://app.example/auth/email?token=tok")
+                .contains("https://app.example/auth/email#token=tok")
         );
         assert!(mail.text().contains("15 minutes"));
         assert!(
             mail.html()
-                .contains("href=\"https://app.example/auth/email?token=tok\"")
+                .contains("href=\"https://app.example/auth/email#token=tok\"")
         );
         let debug = format!("{mail:?}");
         assert!(!debug.contains("ABCD") && !debug.contains("tok") && !debug.contains("jane@"));
@@ -183,7 +183,7 @@ mod tests {
         let mail = compose(&config, email(), Purpose::SignIn, "ABCDEFGH", Some(link));
         assert_eq!(mail.subject(), "Your sign-in code for A <b> & \"c\"");
         assert!(mail.html().contains("A &lt;b&gt; &amp; &quot;c&quot;"));
-        assert!(mail.html().contains("?a=1&amp;token=tok"));
+        assert!(mail.html().contains("?a=1#token=tok"));
         assert!(!mail.html().contains("<b>"));
     }
 

@@ -875,7 +875,7 @@ Never log `Mail` bodies, codes, or links in production: whoever reads them can s
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `token=<token>` as a query parameter (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
+| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
 | `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
 | `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`: only addresses of existing accounts get mail; `pending`: the first sign-in creates an account that waits for approval; `open`: it creates an active account |
 | `AUTH_EMAIL_TTL_MINUTES` | `15` | How long a code and its link work (1 to 60) |

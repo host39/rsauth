@@ -487,7 +487,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_OIDC_CLOCK_SKEW_SECS` | `60` | Allowed clock difference, 0 to 600 |
 | `AUTH_OIDC_KEYS_URL` | empty | A `jwks_uri` on another origin than the issuer to trust; the discovery document must name exactly it |
 | `AUTH_OIDC_NEW_ACCOUNTS` | `pending` | `pending` or `active`: what a first OpenID Connect sign-in creates |
-| `AUTH_EMAIL_LINK_URL` | required for `email` | The application's page the link opens; `token=<token>` is appended (`https`, or `http` to the loopback host; no fragment or user info) |
+| `AUTH_EMAIL_LINK_URL` | required for `email` | The application's page the link opens; `#token=<token>` is appended as a fragment (`https`, or `http` to the loopback host; no fragment or user info) |
 | `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the mails' subject and text |
 | `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`, `pending`, or `open`: what an email sign-in of an address without an account does |
 | `AUTH_EMAIL_TTL_MINUTES` | `15` | Lifetime of a code and its link, 1 to 60 |
