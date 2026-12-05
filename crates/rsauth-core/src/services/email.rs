@@ -379,12 +379,12 @@ struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
-                (taken < MAX_DELIVERIES).then_some(taken + 1)
-            })
-            .ok()
-            .map(|_| Self(count.clone()))
+        // `fetch_add` then undo keeps to APIs stable on every supported toolchain.
+        if count.fetch_add(1, Ordering::AcqRel) >= MAX_DELIVERIES {
+            count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(count.clone()))
     }
 }
 
