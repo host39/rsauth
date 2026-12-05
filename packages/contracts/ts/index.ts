@@ -16,6 +16,11 @@
 import { z } from "zod";
 import type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
 import type { CreateUserRequest } from "#generated/CreateUserRequest";
+import type { EmailConfirmRequest } from "#generated/EmailConfirmRequest";
+import type { EmailSetupRequest } from "#generated/EmailSetupRequest";
+import type { EmailStartRequest } from "#generated/EmailStartRequest";
+import type { EmailStartResponse } from "#generated/EmailStartResponse";
+import type { EmailVerifyRequest } from "#generated/EmailVerifyRequest";
 import type { ErrorResponse } from "#generated/ErrorResponse";
 import type { ListUsersQuery } from "#generated/ListUsersQuery";
 import type { LoginRequest } from "#generated/LoginRequest";
@@ -36,6 +41,11 @@ import type { UserRole } from "#generated/UserRole";
 export type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
 export type { CreateUserRequest } from "#generated/CreateUserRequest";
 export type { DetailsResponse } from "#generated/DetailsResponse";
+export type { EmailConfirmRequest } from "#generated/EmailConfirmRequest";
+export type { EmailSetupRequest } from "#generated/EmailSetupRequest";
+export type { EmailStartRequest } from "#generated/EmailStartRequest";
+export type { EmailStartResponse } from "#generated/EmailStartResponse";
+export type { EmailVerifyRequest } from "#generated/EmailVerifyRequest";
 export type { ErrorResponse } from "#generated/ErrorResponse";
 export type { ListResponse } from "#generated/ListResponse";
 export type { ListUsersQuery } from "#generated/ListUsersQuery";
@@ -78,6 +88,11 @@ export const authRoutes = {
   microsoftSetup: "/auth/microsoft/setup",
   oidcSession: "/auth/oidc/session",
   oidcSetup: "/auth/oidc/setup",
+  emailStart: "/auth/email/start",
+  emailVerify: "/auth/email/verify",
+  emailChange: "/auth/email/change",
+  emailConfirm: "/auth/email/confirm",
+  emailSetup: "/auth/email/setup",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -96,6 +111,8 @@ export const AUTH_ERROR_CODES = [
   "ACCOUNT_LOCKED",
   "ACCOUNT_PENDING",
   "METHOD_DISABLED",
+  "INVALID_CODE",
+  "EMAIL_TAKEN",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -116,6 +133,7 @@ export const SIGN_IN_METHODS = [
   "password",
   "microsoft",
   "oidc",
+  "email",
 ] as const satisfies readonly SignInMethod[];
 
 /** Position in {@link USER_ROLES} (0 is the highest), or -1 for a value that is not a known role. */
@@ -224,6 +242,8 @@ export const userResponseSchema = z.object({
   /** Waits for approval; an older server has no pending accounts. */
   pending: z.boolean().default(false),
   lockedUntil: timestamp.optional(),
+  /** The verified email address, which email sign-in accepts. */
+  email: z.string().optional(),
   createdAt: timestamp,
   updatedAt: timestamp,
 }) satisfies z.ZodType<UserResponse>;
@@ -264,6 +284,50 @@ export const oidcSessionRequestSchema = z.object({
 export const oidcSetupRequestSchema = z.object({
   setupToken: z.string().min(1),
 }) satisfies z.ZodType<OidcSetupRequest>;
+
+/** An email address as the server accepts it: ASCII, at most 254 characters. */
+const emailAddress = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[\x21-\x7e]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/, "Enter a valid email address.");
+
+/** `POST /auth/email/start` and `POST /auth/email/change`: the address to mail a code to. */
+export const emailStartRequestSchema = z.object({
+  email: emailAddress,
+}) satisfies z.ZodType<EmailStartRequest>;
+
+/** The `202` answer of a start: the same for every address. */
+export const emailStartResponseSchema = z.object({
+  expiresInSecs: z.number().int().nonnegative(),
+}) satisfies z.ZodType<EmailStartResponse>;
+
+/**
+ * `POST /auth/email/verify`: the address and the mailed code, or the token of the link (never
+ * both). The link's page reads `token` from its query and POSTs it when the person presses a
+ * button, never on load.
+ */
+export const emailVerifyRequestSchema = z.union([
+  z.object({
+    email: emailAddress,
+    code: z.string().min(1).max(32),
+    token: z.undefined().optional(),
+  }),
+  z.object({
+    email: z.undefined().optional(),
+    code: z.undefined().optional(),
+    token: z.string().min(1).max(128),
+  }),
+]) satisfies z.ZodType<EmailVerifyRequest>;
+
+/** `POST /auth/email/confirm`: the code mailed to the caller's new address. */
+export const emailConfirmRequestSchema = z.object({
+  code: z.string().min(1).max(32),
+}) satisfies z.ZodType<EmailConfirmRequest>;
+
+export const emailSetupRequestSchema = z.object({
+  setupToken: z.string().min(1),
+}) satisfies z.ZodType<EmailSetupRequest>;
 
 export const registerRequestSchema = z.object({
   username,
@@ -325,13 +389,16 @@ export const updateUserRequestSchema = z.object({
 
 /** `GET /auth/setup` */
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
-/** `POST /auth/register`, `POST /auth/login`, and `POST /auth/oidc/session` */
+/** `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, and `POST /auth/email/verify` */
 export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
 /**
  * `GET` and `PATCH /auth/me`, `GET`, `POST`, and `PATCH /admin/users[/{id}]`,
- * `POST /admin/users/{id}/approve`, `POST /auth/microsoft/setup`, and `POST /auth/oidc/setup`
+ * `POST /admin/users/{id}/approve`, `POST /auth/microsoft/setup`, `POST /auth/oidc/setup`,
+ * `POST /auth/email/setup`, and `POST /auth/email/confirm`
  */
 export const userBodySchema = detailsResponseSchema(userResponseSchema);
+/** `POST /auth/email/start` and `POST /auth/email/change` (`202`) */
+export const emailStartBodySchema = detailsResponseSchema(emailStartResponseSchema);
 /** `GET /auth/sessions` */
 export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
 /** `GET /admin/users` */

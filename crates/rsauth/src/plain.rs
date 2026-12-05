@@ -153,3 +153,76 @@ async fn exchanges_an_oidc_id_token_without_a_framework() {
         ));
     }
 }
+
+/// Email sign-in without a framework: start, answer, deliver, then redeem the mailed code for
+/// a session. The builder refuses the method without a mailer.
+#[tokio::test]
+async fn signs_in_by_email_without_a_framework() {
+    use std::sync::Arc;
+
+    use crate::ports::Ports;
+    use crate::{AuthMethod, BuildError, EmailAccounts, EmailConfig};
+    use rsauth_core::testing::FakeMailer;
+
+    let config = || {
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Email])
+            .email(
+                EmailConfig::builder("https://app.example/auth/email")
+                    .new_accounts(EmailAccounts::Open)
+                    .build()
+                    .expect("valid"),
+            )
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config")
+    };
+    let fakes = Fakes::new();
+    let bare = || {
+        Ports::new(
+            fakes.store.clone(),
+            fakes.store.clone(),
+            fakes.hasher.clone(),
+            fakes.tokens.clone(),
+            fakes.clock.clone(),
+        )
+        .emails(fakes.store.clone())
+    };
+    let built = RsAuth::builder()
+        .ports(bare())
+        .config(config())
+        .build()
+        .await;
+    assert!(matches!(
+        built.err(),
+        Some(BuildError::MethodUnavailable {
+            method: "email",
+            ..
+        })
+    ));
+    let mailer = Arc::new(FakeMailer::new());
+    let auth = RsAuth::builder()
+        .ports(bare())
+        .mailer(mailer.clone())
+        .config(config())
+        .build()
+        .await
+        .expect("built");
+    let email = auth.email().expect("email sign-in");
+    let client = ClientInfo::new(Some(ip("203.0.113.9")), "example-agent/1.0");
+    let delivery = email.start("jane@example.com", &client).expect("started");
+    // Answer the client here, then deliver (in a server: `tokio::spawn(delivery.send())`).
+    delivery.send().await.expect("delivered");
+    let mail = mailer.last("jane@example.com").expect("mailed");
+    let signed = email
+        .verify_code("jane@example.com", mail.code(), &client)
+        .await
+        .expect("signed in");
+    let header = format!("Bearer {}", signed.token.expose());
+    let principal = auth
+        .service()
+        .verify(bearer(&header).expect("bearer"))
+        .await
+        .expect("session");
+    assert_eq!(principal.method, AuthMethod::Email);
+}

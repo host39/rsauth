@@ -8,6 +8,8 @@ import {
   AUTH_ERROR_CODES,
   authRoutes,
   createUserRequestSchema,
+  emailStartRequestSchema,
+  emailVerifyRequestSchema,
   errorResponseSchema,
   hasRole,
   microsoftSetupRequestSchema,
@@ -281,4 +283,17 @@ test("the OpenID Connect session request needs a token and a nonce", () => {
   assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "a.b.c", nonce: "" }).success, false);
   assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "", nonce: "n" }).success, false);
   assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "a.b.c", nonce: "n" }).success, true);
+});
+
+test("email sign-in takes a code with its address or the token of a link", () => {
+  assert.equal(authRoutes.emailStart, "/auth/email/start");
+  assert.equal(authRoutes.emailVerify, "/auth/email/verify");
+  assert.ok(AUTH_ERROR_CODES.includes("INVALID_CODE"));
+  assert.equal(emailStartRequestSchema.safeParse({ email: "not an address" }).success, false);
+  assert.equal(emailStartRequestSchema.safeParse({ email: "jane@example.com" }).success, true);
+  const code = { email: "jane@example.com", code: "ABCD-EFGH" };
+  assert.equal(emailVerifyRequestSchema.safeParse(code).success, true);
+  assert.equal(emailVerifyRequestSchema.safeParse({ token: "a-token" }).success, true);
+  assert.equal(emailVerifyRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
+  assert.equal(emailVerifyRequestSchema.safeParse({}).success, false);
 });

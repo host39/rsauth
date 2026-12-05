@@ -7,8 +7,9 @@
 //!
 //! The library is functions first: [`AuthService`] (`auth.service()`), the services of the enabled
 //! sign-in methods ([`PasswordService`] at `auth.password()`, [`MicrosoftService`] at
-//! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`), the sessions of password and OpenID
-//! Connect sign-in ([`SessionService`] at `auth.sessions()`), and [`AdminService`]
+//! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`, [`EmailService`] at `auth.email()`),
+//! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
+//! `auth.sessions()`), and [`AdminService`]
 //! (`auth.admin()`) hold every operation, and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
@@ -85,8 +86,9 @@
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
 //!
-//! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`, and
-//! `oidc`).
+//! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
+//! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
+//! ([`RsAuthBuilder::mailer`]); RsAuth sends no mail itself.
 //! A method that is not enabled gets no service, no routes, and no token checks: its code never
 //! runs.
 //!
@@ -97,11 +99,12 @@ mod builder;
 pub use crate::builder::{BuildError, RsAuth, RsAuthBuilder};
 pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, DisplayName, IpRange, Lockout, MicrosoftBuilder,
+    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
+    EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
     MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
     OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
-    RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken, SetupStatus,
-    SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+    Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
+    SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
 
 #[cfg(feature = "axum")]
@@ -121,11 +124,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "contracts")]
 pub mod contracts {
     pub use rsauth_contracts::{
-        ChangePasswordRequest, CreateUserRequest, DetailsResponse, ErrorResponse, ListResponse,
-        ListUsersQuery, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
-        OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse,
-        SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest, UpdateUserRequest,
-        UserResponse, UserRole,
+        ChangePasswordRequest, CreateUserRequest, DetailsResponse, EmailConfirmRequest,
+        EmailSetupRequest, EmailStartRequest, EmailStartResponse, EmailVerifyRequest,
+        ErrorResponse, ListResponse, ListUsersQuery, LoginRequest, MicrosoftSetupRequest,
+        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, RegisterRequest,
+        SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
+        UpdateUserRequest, UserResponse, UserRole,
     };
 }
 
@@ -133,7 +137,8 @@ pub mod contracts {
 /// from [`testing`]. The default crypto adapters are here too, to combine with custom storage.
 pub mod ports {
     pub use rsauth_core::{
-        Clock, Identity, IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
+        Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
+        IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
         PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, Reservation,
         SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch, UserRepository,
     };
@@ -147,8 +152,8 @@ pub mod ports {
 #[cfg(feature = "testing")]
 pub mod testing {
     pub use rsauth_core::testing::{
-        FAKE_ISSUER, FAKE_TENANT, FakeClock, FakeHasher, FakeTokens, FakeVerifier, Fakes,
-        MemoryStore,
+        FAKE_ISSUER, FAKE_TENANT, FakeClock, FakeHasher, FakeMailer, FakeTokens, FakeVerifier,
+        Fakes, MemoryStore,
     };
 }
 

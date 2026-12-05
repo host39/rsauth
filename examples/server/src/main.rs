@@ -10,6 +10,9 @@
 //!    document served at `/api/openapi.json`. With `AUTH_METHODS=oidc` and the `AUTH_OIDC_*`
 //!    variables, the web app exchanges the ID token it got from the provider at
 //!    `POST /api/auth/oidc/session` and then uses the session token like any other.
+//!    With `AUTH_METHODS=email` and `AUTH_EMAIL_LINK_URL`, people sign in with a code or link
+//!    mailed to them; this example's mailer (`LogMailer`, development only) writes the mail to
+//!    the log instead of sending it.
 //! 5. Serves with `ConnectInfo`, so per-IP limits see the client address.
 //!
 //! `EXAMPLE_ADDR` sets the listen address (default `127.0.0.1:3100`).
@@ -18,10 +21,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+mod mailer;
+
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use rsauth::{AuthConfig, AuthUser, RsAuth};
+
+use crate::mailer::LogMailer;
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -55,6 +62,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth = RsAuth::builder()
         .pool(pool.clone())
         .config(config)
+        // Development only: replace with a mailer that sends (SMTP, a mail provider's API).
+        .mailer(Arc::new(LogMailer))
         .build()
         .await?;
 
@@ -336,6 +345,65 @@ mod tests {
         let (status, body) = send(&router, welcome).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({ "username": "jane", "pending": true }));
+    }
+
+    #[tokio::test]
+    async fn email_sign_in_redeems_the_mailed_code() {
+        use rsauth::{EmailAccounts, EmailConfig};
+
+        let fakes = Fakes::new();
+        let config = AuthConfig::builder()
+            .methods(vec![AuthMethod::Email])
+            .email(
+                EmailConfig::builder("http://localhost:4000/auth/email")
+                    .new_accounts(EmailAccounts::Open)
+                    .build()
+                    .expect("valid"),
+            )
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config");
+        // The fakes' mailer keeps the mail for the test; the server itself uses `LogMailer`.
+        let auth = RsAuth::builder()
+            .ports(fakes.ports())
+            .config(config)
+            .build()
+            .await
+            .expect("built");
+        let router = app(&auth);
+        let start = Request::post("/api/auth/email/start")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "email": "jane@example.com" }).to_string(),
+            ))
+            .expect("valid request");
+        let (status, _) = send(&router, start).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let mut mail = None;
+        for _ in 0..1000 {
+            mail = fakes.mailer.last("jane@example.com");
+            if mail.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let mail = mail.expect("mailed after the answer");
+        let verify = Request::post("/api/auth/email/verify")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "email": "jane@example.com", "code": mail.code() }).to_string(),
+            ))
+            .expect("valid request");
+        let (status, body) = send(&router, verify).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let token = body["data"]["token"].as_str().expect("session token");
+        let widgets = Request::get("/api/widgets")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("valid request");
+        let (status, body) = send(&router, widgets).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["owner"], "jane");
     }
 
     #[tokio::test]

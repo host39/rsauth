@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Implements `rsauth::Mailer` (the development-only `LogMailer`).
+async-trait = { workspace = true }
 axum = { workspace = true }
 # `oidc` shows OpenID Connect sign-in; it runs only when `AUTH_METHODS` lists it.
 rsauth = { workspace = true, features = ["axum", "oidc", "postgres"] }

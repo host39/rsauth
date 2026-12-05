@@ -133,7 +133,10 @@ mod tests {
             token: None,
         };
         let debug = format!("{request:?}");
-        assert!(!debug.contains("jane") && !debug.contains("ABCD"), "{debug}");
+        assert!(
+            !debug.contains("jane") && !debug.contains("ABCD"),
+            "{debug}"
+        );
         let start = EmailStartRequest {
             email: "jane@example.com".to_owned(),
         };

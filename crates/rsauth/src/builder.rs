@@ -6,8 +6,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use rsauth_core::{
-    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, MicrosoftService, OidcService,
-    PasswordService, Ports, RateLimiter, SessionService,
+    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer,
+    MicrosoftService, OidcService, PasswordService, Ports, RateLimiter, SessionService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -33,7 +33,8 @@ pub enum BuildError {
     SchemaChanged { changed: Vec<i64> },
 
     /// The configuration enables a sign-in method this build cannot serve: `microsoft` or
-    /// `oidc` without its feature, or custom ports without the identity storage it needs.
+    /// `oidc` without its feature, custom ports without the identity storage it needs, or
+    /// `email` without a mailer.
     #[error("The {method} sign-in method is enabled but {missing}")]
     MethodUnavailable {
         method: &'static str,
@@ -98,8 +99,14 @@ impl RsAuth {
         self.auth.oidc()
     }
 
-    /// The sessions of password and OpenID Connect sign-in (the caller's list, sign-out,
-    /// revocation), while either is enabled.
+    /// Email sign-in (a code and a link mailed to the address, first-run setup, adding an
+    /// address), while `email` is enabled.
+    pub fn email(&self) -> Option<&Arc<EmailService>> {
+        self.auth.email()
+    }
+
+    /// The sessions of password, OpenID Connect, and email sign-in (the caller's list, sign-out,
+    /// revocation), while any of them is enabled.
     pub fn sessions(&self) -> Option<&Arc<SessionService>> {
         self.auth.session_service()
     }
@@ -169,6 +176,7 @@ pub struct RsAuthBuilder {
     storage: Storage,
     config: Option<AuthConfig>,
     allow_newer_schema: bool,
+    mailer: Option<Arc<dyn Mailer>>,
     #[cfg(feature = "microsoft")]
     microsoft_keys: Option<Arc<dyn rsauth_microsoft::KeySource>>,
     #[cfg(feature = "testing")]
@@ -213,6 +221,15 @@ impl RsAuthBuilder {
     #[must_use]
     pub fn allow_newer_schema(mut self, allow: bool) -> Self {
         self.allow_newer_schema = allow;
+        self
+    }
+
+    /// How email sign-in sends its mail: the application's [`Mailer`] (SMTP, a mail provider's
+    /// API, a queue). Required while `email` is enabled; unused otherwise. RsAuth never sends
+    /// mail itself.
+    #[must_use]
+    pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.mailer = Some(mailer);
         self
     }
 
@@ -288,6 +305,10 @@ impl RsAuthBuilder {
             Some(verifier) if config.enabled(AuthMethod::Oidc) => ports.oidc(verifier),
             _ => ports,
         };
+        let ports = match self.mailer {
+            Some(mailer) if config.enabled(AuthMethod::Email) => ports.mailer(mailer),
+            _ => ports,
+        };
         #[cfg(feature = "microsoft")]
         let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
         #[cfg(feature = "oidc")]
@@ -303,6 +324,20 @@ impl RsAuthBuilder {
                 return Err(BuildError::MethodUnavailable {
                     method: AuthMethod::Oidc.as_str(),
                     missing: "the ports have no identity storage (Ports::identities)",
+                });
+            }
+        }
+        if config.enabled(AuthMethod::Email) {
+            if ports.mailer.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Email.as_str(),
+                    missing: "no mailer is set (RsAuthBuilder::mailer)",
+                });
+            }
+            if ports.emails.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Email.as_str(),
+                    missing: "the ports have no email storage (Ports::emails)",
                 });
             }
         }
@@ -344,6 +379,7 @@ impl fmt::Debug for RsAuthBuilder {
             .field("storage", &storage)
             .field("config", &self.config)
             .field("allow_newer_schema", &self.allow_newer_schema)
+            .field("mailer", &self.mailer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -374,7 +410,7 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 }
 
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
-/// Microsoft or OpenID Connect sign-in is enabled.
+/// Microsoft or OpenID Connect sign-in is enabled, and email storage while email sign-in is.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -384,6 +420,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
         Arc::new(rsauth_crypto::RandomTokens),
         Arc::new(rsauth_core::SystemClock),
     );
+    let ports = if config.enabled(AuthMethod::Email) {
+        ports.emails(Arc::new(rsauth_postgres::SqlxEmailRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
     if config.enabled(AuthMethod::Microsoft) || config.enabled(AuthMethod::Oidc) {
         ports.identities(Arc::new(rsauth_postgres::SqlxIdentityRepository::new(pool)))
     } else {
