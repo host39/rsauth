@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-RsAuth: a reusable authentication and authorization library for Rust applications on sqlx and Postgres. It is functions first: applications add the `rsauth` crate, run its migrations, and call its services and request helpers from any HTTP framework (or none); axum applications can turn on the opt-in `axum` feature to mount its router and guard. Sign-in methods (`password`, `microsoft`) are chosen at startup with `AUTH_METHODS`; each has its own service, built only while enabled. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior, and [ADR-004](./docs/adr/004-functions-first.md) for why axum is opt-in.
+RsAuth: a reusable authentication and authorization library for Rust applications on sqlx and Postgres. It is functions first: applications add the `rsauth` crate, run its migrations, and call its services and request helpers from any HTTP framework (or none); axum applications can turn on the opt-in `axum` feature to mount its router and guard. Sign-in methods (`password`, `microsoft`, `oidc`) are chosen at startup with `AUTH_METHODS`; each has its own service, built only while enabled. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior, and [ADR-004](./docs/adr/004-functions-first.md) for why axum is opt-in.
 
 ## Commands
 
@@ -34,13 +34,14 @@ Run `make check` before considering work done. If a check needs infrastructure t
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService` for what every method shares, `PasswordService`, `MicrosoftService`, `AdminService`, `LoginGuard`, `RateLimiter`), `AuthError` (with `status` and `public_message`), framework-free request helpers (`bearer`, `client_ip`); in-memory fakes under the `testing` feature |
+| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService` for what every method shares, `SessionService` for the sessions of password and OpenID Connect sign-in, `PasswordService`, `MicrosoftService`, `OidcService`, `AdminService`, `LoginGuard`, `RateLimiter`), `AuthError` (with `status` and `public_message`), framework-free request helpers (`bearer`, `client_ip`); in-memory fakes under the `testing` feature |
 | `crates/rsauth-crypto` | Argon2id `PasswordHasher` and session `TokenIssuer` (implements core ports) |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier (implements the core `IdentityVerifier` port) and the HTTPS fetch of the tenant's signing keys (hyper, rustls on ring) |
+| `crates/rsauth-oidc` | OpenID Connect ID token verifier (implements the core `IdentityVerifier` port) and the HTTPS fetch of the provider's discovery document and keys (hyper, rustls on ring) |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema, tracked in `auth._sqlx_migrations` |
 | `crates/rsauth-contracts` | Request and response DTOs (serde + utoipa; `ts-rs` under the `ts` feature) |
 | `crates/rsauth-axum` | Opt-in axum adapter: router (`OpenApiRouter<S>` with its own state), guard layer, `AuthUser` extractors, `ConnectInfo` client info, `HttpError` responses; route tests in `tests/routes` |
-| `crates/rsauth` | Facade: `RsAuth::builder()` (the composition root, with the startup schema check), `migrate`, curated re-exports; features `postgres` (default), `axum` and `microsoft` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts`; `examples/upgrade.rs` is the upgrade harness of CI, not an integration example |
+| `crates/rsauth` | Facade: `RsAuth::builder()` (the composition root, with the startup schema check), `migrate`, curated re-exports; features `postgres` (default), `axum`, `microsoft`, and `oidc` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts`; `examples/upgrade.rs` is the upgrade harness of CI, not an integration example |
 | `packages/contracts` | npm package `@rsauth/contracts`: generated TS types + Zod schemas |
 | `examples/server` | Minimal axum application that uses the facade (docs and smoke tests) |
 | `docs` | Design spec, integration guide, ADRs |
@@ -48,7 +49,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 ## Non-Negotiables
 
 - **Generic by design.** Code, docs, examples, tests, table and column names, error codes, and configuration never mention a particular application. Application-specific data stays in the application, in its own tables that reference `auth.users (id)`. Examples use neutral names (`example`, `my-app`, `widgets`).
-- Domain rules live in `rsauth-core`. Adapters (`rsauth-crypto`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-axum`) implement ports or translate HTTP; no domain logic in repositories or handlers.
+- Domain rules live in `rsauth-core`. Adapters (`rsauth-crypto`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc`, `rsauth-axum`) implement ports or translate HTTP; no domain logic in repositories or handlers.
 - Sign-in methods stay isolated: a method that `AUTH_METHODS` does not enable gets no service object, no routes, and no token checks, and code shared by every method never calls into a method's service. Keep tests that seal a disabled method's ports passing (`crates/rsauth-core/src/services/auth/tests.rs`).
 - `rsauth-core` must not depend on `axum`, `http`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, or any other rsauth crate; the other crates follow the table in the design (`make boundaries`).
 - The `rsauth` facade is the only supported Rust surface and the composition root: it wires the adapters into the core services. Applications and `examples/server` use the facade, never the inner crates.
@@ -59,7 +60,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Versions: everything stays at its current version (`0.1.0`) until the owner asks for a new one; then follow the `version-bump` skill. Until `1.0.0` a breaking change does not bump the version by itself; from `1.0.0` on, versions follow semver.
 - Releases: record every change under "Unreleased" in `CHANGELOG.md`, with upgrade notes for anything an application must do. The upgrade harness (`crates/rsauth/examples/upgrade.rs`) is a contract between releases: its `check` must keep reading what older releases' `seed` wrote.
 - Never log passwords, tokens, or hashes. Log with `tracing` macros and `rsauth.*` dotted keys; no `println!` / `eprintln!` / `dbg!` (Clippy denies them). Library crates never install a subscriber.
-- Dependency versions match the RustInit template (`axum` 0.8.9, `sqlx` 0.9.1, `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48) so applications compile one copy of each crate. Crates enable only the features they use; the application picks the sqlx TLS backend. No `reqwest`: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys, with hyper and rustls (`make boundaries` keeps HTTP clients out of every other crate).
+- Dependency versions match the RustInit template (`axum` 0.8.9, `sqlx` 0.9.1, `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48) so applications compile one copy of each crate. Crates enable only the features they use; the application picks the sqlx TLS backend. No `reqwest`: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper and rustls (`make boundaries` keeps HTTP clients out of every other crate).
 - After changing a contract struct, run `make contracts` and update the Zod schema in `packages/contracts/ts/index.ts` (it must `satisfies` the generated type). Internal TypeScript imports use the `#generated/*` subpath import, never `./` or `../`.
 - Rust uses `crate::` paths (no `super::` outside test modules), barrels in `lib.rs` and `mod.rs`, and no glob imports outside tests.
 - No em-dashes in docs, code comments, or commit messages.
@@ -72,6 +73,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Functions first, axum opt-in, and the rename from RustAuth: [docs/adr/004-functions-first.md](./docs/adr/004-functions-first.md)
 - Brute-force protection and upgrade policy: [docs/adr/002-lockout-and-upgrades.md](./docs/adr/002-lockout-and-upgrades.md)
 - Sign-in methods and Microsoft sign-in: [docs/adr/003-sign-in-methods.md](./docs/adr/003-sign-in-methods.md)
+- OpenID Connect sign-in: [docs/adr/005-openid-connect.md](./docs/adr/005-openid-connect.md)
 - Release contents and upgrade notes: [CHANGELOG.md](./CHANGELOG.md)
 - Dependency boundaries: [boundaries.config.mjs](./boundaries.config.mjs)
 

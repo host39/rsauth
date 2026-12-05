@@ -1,6 +1,6 @@
 # RsAuth Design
 
-Status: draft v2 (2026-11-30). Working spec for `0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)), the rename, and functions first ([ADR-004](../adr/004-functions-first.md)).
+Status: draft v2 (2026-11-30). Working spec for `0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)), the rename, functions first ([ADR-004](../adr/004-functions-first.md)), and OpenID Connect sign-in ([ADR-005](../adr/005-openid-connect.md)).
 
 ## Goal
 
@@ -16,8 +16,9 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 
 ### Scope
 
-- Sign-in methods chosen at startup (`AUTH_METHODS`): `password`, `microsoft`, or both. A method that is off has no service, no routes, and no token checks. See [Sign-In Methods](#sign-in-methods).
+- Sign-in methods chosen at startup (`AUTH_METHODS`): any of `password`, `microsoft`, and `oidc`. A method that is off has no service, no routes, and no token checks. See [Sign-In Methods](#sign-in-methods).
 - Microsoft Entra ID sign-in: access tokens checked on every request against the tenant's signing keys; accounts linked by tenant and object id; the first sign-in creates a pending account that the application or an administrator approves.
+- OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the client runs the code flow with PKCE and exchanges the ID token once for an RsAuth session; accounts linked by issuer and subject, with the same pending accounts.
 - Username and password sign-in.
 - Opaque bearer session tokens stored as SHA-256 hashes (immediately revocable, no signing keys to manage).
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -34,8 +35,9 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 | --- | --- |
 | TOTP two-factor | `auth.totp_factors` table; sessions already record `methods` and `assurance` |
 | Passkeys (WebAuthn) | `auth.passkeys` table; a `Credential` port per method |
-| Other identity providers (OIDC) | Another `IdentityVerifier` adapter and `Provider` value; `auth.identities` already links (provider, tenant, subject) to accounts |
-| Microsoft sign-in with RsAuth sessions | A route that exchanges a verified Microsoft token for a session (`methods` `{microsoft}`), for revocable sessions |
+| Several OpenID Connect providers at once | A list of `OidcConfig`s keyed by issuer; `auth.identities` already keys by (provider, issuer, subject) |
+| Forward-auth headers from a trusted proxy | A method that reads `Remote-User` only from `AUTH_TRUSTED_PROXIES`; needs its own threat model ([ADR-005](../adr/005-openid-connect.md)) |
+| Microsoft sign-in with RsAuth sessions | A route that exchanges a verified Microsoft token for a session (`methods` `{microsoft}`) through `SessionService`, as OpenID Connect does |
 | Email and recovery | Optional `email` column with verification; recovery tokens table |
 | Fine-grained permissions | `Permission` values checked through `Policy`; roles map to permission sets |
 | JWT access tokens for other services | A token issuer port beside opaque sessions (the owner's GoAuth uses Ed25519 JWTs + JWKS) |
@@ -51,10 +53,11 @@ rsauth/
     rsauth-core/              domain: entities, value objects, ports, services, AuthError, request helpers
     rsauth-crypto/            Argon2id hasher, token issuer (implements core ports)
     rsauth-microsoft/         opt-in: Microsoft access token verifier + HTTPS fetch of the tenant's keys
+    rsauth-oidc/              opt-in: OpenID Connect ID token verifier + HTTPS fetch of discovery and keys
     rsauth-postgres/          sqlx repositories + migrations in schema `auth`
     rsauth-contracts/         DTOs (serde + utoipa; optional ts-rs under the `ts` feature)
     rsauth-axum/              opt-in: router, guard layer, extractors, HTTP error responses
-    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
+    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `oidc`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
   packages/contracts/         npm package `@rsauth/contracts`: generated TS types + Zod schemas
   examples/server/            minimal axum app using the facade (docs and smoke tests)
   docs/                       design, ADRs, integration guide
@@ -67,12 +70,13 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 | `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, any other rsauth crate |
 | `rsauth-crypto` | `axum`, `sqlx`, `rsauth-postgres`, `rsauth-axum` |
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
-| `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
+| `rsauth-oidc` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
+| `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft`, `rsauth-oidc` |
 | `rsauth-contracts` | `sqlx`, `axum`, `rsauth-postgres` |
-| `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft` (it talks to core services only) |
-| every library crate but `rsauth-microsoft` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
+| `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc` (it talks to core services only) |
+| every library crate but `rsauth-microsoft` and `rsauth-oidc` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
 
-Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys, with hyper, hyper-util, hyper-rustls, and rustls on ring (all already in the tree through axum and sqlx).
+Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper, hyper-util, hyper-rustls, and rustls on ring (all already in the tree through axum and sqlx).
 
 ## Domain Model (`rsauth-core`)
 
@@ -88,9 +92,9 @@ Versions match the RustInit template so applications get one copy of each crate:
 | `SessionToken` | 32 random bytes, base64url without padding; shown once; `Debug` redacted |
 | `TokenHash` | SHA-256 of the token string |
 | `ClientInfo` | client IP (after trusted-proxy resolution) and the first 256 characters of the user agent |
-| `AuthMethod` | `password`, `microsoft`; `totp`, `passkey` later. The enabled ones come from `AUTH_METHODS` |
-| `Provider` | Identity provider of a linked identity: `microsoft` |
-| `IdentityKey` | (provider, tenant, subject): for Microsoft the tenant id (`tid`) and object id (`oid`), never the email |
+| `AuthMethod` | `password`, `microsoft`, `oidc`; `totp`, `passkey` later. The enabled ones come from `AUTH_METHODS` |
+| `Provider` | Identity provider of a linked identity: `microsoft`, `oidc` |
+| `IdentityKey` | (provider, tenant, subject): for Microsoft the tenant id (`tid`) and object id (`oid`); for OpenID Connect the issuer URL and `sub`; never the email |
 | `Assurance` | `aal1` now; `aal2` once a second factor exists |
 
 ### Entities
@@ -175,8 +179,9 @@ trait SessionRepository {
     async fn delete_all(&self, user: UserId, except: Option<SessionId>) -> Result<u64>;
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64>;
 }
-// Microsoft sign-in only (optional fields of `Ports`, required while `microsoft` is enabled).
-trait IdentityVerifier { async fn verify(&self, token: &str, now) -> Result<Identity>; } // Unauthorized for any invalid token
+// Provider sign-in only (optional fields of `Ports`: `microsoft` and `oidc` verifiers, each required
+// while its method is enabled, and `identities` while either is).
+trait IdentityVerifier { async fn verify(&self, token: &str, now) -> Result<Identity>; } // Unauthorized for any invalid token; OpenID Connect identities carry the `nonce` claim
 trait IdentityRepository {
     async fn find(&self, key: &IdentityKey) -> Result<Option<User>>;
     /// One transaction under an advisory lock on the identity: a link that exists by then is
@@ -196,10 +201,12 @@ The rules the repositories apply inside their transactions are defined in core s
 
 | Service | Operations |
 | --- | --- |
-| `AuthService` | Holds the services of the enabled methods (`password()`, `microsoft()`) and what they share: `setup_status()` (needs setup, registration open, methods), `identify(bearer)` (a token with `.` goes to Microsoft sign-in, any other to the session lookup, each only while its method is on; pending accounts included) and `verify(bearer)` (the same, refusing pending accounts), `me`, `update_profile(display_name)`, `approve(id)` (the application's approval of a pending account), `user(id)` and `users(ids)` (account reads without a caller, for background work), `purge`. The 0.1 password operations remain as deprecated delegates |
-| `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)`, `logout(principal)`, `verify(token)` (hash, load session plus user, reject expired, disabled, or deleted; slide `last_used_at` at most hourly), `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `sessions`, `revoke(session_id)`, `revoke_others`, `purge` (deletes expired sessions and the failure records of unknown usernames that no longer count) |
+| `AuthService` | Holds the services of the enabled methods (`password()`, `microsoft()`, `oidc()`, and `session_service()` while `password` or `oidc` is on) and what they share: `setup_status()` (needs setup, registration open, methods), `identify(bearer)` (a token with `.` goes to Microsoft sign-in, any other to the session lookup, each only while its method is on; pending accounts included) and `verify(bearer)` (the same, refusing pending accounts), `me`, `update_profile(display_name)`, `approve(id)` (the application's approval of a pending account), `user(id)` and `users(ids)` (account reads without a caller, for background work), `purge`. The 0.1 password operations remain as deprecated delegates |
+| `SessionService` | Built while `password` or `oidc` is enabled; the sessions both methods issue: `verify(token)` (hash, load session plus user, reject expired, disabled, or deleted, and sessions established with a method that is now off; slide `last_used_at` at most hourly), `logout(principal)`, `list`, `revoke(session_id)`, `revoke_others`, `purge` (expired sessions) |
+| `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)`, `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `purge` (expired sessions and the failure records of unknown usernames that no longer count); `logout`, `verify`, `sessions`, `revoke`, and `revoke_others` delegate to `SessionService` |
 | `MicrosoftService` | Built only while `microsoft` is enabled: `verify(token)` (the verifier checks the token; the linked account is loaded, or created on the first sign-in; a disabled account is refused), `setup(principal, setup_token)` (first administrator) |
-| `AdminService` | `list`, `get`, `update` (role, disabled, display name, password reset; every change revokes that user's sessions), `approve`, `delete`, and while password sign-in is on `create` (temporary password, role) and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
+| `OidcService` | Built only while `oidc` is enabled: `sign_in(id_token, nonce, client)` (the verifier checks the ID token; its `nonce` must equal the one given; the linked account is loaded, or created on the first sign-in; a disabled account is refused; then a session with `methods` `{oidc}`), `setup(principal, setup_token)` (first administrator, for callers signed in with `oidc`), `config()` |
+| `AdminService` | `list`, `get`, `update` (role, disabled, display name, password reset; every change revokes that user's sessions while `password` or `oidc` is on), `approve`, `delete`, and while password sign-in is on `create` (temporary password, role) and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
 | `LoginGuard` | Brute-force protection; see [Brute-Force Protection](#brute-force-protection) |
 | `RateLimiter` | In-memory token buckets per client IP for the public routes |
 
@@ -208,20 +215,21 @@ Rules:
 - Unknown usernames verify against a fixed dummy hash and return the same "Invalid username or password." error, so timing and messages do not reveal accounts.
 - Disabled users cannot sign in and their sessions stop verifying immediately.
 - Sessions slide for `session_ttl` (30 days) up to `session_max` (90 days) from creation.
-- While no active administrator exists (approved and enabled), the first one needs the setup token (configured, or 32 random bytes generated at startup and logged once), with password registration or the Microsoft setup route. Comparison is constant-time. After that, registration follows `registration_open` and creates `user` accounts only. Pending accounts do not end setup.
+- While no active administrator exists (approved and enabled), the first one needs the setup token (configured, or 32 random bytes generated at startup and logged once), with password registration or the Microsoft or OpenID Connect setup route. Comparison is constant-time. After that, registration follows `registration_open` and creates `user` accounts only. Pending accounts do not end setup.
 
 ### Sign-In Methods
 
 `AUTH_METHODS` (default `password`) decides at startup which methods run; [ADR-003](../adr/003-sign-in-methods.md) records why.
 
-- **Isolation.** A method that is off has no service object (so no Argon2 dummy hash, no verifier, no key fetch), no routes (its paths answer like any unknown path), and no token checks: `AuthService::identify` refuses its kind of token before reading it. While password sign-in is off no session verifies (sessions verify again if it is turned back on within their lifetime), and administration neither hashes passwords nor touches sessions: create with a temporary password, reset, and unlock are not mounted or fail (`METHOD_DISABLED`, or validation on `password` for a reset). Core tests seal the ports of a disabled method and fail if any is called.
-- **Token kinds.** Session tokens are base64url without `.`; Microsoft access tokens are JSON Web Tokens (`header.payload.signature`). The guard reads up to 16 KiB.
+- **Isolation.** A method that is off has no service object (so no Argon2 dummy hash, no verifier, no key fetch), no routes (its paths answer like any unknown path), and no token checks: `AuthService::identify` refuses its kind of token before reading it. A session verifies only while every method it was established with is on (it verifies again if that method is turned back on within its lifetime), and while password sign-in is off administration neither hashes passwords nor touches sessions: create with a temporary password, reset, and unlock are not mounted or fail (`METHOD_DISABLED`, or validation on `password` for a reset). Core tests seal the ports of a disabled method and fail if any is called.
+- **Token kinds.** Session tokens are base64url without `.`; Microsoft access tokens are JSON Web Tokens (`header.payload.signature`). The guard reads up to 16 KiB. OpenID Connect ID tokens are never bearer tokens: they are exchanged once at `POST /auth/oidc/session`.
 - **Microsoft tokens** are checked on every request by `rsauth-microsoft`: RS256 only, a key from the tenant's key set by `kid` (keys fresh for a day, then answering while one refresh runs behind them; an unknown `kid` refreshes at most once per five minutes with one fetch for concurrent requests, in a task a cancelled request cannot abort; stored keys are used up to three days while refreshes fail), then `ver` `2.0`, `iss` `https://<host>/<tenant-id>/v2.0`, `tid`, `aud` (client id, `api://<client-id>`, extras), `azp` among `AUTH_MICROSOFT_CLIENTS` when that list is set, `exp` and `nbf` with 60 seconds of skew, `scp` containing the configured scope (app-only tokens fail), and a GUID `oid`. Claims are read only after the signature checks out. Any failure is `Unauthorized`, logged at debug level as `rsauth.microsoft.token-rejected` with a reason. Keys that cannot be fetched at all are an internal error (`rsauth.microsoft.keys.unavailable`).
-- **Accounts.** `auth.identities` links (provider, tenant, object id) to an account. The first token of a person without one creates an account with role `user`: the username from the email's local part (`jane.doe@...` becomes `jane_doe`, then `jane_doe_2` and so on, then random suffixes while taken) and the display name from `name`. It is pending unless `AUTH_MICROSOFT_NEW_ACCOUNTS=active`. Email and name never select an account.
-- **Pending accounts.** The guard answers them `403 ACCOUNT_PENDING`, except `GET /auth/me`, `POST /auth/logout`, the Microsoft setup route, and application routes behind `guard().admit_pending()` (`AuthUser::pending` tells). `guard().optional()` treats them, and disabled accounts, as anonymous. `AuthService::verify` refuses them too (`ACCOUNT_PENDING`); `AuthService::identify` returns them, for code that decides itself. The application approves with `AuthService::approve`; an administrator with `POST /admin/users/{id}/approve`. Approving an account that is not pending changes nothing. Pending administrators do not count as administrators.
-- **Delete versus disable.** Deleting a Microsoft-linked account removes its link, so the person's next token creates a new account (pending by default). To keep someone out, disable the account or remove them in Entra ID.
+- **OpenID Connect ID tokens** ([ADR-005](../adr/005-openid-connect.md)) are checked once, at the exchange, by `rsauth-oidc`. The verifier reads `<issuer>/.well-known/openid-configuration`, requires its `issuer` to equal the configured one exactly, and fetches the key set from its `jwks_uri` only on the issuer's origin (or the URL pinned in `AUTH_OIDC_KEYS_URL`), with the same caching, refresh, size, and timeout rules as Microsoft. The header's `alg` must be in `AUTH_OIDC_ALGORITHMS` (default `RS256`, `ES256`; `none` and `HS*` are refused at configuration and again at parsing), the key is the one `kid` names and must fit the algorithm, and claims are read only after the signature checks out: `iss` exactly, `aud` containing the client id, `azp` required with several audiences and equal to the client id when present, `exp`, `nbf`, and `iat` with `AUTH_OIDC_CLOCK_SKEW_SECS` (60), `iat` no older than `max_age` (ten minutes), `sub` of 1 to 255 characters. `OidcService` then compares the `nonce` claim with the nonce the client sent, in constant time. Any failure is `Unauthorized`, logged at debug level as `rsauth.oidc.token-rejected`; keys that cannot be fetched are `rsauth.oidc.keys.unavailable`. Only `https` issuers, or `http` to the loopback host.
+- **Accounts.** `auth.identities` links (provider, tenant, subject) to an account: (`microsoft`, tenant id, object id) or (`oidc`, issuer, `sub`). The first token of a person without one creates an account with role `user`: the username from `preferred_username` (OpenID Connect; its local part when it holds an `@`) or the email's local part (`jane.doe@...` becomes `jane_doe`, then `jane_doe_2` and so on, then random suffixes while taken) and the display name from `name`. It is pending unless `AUTH_MICROSOFT_NEW_ACCOUNTS=active` (or `AUTH_OIDC_NEW_ACCOUNTS=active`). Email and name never select an account.
+- **Pending accounts.** The guard answers them `403 ACCOUNT_PENDING`, except `GET /auth/me`, `POST /auth/logout`, the Microsoft and OpenID Connect setup routes, and application routes behind `guard().admit_pending()` (`AuthUser::pending` tells). `guard().optional()` treats them, and disabled accounts, as anonymous. `AuthService::verify` refuses them too (`ACCOUNT_PENDING`); `AuthService::identify` returns them, for code that decides itself. The application approves with `AuthService::approve`; an administrator with `POST /admin/users/{id}/approve`. Approving an account that is not pending changes nothing. Pending administrators do not count as administrators.
+- **Delete versus disable.** Deleting a provider-linked account removes its link, so the person's next sign-in creates a new account (pending by default). To keep someone out, disable the account or remove them at the provider. Removing someone at an OpenID Connect provider does not end their RsAuth sessions.
 - **Usernames** are first come, first served across methods: with open password registration, someone can take the username a Microsoft account would derive, which then gets a suffix. Accounts are never matched by username, so this cannot hand over an account, but administrators should not identify people by username alone.
-- **First administrator with Microsoft.** `POST /auth/microsoft/setup` with the setup token, while no active administrator exists, makes the caller an approved administrator (`IdentityRepository::claim`, under the same advisory lock as registration).
+- **First administrator with a provider.** `POST /auth/microsoft/setup` or `POST /auth/oidc/setup` with the setup token, while no active administrator exists, makes the caller an approved administrator (`IdentityRepository::claim`, under the same advisory lock as registration).
 
 ### Brute-Force Protection
 
@@ -266,7 +274,7 @@ What any HTTP framework needs from a request, as functions on plain strings and 
 
 - `bearer(authorization)` reads the token of an `Authorization` header value `Bearer <token>`: scheme in any letter case, at most 16 KiB, no whitespace inside; anything else is `None`. The caller passes the token to `AuthService::verify`, which rebuilds the `Principal` from the database.
 - `client_ip(peer, forwarded_for, trusted_proxies)` resolves the client address: the peer address of the connection, or, when the peer is a trusted proxy, the nearest `X-Forwarded-For` hop that is not one (see Client IP under [HTTP](#http-rsauth-axum)). The result feeds `ClientInfo::new` and `RateLimiter::check`.
-- The public operations (`setup_status`, `register`, `login`) are rate limited per client IP by `RateLimiter::check` (`auth.limiter()`), which the caller runs first; the axum adapter does this in a layer over the public routes.
+- The public operations (`setup_status`, `register`, `login`, `OidcService::sign_in`) are rate limited per client IP by `RateLimiter::check` (`auth.limiter()`), which the caller runs first; the axum adapter does this in a layer over the public routes.
 
 ## Storage (`rsauth-postgres`)
 
@@ -325,9 +333,9 @@ Links between identity provider accounts and `auth.users`, by the provider's sta
 | --- | --- | --- |
 | `created_at` | `timestamptz` | not null |
 | `user_id` | `uuid` | not null, references `auth.users` on delete cascade; index |
-| `provider` | `text` | `CHECK (provider IN ('microsoft'))`; primary key with `tenant` and `subject` |
-| `tenant` | `text` | Microsoft tenant id (`tid`) |
-| `subject` | `text` | Microsoft object id (`oid`) |
+| `provider` | `text` | `CHECK (provider IN ('microsoft','oidc'))`; primary key with `tenant` and `subject` |
+| `tenant` | `text` | Microsoft tenant id (`tid`), or the OpenID Connect issuer URL |
+| `subject` | `text` | Microsoft object id (`oid`), or the OpenID Connect `sub` |
 
 ### `auth.sessions`
 
@@ -342,7 +350,7 @@ Links between identity provider accounts and `auth.users`, by the provider's sta
 | `assurance` | `text` | not null, `CHECK (assurance IN ('aal1','aal2'))` |
 | `ip` | `inet` | null |
 | `user_agent` | `text` | not null, default `''` |
-| `methods` | `text[]` | not null; for example `{password}` |
+| `methods` | `text[]` | not null; for example `{password}` or `{oidc}` |
 
 ## HTTP (`rsauth-axum`)
 
@@ -382,7 +390,7 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods }` for first-run and sign-in screens |
+| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods, oidc? }` for first-run and sign-in screens; `oidc` is `{ name, issuer, clientId }` while `oidc` is on |
 | `GET /auth/me` | any | user, pending too | current user (`pending` tells) |
 | `PATCH /auth/me` | any | user | `displayName` |
 | `GET /admin/users` | any | administrator | paginated list |
@@ -392,14 +400,16 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `DELETE /admin/users/{id}` | any | administrator | `204` |
 | `POST /auth/register` | password | public | `username`, `password`, `displayName`, `setupToken` (while no active administrator exists); returns token, expiry, and user |
 | `POST /auth/login` | password | public | `username`, `password`; returns token, expiry, and user |
-| `POST /auth/logout` | password | user, pending too | revokes the current session; `204` (`403` for a caller without a session) |
+| `POST /auth/logout` | password or oidc | user, pending too | revokes the current session; `204` (`403` for a caller without a session) |
 | `POST /auth/password` | password | user | `current`, `new`; revokes other sessions |
-| `GET /auth/sessions` | password | user | own sessions (current one flagged) |
-| `DELETE /auth/sessions/{id}` | password | user | revoke one; `204` |
-| `POST /auth/sessions/revoke-others` | password | user | `204` |
+| `GET /auth/sessions` | password or oidc | user | own sessions (current one flagged) |
+| `DELETE /auth/sessions/{id}` | password or oidc | user | revoke one; `204` |
+| `POST /auth/sessions/revoke-others` | password or oidc | user | `204` |
 | `POST /admin/users` | password | administrator | `username`, `displayName`, `temporaryPassword`, `role` |
 | `POST /admin/users/{id}/unlock` | password | administrator | clears the lockout; `204` |
 | `POST /auth/microsoft/setup` | microsoft | Microsoft user, pending too; rate limited | `setupToken`; the caller becomes the first administrator |
+| `POST /auth/oidc/session` | oidc | public; rate limited | `idToken`, `nonce`; returns token, expiry, and user like login |
+| `POST /auth/oidc/setup` | oidc | OpenID Connect session, pending too; rate limited | `setupToken`; the caller becomes the first administrator |
 
 Bodies use the same envelopes as the RustInit template so applications parse one shape: `{ "data": ... }` for single results (`201` for register and admin create), `{ "items": [...], "total": n }` for lists, an empty `204` for revocations, unlock, and delete. Error bodies: `{ "error": "<message>", "code": "<CODE>", "field": "<name>", "details": {...}, "requestId": "<id>" }`, where `field` names the invalid input on `400`, `details.retryAfterSecs` repeats `Retry-After` on `429` (browsers cannot read that header across origins unless it is exposed), `details.entityName` names what was not found on `404`, and `401` responses carry `WWW-Authenticate: Bearer`. `requestId` comes from the `X-Request-Id` request header when present, in the auth routes, the guard, and the handlers behind the guard (and behind `rsauth::request_scope`); an application middleware that generates ids writes them into that header. Tags are `rsauth.auth` and `rsauth.admin`, so they never merge with an application's own tags. Malformed JSON answers `400 VALIDATION_ERROR` (field `body`), an oversized body `413 PAYLOAD_TOO_LARGE`, and a missing JSON content type `415 UNSUPPORTED_MEDIA_TYPE`.
 
@@ -409,7 +419,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft` |
+| `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft`, `oidc` |
 | `AUTH_MICROSOFT_TENANT_ID` | required for `microsoft` | Directory (tenant) id, a GUID (single tenant only) |
 | `AUTH_MICROSOFT_CLIENT_ID` | required for `microsoft` | Application (client) id of the API's registration, a GUID |
 | `AUTH_MICROSOFT_CLOUD` | `global` | `global`, `us-government`, or `china`: the sign-in host keys are fetched from |
@@ -417,6 +427,13 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_MICROSOFT_CLIENTS` | empty | Application (client) ids allowed to call the API (`azp`); empty allows every app the tenant consented to |
 | `AUTH_MICROSOFT_SCOPE` | `access_as_user` | The scope every token must list in `scp` |
 | `AUTH_MICROSOFT_NEW_ACCOUNTS` | `pending` | `pending` or `active`: what a first Microsoft sign-in creates |
+| `AUTH_OIDC_ISSUER` | required for `oidc` | The provider's issuer URL (`https`, or `http` to the loopback host; no query, fragment, or user info) |
+| `AUTH_OIDC_CLIENT_ID` | required for `oidc` | The client id at the provider; ID tokens must name it in `aud` |
+| `AUTH_OIDC_NAME` | `OpenID Connect` | The provider's name for sign-in screens |
+| `AUTH_OIDC_ALGORITHMS` | `RS256,ES256` | Accepted ID token algorithms among `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA` |
+| `AUTH_OIDC_CLOCK_SKEW_SECS` | `60` | Allowed clock difference, 0 to 600 |
+| `AUTH_OIDC_KEYS_URL` | empty | A `jwks_uri` on another origin than the issuer to trust; the discovery document must name exactly it |
+| `AUTH_OIDC_NEW_ACCOUNTS` | `pending` | `pending` or `active`: what a first OpenID Connect sign-in creates |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -428,7 +445,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
-Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
+Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled, and the `AUTH_OIDC_*` variables only while `oidc` is; `max_age` (ten minutes, how old an ID token may be at the exchange) exists only on `OidcConfig::builder`. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
 
 ## Contracts
 
@@ -442,12 +459,14 @@ Validation: numbers are whole and at least 1; session lifetimes are at most 3650
 - Logs use dotted keys (`rsauth.login.failed`, `rsauth.setup.token-issued`) and never include passwords, tokens, or hashes.
 - No `unsafe`; Clippy denies `print_*` and `dbg!`.
 - Microsoft sign-in: RS256 only with keys from the tenant's key set (2048 to 8192-bit), fetched only from the configured cloud's sign-in host over TLS (platform roots, `HTTPS_PROXY` honoured, no redirects, at most 256 KiB); every claim check in [Sign-In Methods](#sign-in-methods); accounts selected by tenant and object id only; tokens never logged.
-- A disabled sign-in method's code never runs: no service, no routes, no token parsing.
+- OpenID Connect sign-in: the algorithm allow list never holds `none` or an HMAC algorithm; keys fetched from the issuer's origin only (or the pinned `AUTH_OIDC_KEYS_URL`) after an exact issuer match in the discovery document, with the Microsoft fetch limits; ID tokens are accepted once, within ten minutes of `iat`, and only with the nonce the client sent; accounts selected by issuer and subject only; tokens and nonces never logged.
+- A disabled sign-in method's code never runs: no service, no routes, no token parsing, and its sessions do not verify.
 
 ## Testing
 
-- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test). The fakes include `FakeVerifier` for Microsoft tokens.
+- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test). The fakes include `FakeVerifier` for Microsoft tokens and OpenID Connect ID tokens (`Fakes::oidc`).
 - Microsoft: the verifier against tokens signed with a test key (every claim rule, the pinned algorithm, tampering), the key cache with paused time (refresh, cooldown, single fetch, stale keys), and an ignored live test of the key fetch.
+- OpenID Connect: the verifier against a local hyper provider (discovery and key set) with RSA and P-256 test keys: every claim rule, `alg` `none`, HMAC with the public key as secret, pinned algorithms, foreign `jwks_uri`, issuer mismatch, an unknown `kid` refetching once, and oversized documents.
 - Postgres: `#[sqlx::test]` tests (ignored unless Postgres is available, `make test-db`) for the repositories, including two concurrent first registrations where exactly one becomes administrator.
 - Axum: route tests with `tower::ServiceExt::oneshot` against an in-memory service stack, and end-to-end tests against Postgres through the facade.
 - Applications: the facade's `testing` feature re-exports the in-memory fakes, so `RsAuth::builder().ports(Fakes::new().ports())` builds the real router and guard without a database.

@@ -10,6 +10,8 @@ The library is renamed to RsAuth (repository `host39/rsauth`, formerly `host39/l
 
 Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-003](./docs/adr/003-sign-in-methods.md).
 
+OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL. Design: [ADR-005](./docs/adr/005-openid-connect.md).
+
 ### Added
 
 - `AUTH_METHODS` (default `password`): the sign-in methods a server accepts, `password`, `microsoft`, or both. A method that is off gets no service, no routes, and no token checks: its routes answer like unknown paths, and its kind of bearer token is refused before it is read (so while password sign-in is off, no session verifies). `AuthConfig::methods`, `AuthConfig::enabled`, and `AuthConfigBuilder::methods`.
@@ -26,6 +28,14 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - `rsauth::bearer(authorization)` reads the token of an `Authorization` header value, and `rsauth::client_ip(peer, forwarded_for, trusted_proxies)` resolves the client address behind trusted proxies. Both take plain strings and addresses, so applications on any framework (or none) read requests the way the axum adapter does, which now uses them too.
 - `AuthError::status()` gives the HTTP status code as a number, and `AuthError::public_message()` the message safe to show clients (`AuthError::INTERNAL_MESSAGE` for server errors, whose key and source belong in the log).
 - The README and the integration guide lead with using the services without a framework.
+- OpenID Connect sign-in, the method `oidc`: the web app runs the authorization code flow with PKCE at the provider and exchanges the ID token once for an RsAuth session at `POST /auth/oidc/session` (`{ idToken, nonce }`, answered like `POST /auth/login`), or calls `OidcService::sign_in(id_token, nonce, client)`. The ID token is checked against the provider's published keys (algorithm from an allow list that never holds `none` or `HS*`, `kid`, then `iss`, `aud`, `azp`, `exp`, `nbf`, `iat` no older than ten minutes, `sub`, and the nonce). Settings: `AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS` (default `RS256,ES256`), `AUTH_OIDC_CLOCK_SKEW_SECS` (default 60), `AUTH_OIDC_KEYS_URL` (only for keys on another origin than the issuer), and `AUTH_OIDC_NEW_ACCOUNTS` (`OidcConfig::builder`, `AuthConfigBuilder::oidc`, `AuthConfig::oidc`). The new crate `rsauth-oidc` reads the provider's discovery document and keys over HTTPS (hyper and rustls on ring, `HTTPS_PROXY` honoured); the opt-in facade feature `oidc` holds it, and `rsauth::oidc` exposes `OidcVerifier`, `HttpsDocuments`, and `DocumentSource`.
+- OpenID Connect accounts are linked by issuer and `sub` in `auth.identities`; the first sign-in creates an account (username from `preferred_username`, display name from `name`), pending unless `AUTH_OIDC_NEW_ACCOUNTS=active`. `POST /auth/oidc/setup` makes the caller the first administrator with the setup token.
+- `SessionService` holds the sessions that password and OpenID Connect sign-in issue (`RsAuth::sessions()`, `AuthService::session_service()`), and `OidcService` the OpenID Connect sign-in (`RsAuth::oidc()`, `AuthService::oidc()`); both `None` while their methods are off.
+- `RsAuthBuilder::oidc_documents` (fetch the provider's documents with the application's own client) and, with the `testing` feature, `RsAuthBuilder::oidc_verifier`. The `testing` feature adds `Fakes::oidc`, `FakeVerifier::openid`, and `FAKE_ISSUER`.
+- `AuthMethod::Oidc`, `Provider::Oidc`, `Identity::preferred_username` and `Identity::nonce`, `Ports::oidc`, `Principal::method` (builder), `OidcProvider`, `SetupStatus::oidc`, and `OIDC_ALGORITHMS`.
+- Contracts: `SignInMethod::Oidc`, `SetupStatusResponse.oidc` (`OidcProviderResponse`: `name`, `issuer`, `clientId`), `OidcSessionRequest`, and `OidcSetupRequest`. `@rsauth/contracts` adds `oidcProviderResponseSchema`, `oidcSessionRequestSchema`, `oidcSetupRequestSchema`, `authRoutes.oidcSession`, and `authRoutes.oidcSetup`, and `SIGN_IN_METHODS` holds `"oidc"`.
+- Storage: `auth.identities.provider` allows `oidc` (migration `20261205120000_allow_oidc_identities`).
+- Logs: `rsauth.oidc.signed-in`, `rsauth.oidc.account-created`, `rsauth.oidc.token-rejected` (debug, with a reason, never the token), `rsauth.oidc.keys.fetched`, `rsauth.oidc.keys.fetch-failed`, and `rsauth.session.created` (with the method).
 
 ### Changed
 
@@ -43,6 +53,10 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - `rsauth.client.peer-unknown` is now logged by the core, once per process, the first time a per-IP limit (`RateLimiter::check`, the sign-in failure limit) meets a request without a client address, so applications without axum see it too. The axum adapter no longer logs it separately.
 - `make boundaries` and CI check that the facade's default features pull in no HTTP or OpenAPI crate, and CI tests the facade with its default features alone.
 - Unchanged: the `auth` schema and its migrations, the `AUTH_*` variables, the routes, JSON fields, and error codes, and the advisory lock that serializes registration and the last-administrator guard (it keeps the key it had).
+
+- Sessions are shared by the methods that issue them: the session routes (`POST /auth/logout`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`) are mounted while `password` or `oidc` is on, and a session verifies only while every method it was established with is on. Password sessions behave as before.
+- Administration revokes sessions while `password` or `oidc` is on.
+- `rsauth-oidc` is the second crate allowed to make outbound requests (the provider's discovery document and keys, only while `oidc` is on); `make boundaries` keeps HTTP clients out of every other crate.
 
 ### Deprecated
 
@@ -63,6 +77,9 @@ Sign-in methods chosen at startup, and Microsoft Entra ID sign-in. Design: [ADR-
 - Web clients: regenerate nothing; `@rsauth/contracts` at the same ref parses the new fields. Show only the sign-in options in `SetupStatusResponse.methods`, and handle `pending` and `ACCOUNT_PENDING` if Microsoft sign-in creates pending accounts.
 - To turn on Microsoft sign-in, follow [Microsoft Sign-In](./docs/integration.md#11-microsoft-sign-in) in the integration guide: an Entra ID registration with v2.0 access tokens and an API scope, the `AUTH_MICROSOFT_*` variables, and outbound HTTPS to the sign-in host.
 - Recommended for every application: compile `argon2` and `blake2` with `opt-level = 3` in its root `[profile.dev]` ([Test the Application](./docs/integration.md#9-test-the-application)). Cargo ignores the library's own profiles, and unoptimised Argon2id makes every hash in tests and development sign-ins about 17 times slower.
+- OpenID Connect sign-in is off unless `oidc` is in `AUTH_METHODS`; nothing changes for other servers. To turn it on, follow [OpenID Connect Sign-In](./docs/integration.md#12-openid-connect-sign-in): a public client with PKCE at the provider, the `AUTH_OIDC_*` variables, the facade feature `oidc` (which turns on rustls's `ring` provider, see the Microsoft note above), and outbound HTTPS to the provider. Changing `AUTH_OIDC_ISSUER` later (even a trailing slash) links people to new accounts.
+- Schema for OpenID Connect: expand only (migration `20261205120000_allow_oidc_identities` widens a `CHECK`). Rolling back to an earlier build with `allow_newer_schema(true)` keeps OpenID Connect sessions verifying there while password sign-in is on, since it does not check a session's method; disable those accounts first if that matters. The down migration deletes `oidc` identity links.
+- Rust API changes for code that uses these directly: `SignInMethod::ALL` has three entries; `Fakes` has a new public field `oidc` (code that builds `Fakes` with a struct literal adds it); `Identity` has the public fields `preferred_username` and `nonce` (code that builds it with a struct literal uses `Identity::new` or sets them to `None`); `SetupStatusResponse` and `SetupStatus` gained `oidc`. Custom `IdentityVerifier`s for Microsoft need no change.
 - The upgrade harness writes manifest format 2 (with Microsoft-linked accounts) and needs the `testing` feature (`scripts/check-upgrade.sh` passes it); its `check` still reads format 1.
 
 #### Renamed From RustAuth
