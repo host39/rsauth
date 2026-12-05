@@ -9,18 +9,19 @@
 //! nothing in this module runs: no route reaches it, no provider metadata or keys are fetched,
 //! and the sessions it issued no longer verify.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::{NewAccounts, OidcConfig};
-use crate::entities::{Identity, NewUser, Principal, User};
+use crate::entities::{Identity, NewUser, Principal, Provider, User};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, IdentityRepository, IdentityVerifier, Ports, TokenIssuer};
 use crate::services::inputs::SignedIn;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
-use crate::values::{AuthMethod, ClientInfo, Role, UserId};
+use crate::values::{AuthMethod, ClientInfo, Role, TokenHash, UserId};
 
 /// Numbered username suffixes tried after the derived name (`jane_2` to `jane_5`), before random
 /// ones.
@@ -31,6 +32,8 @@ const RANDOM: usize = 2;
 const MAX_NONCE_CHARS: usize = 512;
 /// Longest ID token accepted from a client.
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// How often expired entries are dropped from the record of exchanged ID tokens.
+const PRUNE_EVERY: TimeDelta = TimeDelta::minutes(1);
 
 pub struct OidcService {
     verifier: Arc<dyn IdentityVerifier>,
@@ -41,6 +44,8 @@ pub struct OidcService {
     /// The first-run setup token, shared with the other sign-in methods.
     setup: Arc<Setup>,
     config: OidcConfig,
+    /// The ID tokens this instance already exchanged, so each is accepted once.
+    used: Used,
 }
 
 impl OidcService {
@@ -66,6 +71,7 @@ impl OidcService {
             sessions,
             setup,
             config: config.clone(),
+            used: Used::default(),
         })
     }
 
@@ -75,8 +81,9 @@ impl OidcService {
     }
 
     /// Exchanges an ID token for an RsAuth session. `nonce` is the value the client sent in its
-    /// authorization request; the token's `nonce` claim must equal it. An invalid token or a
-    /// nonce that does not match fails with `Unauthorized`; a disabled account with `Forbidden`;
+    /// authorization request; the token's `nonce` claim must equal it. An invalid token, a
+    /// nonce that does not match, or a token this instance already exchanged fails with
+    /// `Unauthorized`; a disabled account with `Forbidden`;
     /// a missing or oversized `id_token` or `nonce` with a validation error. The first sign-in
     /// of someone without an account creates one (role `user`), linked to the issuer and
     /// subject; the session's principal is marked pending while the account waits for approval.
@@ -100,6 +107,35 @@ impl OidcService {
         }
         let now = self.clock.now();
         let identity = self.verifier.verify(id_token, now).await?;
+        let hash = self.tokens.hash(id_token);
+        if let Err(reason) = self.admit(&identity, nonce, hash, now) {
+            tracing::debug!(reason, "rsauth.oidc.token-rejected");
+            return Err(AuthError::Unauthorized);
+        }
+        let signed = self.start(&identity, now, client).await;
+        if signed.is_err() {
+            self.used.release(&hash);
+        }
+        let signed = signed?;
+        tracing::info!(user_id = %signed.user.id, ip = ?client.ip(), "rsauth.oidc.signed-in");
+        Ok(signed)
+    }
+
+    /// Whether a verified `identity` may sign in, or why not: it belongs to the configured
+    /// issuer, its `nonce` claim is `nonce`, and its token (by `hash`) was not exchanged before,
+    /// which it then is.
+    fn admit(
+        &self,
+        identity: &Identity,
+        nonce: &str,
+        hash: TokenHash,
+        now: DateTime<Utc>,
+    ) -> Result<(), &'static str> {
+        // A verifier of the application's own must still name an identity of this provider,
+        // so an OpenID Connect sign-in can never select an account linked to another one.
+        if identity.key.provider != Provider::Oidc || identity.key.tenant != self.config.issuer() {
+            return Err("wrong provider");
+        }
         // Compared as hashes, in constant time.
         let expected = self.tokens.hash(nonce);
         let matches = identity
@@ -107,19 +143,38 @@ impl OidcService {
             .as_deref()
             .is_some_and(|claim| self.tokens.hash(claim).matches(&expected));
         if !matches {
-            tracing::debug!(reason = "nonce mismatch", "rsauth.oidc.token-rejected");
-            return Err(AuthError::Unauthorized);
+            return Err("nonce mismatch");
         }
+        // Each ID token is exchanged once: a copy that leaks after the exchange (logs, browser
+        // history, a proxy) mints no further sessions. A token whose exchange fails afterwards
+        // is released, so it may be tried again.
+        if !self.used.take(hash, now, self.retention()) {
+            return Err("already exchanged");
+        }
+        Ok(())
+    }
+
+    /// The account of a verified `identity` (created on the first sign-in) and its new session.
+    async fn start(
+        &self,
+        identity: &Identity,
+        now: DateTime<Utc>,
+        client: &ClientInfo,
+    ) -> AuthResult<SignedIn> {
         let user = match self.identities.find(&identity.key).await? {
             Some(user) => user,
-            None => self.provision(&identity, now).await?,
+            None => self.provision(identity, now).await?,
         };
         if user.is_disabled() {
             return Err(AuthError::forbidden("This account is disabled."));
         }
-        let signed = self.sessions.start(user, AuthMethod::Oidc, client).await?;
-        tracing::info!(user_id = %signed.user.id, ip = ?client.ip(), "rsauth.oidc.signed-in");
-        Ok(signed)
+        self.sessions.start(user, AuthMethod::Oidc, client).await
+    }
+
+    /// How long an exchanged ID token is remembered: as long as the verifier could still accept
+    /// it (`iat` up to the clock skew ahead, and `max_age` plus the skew old).
+    fn retention(&self) -> TimeDelta {
+        self.config.max_age() + self.config.clock_skew() + self.config.clock_skew()
     }
 
     /// First-run setup with OpenID Connect sign-in: when `setup_token` matches and no active
@@ -177,6 +232,48 @@ impl OidcService {
             "rsauth.oidc.username-unavailable",
             "every username tried for a new account was taken",
         ))
+    }
+}
+
+/// The hashes of exchanged ID tokens, each with when it may be forgotten. Kept in memory, so it
+/// covers one instance: several instances behind a load balancer each accept a token once.
+#[derive(Default)]
+struct Used {
+    state: Mutex<UsedState>,
+}
+
+#[derive(Default)]
+struct UsedState {
+    tokens: HashMap<TokenHash, DateTime<Utc>>,
+    pruned: Option<DateTime<Utc>>,
+}
+
+impl Used {
+    /// Records `hash` as exchanged at `now` for `retention`; false when it already was (and is
+    /// still remembered). Checking and recording are one step, so concurrent exchanges of the
+    /// same token let only one through.
+    fn take(&self, hash: TokenHash, now: DateTime<Utc>, retention: TimeDelta) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .pruned
+            .is_none_or(|pruned| now - pruned >= PRUNE_EVERY)
+        {
+            state.tokens.retain(|_, until| *until > now);
+            state.pruned = Some(now);
+        }
+        match state.tokens.get(&hash) {
+            Some(until) if *until > now => false,
+            _ => {
+                state.tokens.insert(hash, now + retention);
+                true
+            }
+        }
+    }
+
+    /// Forgets `hash`, after an exchange that failed.
+    fn release(&self, hash: &TokenHash) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.tokens.remove(hash);
     }
 }
 

@@ -786,7 +786,7 @@ export async function callback(): Promise<string> {
 }
 ```
 
-The exchange answers `401 UNAUTHORIZED` for any token that fails a check (signature, issuer, audience, `azp`, expiry, a nonce that differs, a token older than `max_age`) and `403 FORBIDDEN` for a disabled account; the reason is logged at debug level as `rsauth.oidc.token-rejected`, never the token. Store the session token as in [Storing the Token](#storing-the-token); the provider's tokens can be dropped right after the exchange.
+The exchange answers `401 UNAUTHORIZED` for any token that fails a check (signature, issuer, audience, `azp`, expiry, a nonce that differs, a token older than `max_age`, a token already exchanged) and `403 FORBIDDEN` for a disabled account; the reason is logged at debug level as `rsauth.oidc.token-rejected`, never the token. Store the session token as in [Storing the Token](#storing-the-token); the provider's tokens can be dropped right after the exchange (each ID token is exchanged once, so a retry after a lost response needs a new sign-in at the provider).
 
 Applications without axum call the service with the same values: `auth.oidc().expect("oidc enabled").sign_in(&id_token, &nonce, &client).await?` returns the session token, its expiry, and the user.
 

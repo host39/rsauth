@@ -4,7 +4,7 @@
 //! first-run setup works with the setup token.
 
 use crate::config::{AuthConfig, NewAccounts, OidcConfig};
-use crate::entities::{Principal, UserPatch};
+use crate::entities::{Principal, Provider, UserPatch};
 use crate::error::AuthError;
 use crate::ports::UserRepository;
 use crate::services::AuthService;
@@ -66,9 +66,16 @@ async fn exchanges_an_id_token_for_a_session() {
         .await
         .expect_err("pending");
     assert!(matches!(error, AuthError::AccountPending));
-    // The same person signs in again into the same account.
-    let again = oidc
+    // The same token is exchanged once.
+    let error = oidc
         .sign_in("id.jane", NONCE, &client())
+        .await
+        .expect_err("replayed");
+    assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    // The same person signs in again, with a new token, into the same account.
+    accept(&fakes, "id.jane.2", "sub-jane", "Jane.Doe");
+    let again = oidc
+        .sign_in("id.jane.2", NONCE, &client())
         .await
         .expect("again");
     assert_eq!(again.user.id, signed.user.id);
@@ -176,13 +183,72 @@ async fn disabled_accounts_get_no_session() {
         .await
         .expect("disabled");
     let sessions = fakes.store.all_sessions().len();
+    accept(&fakes, "id.jane.2", "sub-jane", "jane");
     let error = oidc
-        .sign_in("id.jane", NONCE, &client())
+        .sign_in("id.jane.2", NONCE, &client())
         .await
         .expect_err("disabled");
     assert_eq!(error.code(), "FORBIDDEN");
     assert_eq!(fakes.store.all_sessions().len(), sessions);
     assert!(auth.identify(signed.token.expose()).await.is_err());
+    // A refused exchange does not use the token up: it works once the account is enabled.
+    let patch = UserPatch {
+        disabled: Some(false),
+        ..UserPatch::default()
+    };
+    fakes
+        .store
+        .update(signed.user.id, &patch, chrono::DateTime::UNIX_EPOCH)
+        .await
+        .expect("enabled");
+    oidc.sign_in("id.jane.2", NONCE, &client())
+        .await
+        .expect("signed in after the refusal");
+}
+
+#[tokio::test]
+async fn exchanged_tokens_are_forgotten_once_they_could_no_longer_verify() {
+    let fakes = Fakes::new();
+    accept(&fakes, "id.jane", "sub-jane", "jane");
+    let auth = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    let oidc = auth.oidc().expect("enabled");
+    oidc.sign_in("id.jane", NONCE, &client())
+        .await
+        .expect("signed in");
+    // Ten minutes of age plus twice the 60 second skew: still remembered just before.
+    fakes
+        .clock
+        .advance(chrono::TimeDelta::seconds(10 * 60 + 2 * 60 - 1));
+    assert!(oidc.sign_in("id.jane", NONCE, &client()).await.is_err());
+    fakes.clock.advance(chrono::TimeDelta::seconds(1));
+    // The fake verifier ignores time; a real one refuses the token by now.
+    oidc.sign_in("id.jane", NONCE, &client())
+        .await
+        .expect("forgotten");
+}
+
+#[tokio::test]
+async fn identities_of_another_provider_or_issuer_are_refused() {
+    let fakes = Fakes::new();
+    let mut other = FakeVerifier::openid("sub-jane", Some("jane"), None, NONCE);
+    other.key.tenant = "https://other.example.com".to_owned();
+    fakes.oidc.accept("id.issuer", other);
+    let mut microsoft = FakeVerifier::openid("sub-jane", Some("jane"), None, NONCE);
+    microsoft.key.provider = Provider::Microsoft;
+    fakes.oidc.accept("id.microsoft", microsoft);
+    let auth = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    let oidc = auth.oidc().expect("enabled");
+    for token in ["id.issuer", "id.microsoft"] {
+        let error = oidc
+            .sign_in(token, NONCE, &client())
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, AuthError::Unauthorized),
+            "{token}: {error:?}"
+        );
+    }
+    assert_eq!(fakes.store.count().await.expect("counted"), 0);
 }
 
 #[tokio::test]

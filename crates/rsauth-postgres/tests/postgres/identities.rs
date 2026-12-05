@@ -324,10 +324,15 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         "id.jane",
         FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
     );
-    // The same subject at another issuer is another person.
-    let mut other = FakeVerifier::openid("sub-jane", Some("jane"), None, NONCE);
-    other.key.tenant = "https://other.example.com".to_owned();
-    fakes.oidc.accept("id.other", other);
+    fakes.oidc.accept(
+        "id.jane.2",
+        FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
+    );
+    // Another subject with the same preferred username is another person.
+    fakes.oidc.accept(
+        "id.other",
+        FakeVerifier::openid("sub-other", Some("Jane.Doe"), None, NONCE),
+    );
     let ports = Ports::new(
         Arc::new(SqlxUserRepository::new(pool.clone())),
         Arc::new(SqlxSessionRepository::new(pool.clone())),
@@ -363,8 +368,12 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         .await
         .expect("claimed");
     assert_eq!(root.role, Role::Administrator);
+    assert!(
+        oidc.sign_in("id.jane", NONCE, &client).await.is_err(),
+        "used"
+    );
     let again = oidc
-        .sign_in("id.jane", NONCE, &client)
+        .sign_in("id.jane.2", NONCE, &client)
         .await
         .expect("again");
     assert_eq!(again.user.id, jane.user.id);
@@ -373,6 +382,7 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         .await
         .expect("other");
     assert_ne!(other.user.id, jane.user.id);
+    assert_eq!(other.user.username.as_str(), "jane_doe_2");
     let sessions = auth.session_service().expect("sessions");
     let listed = sessions.list(&principal).await.expect("listed");
     assert_eq!(listed.len(), 2);
