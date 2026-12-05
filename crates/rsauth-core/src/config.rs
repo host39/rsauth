@@ -4,6 +4,7 @@
 //! are not even read.
 
 mod microsoft;
+mod oidc;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use crate::values::{AuthMethod, IpRange};
 pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
 };
+pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
 
 const METHODS: &str = "AUTH_METHODS";
 const REGISTRATION_OPEN: &str = "AUTH_REGISTRATION_OPEN";
@@ -34,7 +36,7 @@ const RATE_LIMIT_PER_MINUTE: &str = "AUTH_RATE_LIMIT_PER_MINUTE";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 20] = [
+const ORDER: [&str; 28] = [
     METHODS,
     REGISTRATION_OPEN,
     SETUP_TOKEN,
@@ -53,6 +55,14 @@ const ORDER: [&str; 20] = [
     microsoft::CLIENTS,
     microsoft::SCOPE,
     microsoft::NEW_ACCOUNTS,
+    oidc::ISSUER,
+    oidc::CLIENT_ID,
+    oidc::NAME,
+    oidc::ALGORITHMS,
+    oidc::CLOCK_SKEW_SECS,
+    oidc::KEYS_URL,
+    oidc::NEW_ACCOUNTS,
+    oidc::MAX_AGE,
     FAILURE_WINDOW,
     TOUCH_INTERVAL,
 ];
@@ -77,6 +87,7 @@ pub struct ConfigError {
 pub struct AuthConfig {
     methods: Vec<AuthMethod>,
     microsoft: Option<MicrosoftConfig>,
+    oidc: Option<OidcConfig>,
     registration_open: bool,
     setup_token: Option<String>,
     session_ttl: TimeDelta,
@@ -96,6 +107,7 @@ impl Default for AuthConfig {
         Self {
             methods: vec![AuthMethod::Password],
             microsoft: None,
+            oidc: None,
             registration_open: false,
             setup_token: None,
             session_ttl: TimeDelta::days(30),
@@ -141,6 +153,11 @@ impl AuthConfig {
         } else {
             None
         };
+        let oidc = if methods.contains(&AuthMethod::Oidc) {
+            OidcConfig::parse(&mut reader)
+        } else {
+            None
+        };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
         let setup_token = reader.text(SETUP_TOKEN);
         let session_ttl = reader.number(SESSION_TTL_DAYS, 30, MAX_SESSION_DAYS);
@@ -169,6 +186,9 @@ impl AuthConfig {
         if let Some(microsoft) = microsoft {
             builder = builder.microsoft(microsoft);
         }
+        if let Some(oidc) = oidc {
+            builder = builder.oidc(oidc);
+        }
         let mut fields = reader.invalid;
         match builder.build() {
             Ok(config) if fields.is_empty() => Ok(config),
@@ -179,7 +199,12 @@ impl AuthConfig {
             Err(error) => {
                 // The reader already named what is wrong with the Microsoft registration; the
                 // builder would only add that it is missing.
-                let read = [microsoft::TENANT_ID, microsoft::CLIENT_ID];
+                let read = [
+                    microsoft::TENANT_ID,
+                    microsoft::CLIENT_ID,
+                    oidc::ISSUER,
+                    oidc::CLIENT_ID,
+                ];
                 for field in error.fields {
                     if !fields.contains(&field) && !read.contains(&field) {
                         fields.push(field);
@@ -208,6 +233,19 @@ impl AuthConfig {
         self.microsoft
             .as_ref()
             .filter(|_| self.enabled(AuthMethod::Microsoft))
+    }
+
+    /// The OpenID Connect sign-in settings, while `oidc` is enabled.
+    pub fn oidc(&self) -> Option<&OidcConfig> {
+        self.oidc
+            .as_ref()
+            .filter(|_| self.enabled(AuthMethod::Oidc))
+    }
+
+    /// Whether a sign-in method that issues RsAuth sessions (`password` or `oidc`) is enabled:
+    /// only then are session tokens looked up and sessions managed.
+    pub fn sessions(&self) -> bool {
+        self.enabled(AuthMethod::Password) || self.enabled(AuthMethod::Oidc)
     }
 
     /// Whether anyone may sign up after the first (administrator) account. Default `false`.
@@ -279,6 +317,7 @@ impl fmt::Debug for AuthConfig {
             .debug_struct("AuthConfig")
             .field("methods", &self.methods)
             .field("microsoft", &self.microsoft())
+            .field("oidc", &self.oidc())
             .field("registration_open", &self.registration_open)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
             .field("session_ttl", &self.session_ttl)
@@ -305,7 +344,8 @@ pub struct AuthConfigBuilder {
 
 impl AuthConfigBuilder {
     /// The sign-in methods to accept; duplicates are dropped. At least one. With
-    /// [`AuthMethod::Microsoft`], [`AuthConfigBuilder::microsoft`] is required.
+    /// [`AuthMethod::Microsoft`], [`AuthConfigBuilder::microsoft`] is required, and with
+    /// [`AuthMethod::Oidc`], [`AuthConfigBuilder::oidc`].
     pub fn methods(mut self, methods: Vec<AuthMethod>) -> Self {
         let mut unique = Vec::with_capacity(methods.len());
         for method in methods {
@@ -320,6 +360,12 @@ impl AuthConfigBuilder {
     /// The Microsoft sign-in settings, used while [`AuthMethod::Microsoft`] is enabled.
     pub fn microsoft(mut self, microsoft: MicrosoftConfig) -> Self {
         self.config.microsoft = Some(microsoft);
+        self
+    }
+
+    /// The OpenID Connect sign-in settings, used while [`AuthMethod::Oidc`] is enabled.
+    pub fn oidc(mut self, oidc: OidcConfig) -> Self {
+        self.config.oidc = Some(oidc);
         self
     }
 
@@ -392,10 +438,13 @@ impl AuthConfigBuilder {
         let lockouts = TimeDelta::minutes(MAX_LOCKOUT_MINUTES.into());
         let within = |value: TimeDelta, max: TimeDelta| value > TimeDelta::zero() && value <= max;
         let microsoft = !config.enabled(AuthMethod::Microsoft) || config.microsoft.is_some();
+        let oidc = !config.enabled(AuthMethod::Oidc) || config.oidc.is_some();
         let checks = [
             (METHODS, !config.methods.is_empty()),
             (microsoft::TENANT_ID, microsoft),
             (microsoft::CLIENT_ID, microsoft),
+            (oidc::ISSUER, oidc),
+            (oidc::CLIENT_ID, oidc),
             (
                 SETUP_TOKEN,
                 config.setup_token.as_ref().is_none_or(|token| {
@@ -797,6 +846,71 @@ mod tests {
             .build()
             .expect("valid");
         assert!(config.microsoft().is_none());
+    }
+
+    #[test]
+    fn reads_every_oidc_variable() {
+        let config = AuthConfig::parse(&env(&[
+            ("AUTH_METHODS", "password,oidc"),
+            ("AUTH_OIDC_ISSUER", "https://auth.example.com"),
+            ("AUTH_OIDC_CLIENT_ID", "my-app"),
+            ("AUTH_OIDC_NAME", "Example SSO"),
+            ("AUTH_OIDC_ALGORITHMS", "es256, rs256"),
+            ("AUTH_OIDC_CLOCK_SKEW_SECS", "30"),
+            ("AUTH_OIDC_KEYS_URL", "https://keys.example.com/jwks"),
+            ("AUTH_OIDC_NEW_ACCOUNTS", "active"),
+        ]))
+        .expect("valid");
+        assert!(config.sessions());
+        let oidc = config.oidc().expect("enabled");
+        assert_eq!(oidc.issuer(), "https://auth.example.com");
+        assert_eq!(oidc.client_id(), "my-app");
+        assert_eq!(oidc.name(), "Example SSO");
+        assert_eq!(oidc.algorithms(), ["ES256", "RS256"]);
+        assert_eq!(oidc.clock_skew(), TimeDelta::seconds(30));
+        assert_eq!(oidc.keys_url(), Some("https://keys.example.com/jwks"));
+        assert_eq!(oidc.new_accounts(), NewAccounts::Active);
+    }
+
+    #[test]
+    fn oidc_needs_a_valid_issuer_and_client() {
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "oidc")]),
+            ["AUTH_OIDC_ISSUER", "AUTH_OIDC_CLIENT_ID"]
+        );
+        assert_eq!(
+            fields(&[
+                ("AUTH_METHODS", "oidc"),
+                ("AUTH_OIDC_ISSUER", "http://auth.example.com"),
+                ("AUTH_OIDC_CLIENT_ID", "my-app"),
+                ("AUTH_OIDC_ALGORITHMS", "HS256,none"),
+                ("AUTH_OIDC_CLOCK_SKEW_SECS", "9999"),
+            ]),
+            [
+                "AUTH_OIDC_ISSUER",
+                "AUTH_OIDC_ALGORITHMS",
+                "AUTH_OIDC_CLOCK_SKEW_SECS"
+            ]
+        );
+        let error = AuthConfig::builder()
+            .methods(vec![AuthMethod::Oidc])
+            .build()
+            .expect_err("missing settings");
+        assert_eq!(error.fields, ["AUTH_OIDC_ISSUER", "AUTH_OIDC_CLIENT_ID"]);
+        // Settings of a disabled method are not read.
+        let config = AuthConfig::parse(&env(&[("AUTH_OIDC_ISSUER", "nonsense")])).expect("off");
+        assert!(config.oidc().is_none());
+        assert!(config.sessions());
+        let microsoft = AuthConfig::builder()
+            .methods(vec![AuthMethod::Microsoft])
+            .microsoft(
+                MicrosoftConfig::builder(TENANT, CLIENT)
+                    .build()
+                    .expect("valid"),
+            )
+            .build()
+            .expect("valid");
+        assert!(!microsoft.sessions());
     }
 
     #[test]

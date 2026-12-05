@@ -82,10 +82,18 @@ mod tests {
 
     #[test]
     fn every_method_has_a_wire_value() {
-        let methods = [AuthMethod::Password, AuthMethod::Microsoft];
+        let methods = [
+            AuthMethod::Password,
+            AuthMethod::Microsoft,
+            AuthMethod::Oidc,
+        ];
         assert_eq!(
             to_methods(&methods),
-            [SignInMethod::Password, SignInMethod::Microsoft]
+            [
+                SignInMethod::Password,
+                SignInMethod::Microsoft,
+                SignInMethod::Oidc
+            ]
         );
     }
 }

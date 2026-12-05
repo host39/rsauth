@@ -1,18 +1,18 @@
-//! `/auth/*` routes of password sign-in: registration, sign-in, sign-out, password changes, and
-//! session management. Mounted only while `password` is enabled.
+//! `/auth/*` routes of password sign-in: registration, sign-in, and password changes. Mounted
+//! only while `password` is enabled.
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_contracts::{
-    ChangePasswordRequest, DetailsResponse, ErrorResponse, ListResponse, LoginRequest,
-    RegisterRequest, SessionResponse, SignInResponse,
+    ChangePasswordRequest, DetailsResponse, ErrorResponse, LoginRequest, RegisterRequest,
+    SignInResponse,
 };
-use rsauth_core::{Password, Registration, SessionId};
+use rsauth_core::{Password, Registration};
 
 use crate::error::HttpError;
-use crate::extract::{AuthUser, Client, IdPath, JsonBody};
-use crate::routes::convert::{to_session, to_sign_in};
+use crate::extract::{AuthUser, Client, JsonBody};
+use crate::routes::convert::to_sign_in;
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -78,26 +78,6 @@ pub(crate) async fn login(
     Ok(details(to_sign_in(&signed)))
 }
 
-/// Signs out the current session.
-#[utoipa::path(
-    post,
-    path = "/auth/logout",
-    operation_id = "rsauth_logout",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    responses(
-        (status = 204, description = "Signed out"),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-    )
-)]
-pub(crate) async fn logout(
-    State(state): State<AuthState>,
-    user: AuthUser,
-) -> Result<StatusCode, HttpError> {
-    state.password()?.logout(&user).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Changes the caller's password and signs out their other sessions.
 #[utoipa::path(
     post,
@@ -125,76 +105,5 @@ pub(crate) async fn change_password(
         .password()?
         .change_password(&user, body.current, new, &client)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The caller's active sessions (signed-in devices), most recently used first.
-#[utoipa::path(
-    get,
-    path = "/auth/sessions",
-    operation_id = "rsauth_list_sessions",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    responses(
-        (status = 200, description = "Active sessions; `current` marks this one", body = ListResponse<SessionResponse>),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-    )
-)]
-pub(crate) async fn sessions(
-    State(state): State<AuthState>,
-    user: AuthUser,
-) -> Result<Json<ListResponse<SessionResponse>>, HttpError> {
-    let sessions = state.password()?.sessions(&user).await?;
-    let items: Vec<SessionResponse> = sessions
-        .iter()
-        .map(|session| to_session(session, user.session_id))
-        .collect();
-    Ok(Json(ListResponse {
-        total: items.len() as u64,
-        items,
-    }))
-}
-
-/// Signs out one of the caller's sessions.
-#[utoipa::path(
-    delete,
-    path = "/auth/sessions/{id}",
-    operation_id = "rsauth_revoke_session",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    params(("id" = Uuid, Path, description = "Session id")),
-    responses(
-        (status = 204, description = "Session revoked"),
-        (status = 400, description = "Malformed id (`VALIDATION_ERROR`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-        (status = 404, description = "No such session of the caller (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
-    )
-)]
-pub(crate) async fn revoke(
-    State(state): State<AuthState>,
-    user: AuthUser,
-    IdPath(id): IdPath,
-) -> Result<StatusCode, HttpError> {
-    state.password()?.revoke(&user, SessionId::from(id)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Signs out every session of the caller except this one.
-#[utoipa::path(
-    post,
-    path = "/auth/sessions/revoke-others",
-    operation_id = "rsauth_revoke_other_sessions",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    responses(
-        (status = 204, description = "Other sessions revoked"),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-    )
-)]
-pub(crate) async fn revoke_others(
-    State(state): State<AuthState>,
-    user: AuthUser,
-) -> Result<StatusCode, HttpError> {
-    state.password()?.revoke_others(&user).await?;
     Ok(StatusCode::NO_CONTENT)
 }

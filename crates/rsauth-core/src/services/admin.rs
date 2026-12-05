@@ -2,9 +2,9 @@
 //!
 //! The operations that belong to password sign-in (creating an account with a temporary
 //! password, resetting a password, unlocking) hold the password hasher only while `password` is
-//! enabled; otherwise they fail before any password code runs. Sessions belong to password
-//! sign-in too: changes revoke them only while it is enabled (while it is off, no session
-//! verifies anyway).
+//! enabled; otherwise they fail before any password code runs. Sessions belong to the methods
+//! that issue them (password and OpenID Connect sign-in): changes revoke them only while one of
+//! those is enabled (while neither is, no session verifies anyway).
 
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ pub struct AdminService {
     clock: Arc<dyn Clock>,
     /// Present only while password sign-in is enabled.
     hasher: Option<Arc<dyn PasswordHasher>>,
-    /// Present only while password sign-in is enabled.
+    /// Present only while a method that issues sessions (password, OpenID Connect) is enabled.
     sessions: Option<Arc<dyn SessionRepository>>,
 }
 
@@ -33,7 +33,7 @@ impl AdminService {
         let password = config.enabled(AuthMethod::Password);
         Self {
             hasher: password.then_some(ports.hasher),
-            sessions: password.then_some(ports.sessions),
+            sessions: config.sessions().then_some(ports.sessions),
             users: ports.users,
             clock: ports.clock,
         }

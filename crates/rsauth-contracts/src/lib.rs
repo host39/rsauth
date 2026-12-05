@@ -19,8 +19,9 @@ pub mod user;
 
 pub use crate::admin::{CreateUserRequest, ListUsersQuery, UpdateUserRequest};
 pub use crate::auth::{
-    ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, RegisterRequest, SessionResponse,
-    SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
+    ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
+    OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
+    SignInMethod, SignInResponse, UpdateProfileRequest,
 };
 pub use crate::envelopes::{DetailsResponse, ListResponse};
 pub use crate::error::ErrorResponse;

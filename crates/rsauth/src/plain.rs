@@ -79,3 +79,77 @@ async fn the_limiter_answers_429_with_a_wait() {
     assert!(error.retry_after_secs().is_some_and(|secs| secs > 0));
     assert_eq!(error.public_message(), error.to_string());
 }
+
+/// OpenID Connect sign-in without a framework: the ID token for a session, then the session
+/// token on every request. Without the `oidc` feature the builder refuses the method unless the
+/// ports bring a verifier.
+#[tokio::test]
+async fn exchanges_an_oidc_id_token_without_a_framework() {
+    use rsauth_core::testing::{FAKE_ISSUER, FakeVerifier};
+
+    use crate::ports::Ports;
+    use crate::{AuthMethod, BuildError, OidcConfig};
+
+    let config = || {
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Oidc])
+            .oidc(
+                OidcConfig::builder(FAKE_ISSUER, "my-app")
+                    .build()
+                    .expect("valid"),
+            )
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config")
+    };
+    let fakes = Fakes::new();
+    fakes.oidc.accept(
+        "id.jane",
+        FakeVerifier::openid("sub-jane", Some("jane"), None, "nonce-1"),
+    );
+    let auth = RsAuth::builder()
+        .ports(fakes.ports())
+        .config(config())
+        .build()
+        .await
+        .expect("built");
+    assert!(auth.password().is_none());
+    let client = ClientInfo::new(Some(ip("203.0.113.9")), "example-agent/1.0");
+    let signed = auth
+        .oidc()
+        .expect("oidc sign-in")
+        .sign_in("id.jane", "nonce-1", &client)
+        .await
+        .expect("signed in");
+    let header = format!("Bearer {}", signed.token.expose());
+    let principal = auth
+        .service()
+        .identify(bearer(&header).expect("bearer"))
+        .await
+        .expect("session");
+    assert!(principal.pending);
+    auth.sessions()
+        .expect("sessions")
+        .logout(&principal)
+        .await
+        .expect("signed out");
+
+    // Ports without a verifier: the feature builds the HTTPS one, or the build fails.
+    let bare = Ports::new(
+        fakes.store.clone(),
+        fakes.store.clone(),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    )
+    .identities(fakes.store.clone());
+    let built = RsAuth::builder().ports(bare).config(config()).build().await;
+    if cfg!(feature = "oidc") {
+        assert!(built.expect("built").oidc().is_some());
+    } else {
+        assert!(matches!(
+            built.err(),
+            Some(BuildError::MethodUnavailable { method: "oidc", .. })
+        ));
+    }
+}

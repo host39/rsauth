@@ -22,6 +22,10 @@ crypto = ["dep:rsauth-crypto"]
 # the tenant's signing keys. Whether Microsoft sign-in runs is decided at startup
 # (`AUTH_METHODS`); without this feature it cannot be enabled.
 microsoft = ["dep:rsauth-microsoft"]
+# OpenID Connect sign-in's ID token verifier (`rsauth::oidc`), with the HTTPS client that fetches
+# the provider's discovery document and signing keys. Whether it runs is decided at startup
+# (`AUTH_METHODS`); without this feature it cannot be enabled.
+oidc = ["dep:rsauth-oidc"]
 # The embedded `auth` schema migrations and `schema_status` only, for a crate that runs the
 # migrate step: Postgres and sqlx, without HTTP, OpenAPI, or hashing crates.
 migrate = ["dep:rsauth-postgres", "dep:sqlx"]
@@ -38,6 +42,7 @@ rsauth-contracts = { workspace = true, optional = true }
 rsauth-core = { workspace = true }
 rsauth-crypto = { workspace = true, optional = true }
 rsauth-microsoft = { workspace = true, optional = true }
+rsauth-oidc = { workspace = true, optional = true }
 rsauth-postgres = { workspace = true, optional = true }
 # Names `PgPool` in the builder; the application picks the TLS backend.
 sqlx = { workspace = true, optional = true, features = ["postgres"] }

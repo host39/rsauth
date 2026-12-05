@@ -1,4 +1,5 @@
-//! `FakeVerifier`: a Microsoft token verifier that accepts only the tokens a test registers.
+//! `FakeVerifier`: a provider token verifier (Microsoft or OpenID Connect) that accepts only the
+//! tokens a test registers.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,8 @@ use crate::ports::IdentityVerifier;
 
 /// The tenant of [`FakeVerifier::identity`].
 pub const FAKE_TENANT: &str = "11111111-1111-1111-1111-111111111111";
+/// The issuer of [`FakeVerifier::openid`].
+pub const FAKE_ISSUER: &str = "https://auth.example.com";
 
 #[derive(Debug, Default)]
 pub struct FakeVerifier {
@@ -46,6 +49,27 @@ impl FakeVerifier {
             email.map(str::to_owned),
             name.map(str::to_owned),
         )
+    }
+
+    /// An OpenID Connect identity of [`FAKE_ISSUER`] with subject `subject`, the preferred
+    /// username `username`, and the `nonce` claim `nonce`.
+    pub fn openid(
+        subject: &str,
+        username: Option<&str>,
+        name: Option<&str>,
+        nonce: &str,
+    ) -> Identity {
+        Identity::new(
+            IdentityKey {
+                provider: Provider::Oidc,
+                tenant: FAKE_ISSUER.to_owned(),
+                subject: subject.to_owned(),
+            },
+            None,
+            name.map(str::to_owned),
+        )
+        .preferred_username(username.map(str::to_owned))
+        .nonce(Some(nonce.to_owned()))
     }
 
     /// How many tokens were checked, accepted or not.

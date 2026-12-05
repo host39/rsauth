@@ -20,6 +20,9 @@ import type { ErrorResponse } from "#generated/ErrorResponse";
 import type { ListUsersQuery } from "#generated/ListUsersQuery";
 import type { LoginRequest } from "#generated/LoginRequest";
 import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
+import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
+import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
+import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
@@ -38,6 +41,9 @@ export type { ListResponse } from "#generated/ListResponse";
 export type { ListUsersQuery } from "#generated/ListUsersQuery";
 export type { LoginRequest } from "#generated/LoginRequest";
 export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
+export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
+export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
+export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
@@ -70,6 +76,8 @@ export const authRoutes = {
   unlockUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/unlock`,
   approveUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/approve`,
   microsoftSetup: "/auth/microsoft/setup",
+  oidcSession: "/auth/oidc/session",
+  oidcSetup: "/auth/oidc/setup",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -104,7 +112,11 @@ export const USER_ROLES = [
 ] as const satisfies readonly UserRole[];
 
 /** Every sign-in method a server may enable. */
-export const SIGN_IN_METHODS = ["password", "microsoft"] as const satisfies readonly SignInMethod[];
+export const SIGN_IN_METHODS = [
+  "password",
+  "microsoft",
+  "oidc",
+] as const satisfies readonly SignInMethod[];
 
 /** Position in {@link USER_ROLES} (0 is the highest), or -1 for a value that is not a known role. */
 function rank(role: unknown): number {
@@ -219,6 +231,12 @@ export const userResponseSchema = z.object({
 /** A known sign-in method. */
 export const signInMethodSchema = z.enum(SIGN_IN_METHODS) satisfies z.ZodType<SignInMethod>;
 
+export const oidcProviderResponseSchema = z.object({
+  name: z.string(),
+  issuer: z.string(),
+  clientId: z.string(),
+}) satisfies z.ZodType<OidcProviderResponse>;
+
 export const setupStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
   registrationOpen: z.boolean(),
@@ -229,11 +247,23 @@ export const setupStatusResponseSchema = z.object({
     .transform((values): SignInMethod[] =>
       values.flatMap((value) => signInMethodSchema.safeParse(value).data ?? [])
     ),
+  /** The OpenID Connect provider, while the server enables `oidc`. */
+  oidc: oidcProviderResponseSchema.optional(),
 }) satisfies z.ZodType<SetupStatusResponse>;
 
 export const microsoftSetupRequestSchema = z.object({
   setupToken: z.string().min(1),
 }) satisfies z.ZodType<MicrosoftSetupRequest>;
+
+/** `POST /auth/oidc/session`: the ID token from the provider and the nonce the client sent. */
+export const oidcSessionRequestSchema = z.object({
+  idToken: z.string().min(1).max(16 * 1024),
+  nonce: z.string().min(1).max(512),
+}) satisfies z.ZodType<OidcSessionRequest>;
+
+export const oidcSetupRequestSchema = z.object({
+  setupToken: z.string().min(1),
+}) satisfies z.ZodType<OidcSetupRequest>;
 
 export const registerRequestSchema = z.object({
   username,
@@ -295,11 +325,11 @@ export const updateUserRequestSchema = z.object({
 
 /** `GET /auth/setup` */
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
-/** `POST /auth/register` and `POST /auth/login` */
+/** `POST /auth/register`, `POST /auth/login`, and `POST /auth/oidc/session` */
 export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
 /**
  * `GET` and `PATCH /auth/me`, `GET`, `POST`, and `PATCH /admin/users[/{id}]`,
- * `POST /admin/users/{id}/approve`, and `POST /auth/microsoft/setup`
+ * `POST /admin/users/{id}/approve`, `POST /auth/microsoft/setup`, and `POST /auth/oidc/setup`
  */
 export const userBodySchema = detailsResponseSchema(userResponseSchema);
 /** `GET /auth/sessions` */

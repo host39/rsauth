@@ -1,5 +1,6 @@
-//! External identities: accounts at an identity provider (Microsoft Entra ID) that are linked to
-//! local accounts, and what a verified provider token says about its holder.
+//! External identities: accounts at an identity provider (Microsoft Entra ID, or any OpenID
+//! Connect provider) that are linked to local accounts, and what a verified provider token says
+//! about its holder.
 
 use std::fmt;
 use std::str::FromStr;
@@ -7,18 +8,22 @@ use std::str::FromStr;
 use crate::error::AuthError;
 use crate::values::{DisplayName, Username};
 
-/// An identity provider whose tokens RsAuth accepts. Stored as text (`microsoft`); more
+/// An identity provider whose tokens RsAuth accepts. Stored as text (`microsoft`, `oidc`); more
 /// providers may come, so match with a wildcard arm.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Provider {
     Microsoft,
+    /// An OpenID Connect provider configured by its issuer URL (the issuer is the key's
+    /// `tenant`).
+    Oidc,
 }
 
 impl Provider {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Microsoft => "microsoft",
+            Self::Oidc => "oidc",
         }
     }
 }
@@ -35,9 +40,10 @@ impl FromStr for Provider {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "microsoft" => Ok(Self::Microsoft),
+            "oidc" => Ok(Self::Oidc),
             _ => Err(AuthError::validation(
                 "provider",
-                "Identity provider must be microsoft.",
+                "Identity provider must be microsoft or oidc.",
             )),
         }
     }
@@ -45,7 +51,7 @@ impl FromStr for Provider {
 
 /// Who someone is at a provider, by the provider's stable ids: never by the email or name, which
 /// people and directory administrators can change. For Microsoft these are the tenant id (`tid`)
-/// and the object id (`oid`).
+/// and the object id (`oid`); for OpenID Connect the issuer (`iss`) and the subject (`sub`).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct IdentityKey {
     pub provider: Provider,
@@ -53,8 +59,8 @@ pub struct IdentityKey {
     pub subject: String,
 }
 
-/// What a verified provider token says about its holder: the stable key, plus the email and
-/// name, which only seed a new account's username and display name.
+/// What a verified provider token says about its holder: the stable key, plus the email, the
+/// preferred username, and the name, which only seed a new account's username and display name.
 ///
 /// Built by the provider adapter with [`Identity::new`] after it verified the token.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +69,12 @@ pub struct Identity {
     pub key: IdentityKey,
     pub email: Option<String>,
     pub name: Option<String>,
+    /// The username the provider suggests (OpenID Connect `preferred_username`); preferred over
+    /// the email when a new account's username is derived. Never selects an account.
+    pub preferred_username: Option<String>,
+    /// The `nonce` claim of an OpenID Connect ID token, which the service compares with the
+    /// nonce the client started its sign-in with.
+    pub nonce: Option<String>,
 }
 
 /// Username of a new account when neither the email nor the subject yields one.
@@ -70,22 +82,47 @@ const FALLBACK_USERNAME: &str = "user";
 
 impl Identity {
     pub fn new(key: IdentityKey, email: Option<String>, name: Option<String>) -> Self {
-        Self { key, email, name }
+        Self {
+            key,
+            email,
+            name,
+            preferred_username: None,
+            nonce: None,
+        }
+    }
+
+    /// The same identity with the username the provider suggests.
+    #[must_use]
+    pub fn preferred_username(mut self, username: Option<String>) -> Self {
+        self.preferred_username = username;
+        self
+    }
+
+    /// The same identity with the token's `nonce` claim.
+    #[must_use]
+    pub fn nonce(mut self, nonce: Option<String>) -> Self {
+        self.nonce = nonce;
+        self
     }
 
     /// The username a new account linked to this identity starts with, with `_<suffix>`
     /// appended when given (the service retries with a suffix while the name is taken). It is
-    /// the part of the email before `@` (or the subject without one), lowercased, with every run
-    /// of characters a username cannot hold turned into one `_`, and cut so the suffix fits in
-    /// [`Username::MAX_CHARS`].
+    /// the preferred username (its part before `@` when it holds one), else the part of the email
+    /// before `@`, else the subject, lowercased, with every run of characters a username cannot
+    /// hold turned into one `_`, and cut so the suffix fits in [`Username::MAX_CHARS`].
     pub fn username(&self, suffix: Option<&str>) -> Username {
-        let source = self
+        let preferred = self
+            .preferred_username
+            .as_deref()
+            .map(|name| name.split_once('@').map_or(name, |(local, _)| local))
+            .filter(|name| name.chars().any(|char| char.is_ascii_alphanumeric()));
+        let email = self
             .email
             .as_deref()
             .and_then(|email| email.split_once('@'))
             .map(|(local, _)| local)
-            .filter(|local| !local.is_empty())
-            .unwrap_or(&self.key.subject);
+            .filter(|local| !local.is_empty());
+        let source = preferred.or(email).unwrap_or(&self.key.subject);
         let mut base = String::new();
         for char in source.chars() {
             if char.is_ascii_alphanumeric() {
@@ -171,7 +208,32 @@ mod tests {
             Provider::Microsoft
         );
         assert_eq!(Provider::Microsoft.to_string(), "microsoft");
+        assert_eq!("oidc".parse::<Provider>().expect("known"), Provider::Oidc);
+        assert_eq!(Provider::Oidc.to_string(), "oidc");
         assert!("google".parse::<Provider>().is_err());
+    }
+
+    fn preferred(value: &str, email: Option<&str>) -> String {
+        identity(email, None)
+            .preferred_username(Some(value.to_owned()))
+            .username(None)
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn usernames_prefer_the_preferred_username() {
+        assert_eq!(preferred("John.Doe", Some("jd@example.com")), "john_doe");
+        assert_eq!(preferred("jane@example.com", None), "jane");
+        assert_eq!(preferred("Admin; DROP TABLE", None), "admin_drop_table");
+        // Nothing usable in it: the email, then the subject.
+        assert_eq!(preferred("ééé", Some("jd@example.com")), "jd_user");
+        assert_eq!(
+            preferred("@example.com", None),
+            "22222222_2222_2222_2222_22222222"
+        );
+        let long = preferred(&"x".repeat(200), None);
+        assert_eq!(long.len(), Username::MAX_CHARS);
     }
 
     #[test]

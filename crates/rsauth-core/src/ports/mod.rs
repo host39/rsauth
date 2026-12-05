@@ -1,6 +1,6 @@
 //! Ports implemented by adapter crates: `Clock`, `PasswordHasher`, `TokenIssuer`,
 //! `UserRepository`, and `SessionRepository`, bundled as `Ports` for the services, plus the
-//! optional `IdentityVerifier` and `IdentityRepository` of Microsoft sign-in.
+//! optional `IdentityVerifier` and `IdentityRepository` of Microsoft and OpenID Connect sign-in.
 //!
 //! Every async method returns `AuthResult<_>`; traits are `Send + Sync` and used as
 //! `Arc<dyn Trait>`. Infrastructure failures surface as `AuthError::internal("rsauth.<area>...")`.
@@ -25,7 +25,8 @@ pub use crate::ports::users::UserRepository;
 /// adapters; tests fill it with the in-memory fakes from the `testing` module.
 ///
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
-/// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`]), so code
+/// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
+/// [`Ports::oidc`]), so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
 #[derive(Clone)]
@@ -41,6 +42,9 @@ pub struct Ports {
     /// The Microsoft token verifier; needed for Microsoft sign-in (the `rsauth` facade builds
     /// the default one from the configuration when it is not set).
     pub microsoft: Option<Arc<dyn IdentityVerifier>>,
+    /// The OpenID Connect ID token verifier; needed for OpenID Connect sign-in (the `rsauth`
+    /// facade builds the default one from the configuration when it is not set).
+    pub oidc: Option<Arc<dyn IdentityVerifier>>,
 }
 
 impl Ports {
@@ -59,6 +63,7 @@ impl Ports {
             clock,
             identities: None,
             microsoft: None,
+            oidc: None,
         }
     }
 
@@ -73,6 +78,13 @@ impl Ports {
     #[must_use]
     pub fn microsoft(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
         self.microsoft = Some(verifier);
+        self
+    }
+
+    /// The OpenID Connect ID token verifier.
+    #[must_use]
+    pub fn oidc(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
+        self.oidc = Some(verifier);
         self
     }
 }

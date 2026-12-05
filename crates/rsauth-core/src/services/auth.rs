@@ -1,6 +1,7 @@
 //! `AuthService`: what every sign-in method shares. It holds the services of the enabled methods
-//! ([`PasswordService`], [`MicrosoftService`]) and nothing of the others, sends each bearer token
-//! to the one method that issues tokens of its shape, and serves what does not depend on the
+//! ([`PasswordService`], [`MicrosoftService`], [`OidcService`]) and nothing of the others, plus
+//! the [`SessionService`] while a method that issues sessions is enabled. It sends each bearer
+//! token to the one place that issues tokens of its shape, and serves what does not depend on the
 //! method: setup status, the caller's account, approval of pending accounts, and account reads
 //! for background work.
 
@@ -10,9 +11,11 @@ use crate::config::AuthConfig;
 use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
-use crate::services::inputs::{Registration, SetupStatus, SignedIn};
+use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
 use crate::services::microsoft::MicrosoftService;
+use crate::services::oidc::OidcService;
 use crate::services::password::PasswordService;
+use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
 use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
 
@@ -20,14 +23,18 @@ pub struct AuthService {
     users: Arc<dyn UserRepository>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
+    sessions: Option<Arc<SessionService>>,
     password: Option<Arc<PasswordService>>,
     microsoft: Option<Arc<MicrosoftService>>,
+    oidc: Option<Arc<OidcService>>,
 }
 
 impl AuthService {
     /// Starts the services of the enabled sign-in methods ([`AuthConfig::methods`]) and only
-    /// those: password sign-in computes its dummy hash here, and Microsoft sign-in needs
-    /// [`Ports::microsoft`] and [`Ports::identities`]. The setup token is hashed (or generated
+    /// those: password sign-in computes its dummy hash here, Microsoft sign-in needs
+    /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`]
+    /// and [`Ports::identities`]. Sessions are served while password or OpenID Connect sign-in is
+    /// enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
         let setup = Arc::new(Setup::new(&ports, &config).await?);
@@ -39,18 +46,35 @@ impl AuthService {
             )?)),
             None => None,
         };
-        let password = if config.enabled(AuthMethod::Password) {
-            let service = PasswordService::new(ports.clone(), config.clone(), setup).await?;
-            Some(Arc::new(service))
-        } else {
-            None
+        let sessions = config
+            .sessions()
+            .then(|| Arc::new(SessionService::new(&ports, config.clone())));
+        let oidc = match (config.oidc(), &sessions) {
+            (Some(settings), Some(sessions)) => Some(Arc::new(OidcService::new(
+                &ports,
+                settings,
+                sessions.clone(),
+                setup.clone(),
+            )?)),
+            _ => None,
+        };
+        let password = match &sessions {
+            Some(sessions) if config.enabled(AuthMethod::Password) => {
+                let service =
+                    PasswordService::new(ports.clone(), config.clone(), setup, sessions.clone())
+                        .await?;
+                Some(Arc::new(service))
+            }
+            _ => None,
         };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
             config,
+            sessions,
             password,
             microsoft,
+            oidc,
         })
     }
 
@@ -68,6 +92,17 @@ impl AuthService {
         self.microsoft.as_ref()
     }
 
+    /// OpenID Connect sign-in, while `oidc` is enabled.
+    pub fn oidc(&self) -> Option<&Arc<OidcService>> {
+        self.oidc.as_ref()
+    }
+
+    /// The sessions of password and OpenID Connect sign-in (verification, the caller's list,
+    /// sign-out, revocation), while either is enabled.
+    pub fn session_service(&self) -> Option<&Arc<SessionService>> {
+        self.sessions.as_ref()
+    }
+
     /// Whether first-run setup is still open (no active administrator exists), whether
     /// password sign-ups are open, and which sign-in methods are enabled.
     pub async fn setup_status(&self) -> AuthResult<SetupStatus> {
@@ -75,6 +110,11 @@ impl AuthService {
             needs_setup: self.users.administrators().await? == 0,
             registration_open: self.password.is_some() && self.config.registration_open(),
             methods: self.config.methods().to_vec(),
+            oidc: self.config.oidc().map(|oidc| OidcProvider {
+                name: oidc.name().to_owned(),
+                issuer: oidc.issuer().to_owned(),
+                client_id: oidc.client_id().to_owned(),
+            }),
         })
     }
 
@@ -93,9 +133,10 @@ impl AuthService {
     /// Checks a bearer token and returns the caller, pending accounts included
     /// (`Principal::pending` tells), for routes where the application decides what a pending
     /// account may do. A token with a `.` is a JSON Web Token, which only Microsoft sign-in
-    /// accepts; any other is a session token of password sign-in. Each kind goes only to its own
-    /// method, and while that method is not enabled the token is refused (`Unauthorized`)
-    /// without being read.
+    /// accepts; any other is a session token, which password and OpenID Connect sign-in issue.
+    /// Each kind goes only to its own place, and while no method that issues it is enabled the
+    /// token is refused (`Unauthorized`) without being read. A session verifies only while the
+    /// method it was established with is enabled.
     pub async fn identify(&self, bearer: &str) -> AuthResult<Principal> {
         if bearer.is_empty() {
             return Err(AuthError::Unauthorized);
@@ -106,8 +147,8 @@ impl AuthService {
                 None => Err(AuthError::Unauthorized),
             }
         } else {
-            match &self.password {
-                Some(password) => password.verify(bearer).await,
+            match &self.sessions {
+                Some(sessions) => sessions.verify(bearer).await,
                 None => Err(AuthError::Unauthorized),
             }
         }
@@ -170,12 +211,13 @@ impl AuthService {
     }
 
     /// Deletes expired sessions and the sign-in failures of usernames without an account that
-    /// no longer count; returns how many rows in all (none while password sign-in is off).
-    /// Applications call it periodically (hourly is plenty).
+    /// no longer count; returns how many rows in all (none while no method that issues sessions
+    /// is enabled). Applications call it periodically (hourly is plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
-        match &self.password {
-            Some(password) => password.purge().await,
-            None => Ok(0),
+        match (&self.password, &self.sessions) {
+            (Some(password), _) => password.purge().await,
+            (None, Some(sessions)) => sessions.purge().await,
+            (None, None) => Ok(0),
         }
     }
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::{AuthConfig, MicrosoftConfig};
+use crate::config::{AuthConfig, MicrosoftConfig, OidcConfig};
 use crate::entities::{Identity, IdentityKey, NewUser, Principal, Session, User};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -15,7 +15,7 @@ use crate::ports::{
 };
 use crate::services::fixture::{PASSWORD, SETUP, client, registration};
 use crate::services::{AdminService, AuthService, NewAccount, UserChanges};
-use crate::testing::{FAKE_TENANT, FakeVerifier, Fakes};
+use crate::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
 use crate::values::{AuthMethod, Password, Role, SessionId, TokenHash, UserId, Username};
 
 const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -112,30 +112,51 @@ fn microsoft() -> MicrosoftConfig {
         .expect("valid")
 }
 
+fn oidc() -> OidcConfig {
+    OidcConfig::builder(FAKE_ISSUER, "my-app")
+        .build()
+        .expect("valid")
+}
+
+const NONCE: &str = "nonce-for-tests";
+
 fn config(methods: &[AuthMethod]) -> AuthConfig {
     AuthConfig::builder()
         .methods(methods.to_vec())
         .microsoft(microsoft())
+        .oidc(oidc())
         .setup_token(SETUP)
         .build()
         .expect("valid config")
 }
 
-/// Fakes for the methods that are on; the password ports (hasher, sessions) are sealed.
+/// Fakes for Microsoft sign-in; the password and session ports (hasher, sessions) and the
+/// OpenID Connect verifier are sealed.
 fn microsoft_only(fakes: &Fakes) -> Ports {
     Ports {
         hasher: Arc::new(Sealed("password hasher")),
         sessions: Arc::new(Sealed("session")),
         ..fakes.ports()
     }
+    .oidc(Arc::new(Sealed("OpenID Connect verifier")))
 }
 
-/// Fakes for password sign-in; the Microsoft ports are sealed.
+/// Fakes for password sign-in; the Microsoft and OpenID Connect ports are sealed.
 fn password_only(fakes: &Fakes) -> Ports {
     fakes
         .ports()
         .microsoft(Arc::new(Sealed("Microsoft verifier")))
+        .oidc(Arc::new(Sealed("OpenID Connect verifier")))
         .identities(Arc::new(Sealed("identity")))
+}
+
+/// Fakes for OpenID Connect sign-in; the password hasher and the Microsoft verifier are sealed.
+fn oidc_only(fakes: &Fakes) -> Ports {
+    Ports {
+        hasher: Arc::new(Sealed("password hasher")),
+        ..fakes.ports()
+    }
+    .microsoft(Arc::new(Sealed("Microsoft verifier")))
 }
 
 fn alice() -> Identity {
@@ -164,6 +185,141 @@ async fn builds_only_the_enabled_methods() {
         .await
         .expect("starts without hashing anything");
     assert!(microsoft.password().is_none() && microsoft.microsoft().is_some());
+    assert!(microsoft.oidc().is_none() && microsoft.session_service().is_none());
+    let oidc = AuthService::new(oidc_only(&fakes), config(&[AuthMethod::Oidc]))
+        .await
+        .expect("starts without hashing anything");
+    assert!(oidc.password().is_none() && oidc.microsoft().is_none());
+    assert!(oidc.oidc().is_some() && oidc.session_service().is_some());
+    assert!(password.oidc().is_none() && password.session_service().is_some());
+}
+
+#[tokio::test]
+async fn oidc_sign_in_needs_its_ports() {
+    let fakes = Fakes::new();
+    let ports = Ports::new(
+        fakes.store.clone(),
+        fakes.store.clone(),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    )
+    .identities(fakes.store.clone());
+    let error = AuthService::new(ports, config(&[AuthMethod::Oidc]))
+        .await
+        .err()
+        .expect("missing verifier");
+    assert!(
+        matches!(&error, AuthError::Internal { key, .. } if key == "rsauth.oidc.ports-missing"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_oidc_only_password_and_microsoft_code_never_runs() {
+    let fakes = Fakes::new();
+    fakes.oidc.accept(
+        "id.alice",
+        FakeVerifier::openid("sub-alice", Some("alice"), None, NONCE),
+    );
+    let config = config(&[AuthMethod::Oidc]);
+    let auth = AuthService::new(oidc_only(&fakes), config.clone())
+        .await
+        .expect("starts");
+    let admin = AdminService::new(oidc_only(&fakes), &config);
+    // Web tokens are refused before they are read (the sealed Microsoft verifier would panic).
+    for token in ["jwt.alice", "id.alice", "a.b.c"] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    let signed = auth
+        .oidc()
+        .expect("oidc")
+        .sign_in("id.alice", NONCE, &client())
+        .await
+        .expect("signed in");
+    let principal = auth.identify(signed.token.expose()).await.expect("session");
+    assert_eq!(principal.method, AuthMethod::Oidc);
+    let root = auth
+        .oidc()
+        .expect("oidc")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("first administrator");
+    let actor = auth.verify(signed.token.expose()).await.expect("approved");
+    assert_eq!(actor.role, Role::Administrator);
+    // The password operations of administration fail before hashing.
+    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
+    let error = admin.create(&actor, account).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    // Administrative changes still revoke the account's sessions.
+    admin
+        .update(
+            &actor,
+            root.id,
+            UserChanges::new()
+                .display_name(crate::values::DisplayName::new("Root").expect("valid")),
+        )
+        .await
+        .expect("renamed");
+    assert!(auth.verify(signed.token.expose()).await.is_err(), "revoked");
+    auth.purge().await.expect("purged");
+    assert_eq!(fakes.hasher.hashes(), 0);
+}
+
+#[tokio::test]
+async fn sessions_of_a_disabled_method_stop_verifying() {
+    let fakes = Fakes::new();
+    fakes.oidc.accept(
+        "id.alice",
+        FakeVerifier::openid("sub-alice", Some("alice"), None, NONCE),
+    );
+    let both = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Oidc]),
+    )
+    .await
+    .expect("starts");
+    let password = both
+        .password()
+        .expect("password")
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect("registered");
+    let openid = both
+        .oidc()
+        .expect("oidc")
+        .sign_in("id.alice", NONCE, &client())
+        .await
+        .expect("signed in");
+    assert!(both.identify(password.token.expose()).await.is_ok());
+    assert!(both.identify(openid.token.expose()).await.is_ok());
+    // The same database, with only one of the methods on.
+    let oidc = AuthService::new(oidc_only(&fakes), config(&[AuthMethod::Oidc]))
+        .await
+        .expect("starts");
+    assert!(oidc.identify(openid.token.expose()).await.is_ok());
+    let error = oidc
+        .identify(password.token.expose())
+        .await
+        .expect_err("off");
+    assert!(matches!(error, AuthError::Unauthorized));
+    let password_only = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    assert!(
+        password_only
+            .identify(password.token.expose())
+            .await
+            .is_ok()
+    );
+    let error = password_only
+        .identify(openid.token.expose())
+        .await
+        .expect_err("off");
+    assert!(matches!(error, AuthError::Unauthorized));
 }
 
 #[tokio::test]

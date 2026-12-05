@@ -15,7 +15,9 @@ mod admin;
 mod auth;
 mod convert;
 mod microsoft;
+mod oidc;
 mod password;
+mod sessions;
 
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -46,11 +48,15 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Every method, administrators: `GET /admin/users`, `GET`, `PATCH`, and `DELETE
 ///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
 /// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
-///   `POST /auth/logout` (pending accounts too), `POST /auth/password`, `GET /auth/sessions`,
-///   `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`, and for administrators
-///   `POST /admin/users` (temporary password) and `POST /admin/users/{id}/unlock`.
+///   `POST /auth/password`, and for administrators `POST /admin/users` (temporary password) and
+///   `POST /admin/users/{id}/unlock`.
+/// - Password or OpenID Connect sign-in (the methods that issue sessions): `POST /auth/logout`
+///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
+///   `POST /auth/sessions/revoke-others`.
 /// - Microsoft sign-in: `POST /auth/microsoft/setup` (signed in, pending accounts too, rate
 ///   limited).
+/// - OpenID Connect sign-in: `POST /auth/oidc/session` (public, rate limited) and
+///   `POST /auth/oidc/setup` (signed in, pending accounts too, rate limited).
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -59,6 +65,8 @@ where
 {
     let password = state.auth().password().is_some();
     let microsoft = state.auth().microsoft().is_some();
+    let oidc = state.auth().oidc().is_some();
+    let sessions = state.auth().session_service().is_some();
     let limited = || middleware::from_fn_with_state(state.clone(), limit);
 
     let mut public = OpenApiRouter::default().routes(routes!(auth::setup));
@@ -73,15 +81,26 @@ where
         public = public
             .routes(routes!(password::register))
             .routes(routes!(password::login));
-        pending = pending.routes(routes!(password::logout));
         admin = admin
             .routes(routes!(admin::create))
             .routes(routes!(admin::unlock));
+        signed_in = signed_in.routes(routes!(password::change_password));
+    }
+    if sessions {
+        pending = pending.routes(routes!(sessions::logout));
         signed_in = signed_in
-            .routes(routes!(password::change_password))
-            .routes(routes!(password::sessions))
-            .routes(routes!(password::revoke))
-            .routes(routes!(password::revoke_others));
+            .routes(routes!(sessions::sessions))
+            .routes(routes!(sessions::revoke))
+            .routes(routes!(sessions::revoke_others));
+    }
+    if oidc {
+        public = public.routes(routes!(oidc::session));
+        router = router.merge(
+            OpenApiRouter::default()
+                .routes(routes!(oidc::setup))
+                .route_layer(state.guard().admit_pending())
+                .route_layer(limited()),
+        );
     }
     if microsoft {
         // The rate limit runs before the guard, so a flood never reaches token checks.
@@ -129,8 +148,9 @@ fn document(openapi: &mut OpenApi) {
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "Session token from `POST /auth/login` or `POST /auth/register`, or a \
-                         Microsoft Entra ID access token, depending on the enabled sign-in methods.",
+                        "Session token from `POST /auth/login`, `POST /auth/register`, or \
+                         `POST /auth/oidc/session`, or a Microsoft Entra ID access token, \
+                         depending on the enabled sign-in methods.",
                     ))
                     .build(),
             ),

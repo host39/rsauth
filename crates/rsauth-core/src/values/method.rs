@@ -7,7 +7,8 @@ use crate::error::AuthError;
 
 /// A sign-in method: how a caller proved who they are. `password` signs in with a username and
 /// password and then uses an opaque session token; `microsoft` presents a Microsoft Entra ID
-/// access token on every request. `totp` and `passkey` come later, so match with a wildcard arm.
+/// access token on every request; `oidc` exchanges an OpenID Connect ID token once for an opaque
+/// session token. `totp` and `passkey` come later, so match with a wildcard arm.
 ///
 /// The methods a server accepts are chosen at startup (`AUTH_METHODS`); see
 /// [`crate::AuthConfig::methods`].
@@ -16,6 +17,7 @@ use crate::error::AuthError;
 pub enum AuthMethod {
     Password,
     Microsoft,
+    Oidc,
 }
 
 impl AuthMethod {
@@ -29,6 +31,7 @@ impl AuthMethod {
         match self {
             Self::Password => "password",
             Self::Microsoft => "microsoft",
+            Self::Oidc => "oidc",
         }
     }
 }
@@ -46,9 +49,10 @@ impl FromStr for AuthMethod {
         match value {
             "password" => Ok(Self::Password),
             "microsoft" => Ok(Self::Microsoft),
+            "oidc" => Ok(Self::Oidc),
             _ => Err(AuthError::validation(
                 "method",
-                "Sign-in method must be password or microsoft.",
+                "Sign-in method must be password, microsoft, or oidc.",
             )),
         }
     }
@@ -112,6 +116,11 @@ mod tests {
             AuthMethod::Microsoft
         );
         assert_eq!(AuthMethod::Microsoft.to_string(), "microsoft");
+        assert_eq!(
+            "oidc".parse::<AuthMethod>().expect("known"),
+            AuthMethod::Oidc
+        );
+        assert_eq!(AuthMethod::Oidc.to_string(), "oidc");
         assert_eq!("aal1".parse::<Assurance>().expect("known"), Assurance::Aal1);
         assert_eq!(Assurance::Aal1.to_string(), "aal1");
     }

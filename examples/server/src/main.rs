@@ -6,8 +6,10 @@
 //! 3. Builds `RsAuth` on the pool, which checks the `auth` schema.
 //! 4. Mounts the auth routes of the enabled sign-in methods (`AUTH_METHODS`), a guarded
 //!    `GET /api/widgets`, and `GET /api/welcome`, which also answers pending accounts (a first
-//!    Microsoft sign-in creates those), under `/api`, merged into one OpenAPI document served at
-//!    `/api/openapi.json`.
+//!    Microsoft or OpenID Connect sign-in creates those), under `/api`, merged into one OpenAPI
+//!    document served at `/api/openapi.json`. With `AUTH_METHODS=oidc` and the `AUTH_OIDC_*`
+//!    variables, the web app exchanges the ID token it got from the provider at
+//!    `POST /api/auth/oidc/session` and then uses the session token like any other.
 //! 5. Serves with `ConnectInfo`, so per-IP limits see the client address.
 //!
 //! `EXAMPLE_ADDR` sets the listen address (default `127.0.0.1:3100`).
@@ -171,8 +173,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
-    use rsauth::testing::{FAKE_TENANT, FakeVerifier, Fakes};
-    use rsauth::{AuthMethod, MicrosoftConfig};
+    use rsauth::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
+    use rsauth::{AuthMethod, MicrosoftConfig, OidcConfig};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -292,6 +294,48 @@ mod tests {
         assert_eq!(body["code"], "ACCOUNT_PENDING");
         let (status, _) = send(&router, call("/api/auth/login")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "password sign-in is off");
+    }
+
+    #[tokio::test]
+    async fn oidc_sign_in_exchanges_an_id_token_for_a_session() {
+        let fakes = Fakes::new();
+        fakes.oidc.accept(
+            "id.jane",
+            FakeVerifier::openid("sub-jane", Some("jane"), None, "nonce-1"),
+        );
+        let oidc = OidcConfig::builder(FAKE_ISSUER, "my-app")
+            .name("Example SSO")
+            .build()
+            .expect("valid");
+        let config = AuthConfig::builder()
+            .methods(vec![AuthMethod::Oidc])
+            .oidc(oidc)
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config");
+        let auth = RsAuth::builder()
+            .ports(fakes.ports())
+            .config(config)
+            .build()
+            .await
+            .expect("built");
+        let router = app(&auth);
+        let exchange = Request::post("/api/auth/oidc/session")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "idToken": "id.jane", "nonce": "nonce-1" }).to_string(),
+            ))
+            .expect("valid request");
+        let (status, body) = send(&router, exchange).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let token = body["data"]["token"].as_str().expect("session token");
+        let welcome = Request::get("/api/welcome")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("valid request");
+        let (status, body) = send(&router, welcome).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "username": "jane", "pending": true }));
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ pub use crate::testing::clock::FakeClock;
 pub use crate::testing::hasher::FakeHasher;
 pub use crate::testing::store::MemoryStore;
 pub use crate::testing::tokens::FakeTokens;
-pub use crate::testing::verifier::{FAKE_TENANT, FakeVerifier};
+pub use crate::testing::verifier::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier};
 
 use crate::ports::Ports;
 
@@ -39,6 +39,8 @@ pub struct Fakes {
     pub store: Arc<MemoryStore>,
     pub tokens: Arc<FakeTokens>,
     pub verifier: Arc<FakeVerifier>,
+    /// Checks OpenID Connect ID tokens (used only while the configuration enables `oidc`).
+    pub oidc: Arc<FakeVerifier>,
 }
 
 impl Fakes {
@@ -46,8 +48,9 @@ impl Fakes {
         Self::default()
     }
 
-    /// The fakes as service ports. `store` serves as every repository, and `verifier` checks
-    /// Microsoft tokens (used only while the configuration enables Microsoft sign-in).
+    /// The fakes as service ports. `store` serves as every repository, `verifier` checks
+    /// Microsoft tokens and `oidc` OpenID Connect ID tokens (each used only while the
+    /// configuration enables its method).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -58,5 +61,6 @@ impl Fakes {
         )
         .identities(self.store.clone())
         .microsoft(self.verifier.clone())
+        .oidc(self.oidc.clone())
     }
 }
