@@ -14,10 +14,14 @@ const LIBRARY_CRATES = [
   "rsauth-core",
   "rsauth-crypto",
   "rsauth-microsoft",
+  "rsauth-oidc",
   "rsauth-postgres",
 ];
 
-/** HTTP client crates. Only `rsauth-microsoft` makes outbound requests (the tenant's keys). */
+/** The adapters that fetch an identity provider's signing keys, the only outbound requests. */
+const KEY_FETCHERS = ["rsauth-microsoft", "rsauth-oidc"];
+
+/** HTTP client crates. Only the key fetchers make outbound requests (provider signing keys). */
 const HTTP_CLIENTS = ["hyper-rustls", "hyper-util", "reqwest", "rustls-native-certs"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
@@ -35,6 +39,7 @@ export default {
         "rsauth-contracts",
         "rsauth-crypto",
         "rsauth-microsoft",
+        "rsauth-oidc",
         "rsauth-postgres",
         "argon2",
         "axum",
@@ -64,14 +69,38 @@ export default {
       comment:
         "rsauth-microsoft implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
       from: "rsauth-microsoft",
-      to: ["rsauth-axum", "rsauth-crypto", "rsauth-postgres", "axum", "sqlx", "argon2"],
+      to: [
+        "rsauth-axum",
+        "rsauth-crypto",
+        "rsauth-oidc",
+        "rsauth-postgres",
+        "axum",
+        "sqlx",
+        "argon2",
+      ],
+    },
+    {
+      name: "oidc-no-infrastructure",
+      severity: "error",
+      comment:
+        "rsauth-oidc implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
+      from: "rsauth-oidc",
+      to: [
+        "rsauth-axum",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-postgres",
+        "axum",
+        "sqlx",
+        "argon2",
+      ],
     },
     {
       name: "postgres-no-http",
       severity: "error",
       comment: "rsauth-postgres implements core ports only: no HTTP, OpenAPI, or crypto crates",
       from: "rsauth-postgres",
-      to: ["rsauth-axum", "rsauth-crypto", "rsauth-microsoft", "axum", "utoipa"],
+      to: ["rsauth-axum", "rsauth-crypto", "rsauth-microsoft", "rsauth-oidc", "axum", "utoipa"],
     },
     {
       name: "contracts-transport-only",
@@ -86,7 +115,7 @@ export default {
       comment:
         "rsauth-axum talks to core services only; the facade wires the storage and crypto adapters",
       from: "rsauth-axum",
-      to: ["rsauth-crypto", "rsauth-microsoft", "rsauth-postgres", "sqlx"],
+      to: ["rsauth-crypto", "rsauth-microsoft", "rsauth-oidc", "rsauth-postgres", "sqlx"],
     },
     {
       name: "example-uses-facade",
@@ -100,24 +129,25 @@ export default {
         "rsauth-core",
         "rsauth-crypto",
         "rsauth-microsoft",
+        "rsauth-oidc",
         "rsauth-postgres",
       ],
     },
-    ...LIBRARY_CRATES.filter((from) => from !== "rsauth-microsoft").map((from) => ({
+    ...LIBRARY_CRATES.filter((from) => !KEY_FETCHERS.includes(from)).map((from) => ({
       name: "no-outbound-http",
       severity: "error",
       comment:
-        "only rsauth-microsoft makes outbound HTTP calls (the tenant's signing keys); everything else stays client-free",
+        "only rsauth-microsoft and rsauth-oidc make outbound HTTP calls (provider signing keys); everything else stays client-free",
       from,
       to: HTTP_CLIENTS,
     })),
-    {
-      name: "microsoft-reqwest-free",
+    ...KEY_FETCHERS.map((from) => ({
+      name: "fetch-reqwest-free",
       severity: "error",
       comment:
         "the key fetch uses hyper and rustls, which the stack already has; keep it reqwest-free",
-      from: "rsauth-microsoft",
+      from,
       to: ["reqwest"],
-    },
+    })),
   ],
 };

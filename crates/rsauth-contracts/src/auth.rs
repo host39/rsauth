@@ -1,5 +1,6 @@
 //! DTOs for the `/auth/*` routes: setup status, register, login, profile, password, sessions,
-//! and the Microsoft setup route.
+//! the Microsoft setup route, and OpenID Connect sign-in and setup. Email sign-in has its own
+//! module (`email`).
 //!
 //! Types that carry a password or a token print `***` in `Debug`, so they cannot leak into logs.
 
@@ -27,17 +28,28 @@ pub enum SignInMethod {
     Password,
     /// A Microsoft Entra ID access token on every request.
     Microsoft,
+    /// An OpenID Connect ID token exchanged for a session (`POST /auth/oidc/session`).
+    Oidc,
+    /// A code or link mailed to the address, redeemed for a session (`POST /auth/email/verify`).
+    Email,
 }
 
 impl SignInMethod {
     /// Every method.
-    pub const ALL: [SignInMethod; 2] = [SignInMethod::Password, SignInMethod::Microsoft];
+    pub const ALL: [SignInMethod; 4] = [
+        SignInMethod::Password,
+        SignInMethod::Microsoft,
+        SignInMethod::Oidc,
+        SignInMethod::Email,
+    ];
 
-    /// The wire value: `password` or `microsoft`.
+    /// The wire value: `password`, `microsoft`, `oidc`, or `email`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Password => "password",
             Self::Microsoft => "microsoft",
+            Self::Oidc => "oidc",
+            Self::Email => "email",
         }
     }
 
@@ -51,12 +63,12 @@ impl SignInMethod {
 
 /// `GET /auth/setup`: what a first-run or sign-in screen needs to know.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::SetupStatusResponse)]
 pub struct SetupStatusResponse {
     /// No active administrator exists yet: the first one needs the setup token (with
-    /// `POST /auth/register`, or `POST /auth/microsoft/setup`).
+    /// `POST /auth/register`, `POST /auth/microsoft/setup`, or `POST /auth/oidc/setup`).
     pub needs_setup: bool,
     /// Anyone may sign up with a password once the first account exists.
     pub registration_open: bool,
@@ -64,6 +76,66 @@ pub struct SetupStatusResponse {
     /// release does not know (from a newer server) is skipped when reading.
     #[serde(default, deserialize_with = "known_methods")]
     pub methods: Vec<SignInMethod>,
+    /// The OpenID Connect provider to sign in with, while `oidc` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcProviderResponse>,
+}
+
+/// The OpenID Connect provider of a server (`GET /auth/setup`): what the sign-in screen shows,
+/// and what the client's authorization request needs (the issuer's discovery document names the
+/// authorization and token endpoints).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OidcProviderResponse)]
+pub struct OidcProviderResponse {
+    /// The provider's name for sign-in screens, for example `Example SSO`.
+    pub name: String,
+    /// The issuer URL.
+    pub issuer: String,
+    /// The client id to request tokens for.
+    pub client_id: String,
+}
+
+/// `POST /auth/oidc/session`: the ID token the client got from the provider (authorization code
+/// flow with PKCE), with the nonce it sent in its authorization request.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OidcSessionRequest)]
+pub struct OidcSessionRequest {
+    pub id_token: String,
+    /// The `nonce` of the authorization request; the ID token's `nonce` claim must equal it.
+    pub nonce: String,
+}
+
+impl fmt::Debug for OidcSessionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OidcSessionRequest")
+            .field("id_token", &REDACTED)
+            .field("nonce", &REDACTED)
+            .finish()
+    }
+}
+
+/// `POST /auth/oidc/setup`: the setup token that makes the caller, signed in with OpenID
+/// Connect, the first administrator.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OidcSetupRequest)]
+pub struct OidcSetupRequest {
+    pub setup_token: String,
+}
+
+impl fmt::Debug for OidcSetupRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OidcSetupRequest")
+            .field("setup_token", &REDACTED)
+            .finish()
+    }
 }
 
 /// The methods of a list whose values this release knows; the others are skipped.
@@ -280,6 +352,7 @@ mod tests {
                 disabled: false,
                 pending: false,
                 locked_until: None,
+                email: None,
                 created_at: at,
                 updated_at: at,
             },
@@ -287,7 +360,16 @@ mod tests {
         let setup = MicrosoftSetupRequest {
             setup_token: "secret-setup-token".to_owned(),
         };
-        let printed = format!("{register:?} {login:?} {change:?} {signed:?} {setup:?}");
+        let session = OidcSessionRequest {
+            id_token: "secret-id-token".to_owned(),
+            nonce: "secret-nonce".to_owned(),
+        };
+        let oidc_setup = OidcSetupRequest {
+            setup_token: "secret-setup-token".to_owned(),
+        };
+        let printed = format!(
+            "{register:?} {login:?} {change:?} {signed:?} {setup:?} {session:?} {oidc_setup:?}"
+        );
         assert!(!printed.contains("secret"), "{printed}");
         assert!(printed.contains("alice"));
     }
@@ -298,6 +380,7 @@ mod tests {
             needs_setup: false,
             registration_open: false,
             methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
+            oidc: None,
         };
         assert_eq!(
             serde_json::to_value(&status).expect("serializes"),
@@ -319,6 +402,24 @@ mod tests {
             assert_eq!(SignInMethod::parse(method.as_str()), Some(method));
         }
         assert_eq!(SignInMethod::parse("saml"), None);
+        let oidc = SetupStatusResponse {
+            needs_setup: false,
+            registration_open: false,
+            methods: vec![SignInMethod::Oidc],
+            oidc: Some(OidcProviderResponse {
+                name: "Example SSO".to_owned(),
+                issuer: "https://auth.example.com".to_owned(),
+                client_id: "my-app".to_owned(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&oidc).expect("serializes")["oidc"],
+            serde_json::json!({
+                "name": "Example SSO",
+                "issuer": "https://auth.example.com",
+                "clientId": "my-app",
+            })
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Integration Guide
 
-How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, and Microsoft sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, and email sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
@@ -110,7 +110,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_METHODS` | `password` | Enabled sign-in methods: `password`, `microsoft`, or `password,microsoft`. A method that is off has no routes and its tokens are refused unread |
+| `AUTH_METHODS` | `password` | Enabled sign-in methods, comma-separated: `password`, `microsoft`, `oidc` (for example `password,oidc`). A method that is off has no routes and its tokens are refused unread |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -122,8 +122,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 
-- The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`.
-- While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
+- The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`, and the `AUTH_OIDC_*` variables of [OpenID Connect sign-in](#12-openid-connect-sign-in) only while `oidc` is.
+- While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft or OpenID Connect setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
 - Behind a reverse proxy, list the proxy in `AUTH_TRUSTED_PROXIES`, or every client shares the proxy's address in the per-IP limits.
 - Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
 - Document the `AUTH_*` variables with the application's own environment variables.
@@ -667,7 +667,286 @@ let auth = RsAuth::builder().ports(fakes.ports()).config(config).build().await?;
 
 Against a real database, pass a verifier of your own to `RsAuth::builder().pool(pool).microsoft_verifier(...)`, available with the `testing` feature (enable it in `[dev-dependencies]` only), so production builds cannot skip signature checks this way.
 
-## 12. Upgrade
+## 12. OpenID Connect Sign-In
+
+With `oidc` in `AUTH_METHODS`, people sign in at a standard OpenID Connect provider (Authelia, Keycloak, authentik, and others), configured by its issuer URL. The web app runs the authorization code flow with PKCE against the provider itself, then exchanges the ID token it gets for an RsAuth session at `POST /auth/oidc/session`. From then on it sends the session token as `Authorization: Bearer`, exactly like a password session: the sessions can be listed, revoked, and signed out, and the provider's tokens never reach the API again. The reasons are in [ADR-005](./adr/005-openid-connect.md).
+
+### Register the Client at the Provider
+
+Register a public client (no client secret) that uses the authorization code flow with PKCE `S256`, the scopes `openid profile email`, and ID tokens signed with an asymmetric algorithm. For Authelia (verify the keys against the documentation of your Authelia version):
+
+```yaml
+identity_providers:
+  oidc:
+    cors:
+      endpoints: ['token']
+      allowed_origins_from_client_redirect_uris: true
+    clients:
+      - client_id: 'my-app'
+        client_name: 'My App'
+        public: true
+        token_endpoint_auth_method: 'none'
+        authorization_policy: 'two_factor'
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        redirect_uris:
+          - 'https://my-app.example.com/auth/callback'
+        scopes: ['openid', 'profile', 'email']
+        response_types: ['code']
+        grant_types: ['authorization_code']
+        id_token_signed_response_alg: 'RS256'
+```
+
+The `cors` block lets the browser call the token endpoint from the web app's origin. The issuer is Authelia's own URL, for example `https://auth.example.com`. Who may sign in is decided at the provider (`authorization_policy`, access control rules) and by `AUTH_OIDC_NEW_ACCOUNTS`.
+
+### Configure the Server
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_OIDC_ISSUER` | required | The provider's issuer URL, exactly as its discovery document and tokens state it (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`) |
+| `AUTH_OIDC_CLIENT_ID` | required | The client id registered at the provider; every ID token must name it in `aud` |
+| `AUTH_OIDC_NAME` | `OpenID Connect` | The provider's name for sign-in buttons, returned by `GET /auth/setup` |
+| `AUTH_OIDC_ALGORITHMS` | `RS256,ES256` | Accepted signature algorithms: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`. `none` and `HS*` are always refused |
+| `AUTH_OIDC_CLOCK_SKEW_SECS` | `60` | Allowed clock difference for `exp`, `nbf`, and `iat` (0 to 600) |
+| `AUTH_OIDC_KEYS_URL` | empty | Only for providers that publish their keys on another origin than the issuer: the exact `jwks_uri` to trust |
+| `AUTH_OIDC_NEW_ACCOUNTS` | `pending` | `pending`: a first sign-in creates an account that waits for approval; `active`: it can use the application at once |
+
+The server reads `<issuer>/.well-known/openid-configuration` on the first sign-in, requires its `issuer` to equal `AUTH_OIDC_ISSUER` exactly (a trailing slash counts), and fetches the signing keys from its `jwks_uri`, which must have the issuer's origin unless `AUTH_OIDC_KEYS_URL` names it. Keys refresh daily and when a token names an unknown key. The server needs outbound HTTPS to the provider and honours `HTTPS_PROXY` and `NO_PROXY` like Microsoft sign-in; to fetch with the application's own client, pass a `rsauth::oidc::DocumentSource` to `RsAuth::builder().oidc_documents(...)`. Configuration in code: `OidcConfig::builder(issuer, client_id)` and `AuthConfig::builder().oidc(...)`; the builder also sets `max_age`, how old an ID token may be at the exchange (default ten minutes).
+
+The facade feature `oidc` (opt-in) holds the verifier: `features = ["axum", "oidc", "postgres"]`. Like `microsoft`, it turns on rustls's `ring` provider (see [Configure the Server](#configure-the-server) of Microsoft sign-in for applications with `aws-lc-rs`).
+
+### Sign In From the Web App
+
+The web app starts the flow with a fresh `state`, `nonce`, and PKCE verifier, keeps them until the callback, and sends the nonce with the ID token. A certified OpenID Connect client library can run the redirect and token steps instead, as long as it lets the app read the nonce it sent. Without a library:
+
+```ts
+import { authRoutes, oidcSessionRequestSchema, setupStatusBodySchema, signInBodySchema } from "@rsauth/contracts";
+
+const status = setupStatusBodySchema.parse(await (await fetch(`/api${authRoutes.setup}`)).json()).data;
+// status.oidc: { name, issuer, clientId } while the server enables "oidc".
+const provider = status.oidc;
+if (!provider) throw new Error("OpenID Connect sign-in is off.");
+const discovery = await (await fetch(`${provider.issuer}/.well-known/openid-configuration`)).json();
+const redirectUri = `${window.location.origin}/auth/callback`;
+
+function random(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function challenge(verifier: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  return btoa(String.fromCharCode(...digest)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+// 1. Send the person to the provider.
+export async function signIn(): Promise<void> {
+  const flow = { state: random(), nonce: random(), verifier: random() };
+  sessionStorage.setItem("oidc-flow", JSON.stringify(flow));
+  const query = new URLSearchParams({
+    response_type: "code",
+    client_id: provider.clientId,
+    redirect_uri: redirectUri,
+    scope: "openid profile email",
+    state: flow.state,
+    nonce: flow.nonce,
+    code_challenge: await challenge(flow.verifier),
+    code_challenge_method: "S256",
+  });
+  window.location.assign(`${discovery.authorization_endpoint}?${query}`);
+}
+
+// 2. On the redirect URI: redeem the code, then exchange the ID token for a session.
+export async function callback(): Promise<string> {
+  const params = new URLSearchParams(window.location.search);
+  const flow = JSON.parse(sessionStorage.getItem("oidc-flow") ?? "null");
+  sessionStorage.removeItem("oidc-flow");
+  if (!flow || params.get("state") !== flow.state) throw new Error("Unexpected sign-in response.");
+  const tokens = await (
+    await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: params.get("code") ?? "",
+        redirect_uri: redirectUri,
+        client_id: provider.clientId,
+        code_verifier: flow.verifier,
+      }),
+    })
+  ).json();
+  const response = await fetch(`/api${authRoutes.oidcSession}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(oidcSessionRequestSchema.parse({ idToken: tokens.id_token, nonce: flow.nonce })),
+  });
+  const { data } = signInBodySchema.parse(await response.json());
+  // data.token: the RsAuth session token; data.user.pending: the account waits for approval.
+  return data.token;
+}
+```
+
+The exchange answers `401 UNAUTHORIZED` for any token that fails a check (signature, issuer, audience, `azp`, expiry, a nonce that differs, a token older than `max_age`, a token already exchanged) and `403 FORBIDDEN` for a disabled account; the reason is logged at debug level as `rsauth.oidc.token-rejected`, never the token. Store the session token as in [Storing the Token](#storing-the-token); the provider's tokens can be dropped right after the exchange (each ID token is exchanged once, so a retry after a lost response needs a new sign-in at the provider).
+
+Applications without axum call the service with the same values: `auth.oidc().expect("oidc enabled").sign_in(&id_token, &nonce, &client).await?` returns the session token, its expiry, and the user.
+
+### Accounts and First Administrator
+
+The first sign-in of someone without an account creates one (role `user`), linked to the issuer and the token's `sub`, never to the email or username. The username comes from `preferred_username` (the part before an `@`, reduced to lowercase letters, digits, and underscores, with a numbered suffix while taken), then the email, then the subject; the display name from `name`. With `AUTH_OIDC_NEW_ACCOUNTS=pending` (the default) the account waits for approval, and everything in [New People and Pending Accounts](#new-people-and-pending-accounts) applies: `ACCOUNT_PENDING`, `admit_pending()`, `AuthService::approve`, and the admin approve route.
+
+While no active administrator exists, the operator signs in with OpenID Connect and calls `POST /auth/oidc/setup` (`authRoutes.oidcSetup`) with the session token and `{ "setupToken": "..." }`: their account becomes an approved administrator.
+
+Changing `AUTH_OIDC_ISSUER` changes every account link: people get new accounts on their next sign-in. Revoking someone at the provider does not end their RsAuth sessions; disable the account in RsAuth as well.
+
+### Test Without a Provider
+
+With the `testing` feature, `Fakes::oidc` accepts ID tokens a test registers:
+
+```rust,ignore
+use rsauth::testing::{FAKE_ISSUER, FakeVerifier, Fakes};
+use rsauth::{AuthConfig, AuthMethod, OidcConfig, RsAuth};
+
+let fakes = Fakes::new();
+fakes.oidc.accept("id.jane", FakeVerifier::openid("sub-jane", Some("jane"), Some("Jane Doe"), "nonce-1"));
+let config = AuthConfig::builder()
+    .methods(vec![AuthMethod::Oidc])
+    .oidc(OidcConfig::builder(FAKE_ISSUER, "my-app").build()?)
+    .build()?;
+let auth = RsAuth::builder().ports(fakes.ports()).config(config).build().await?;
+// POST /auth/oidc/session with { "idToken": "id.jane", "nonce": "nonce-1" } signs in as jane.
+```
+
+Against a real database, pass a verifier of your own to `RsAuth::builder().pool(pool).oidc_verifier(...)` (with the `testing` feature, in `[dev-dependencies]` only).
+
+## 13. Email Sign-In
+
+With `email` in `AUTH_METHODS`, people sign in without a password: they enter their email address, and RsAuth mails them one challenge that they redeem in either of two ways, by typing the **code** (`ABCD-EFGH`, on any device) or by opening the **link** (one click, on the device that opens it). Either one ends in a normal RsAuth session, the same as a password sign-in. RsAuth never sends mail itself: the application implements the `Mailer` port with whatever it already uses. The reasons are in [ADR-006](./adr/006-email-sign-in.md).
+
+### Implement the Mailer
+
+`Mailer` has one method. `Mail` carries the recipient (`to()`), `subject()`, plain `text()`, and `html()` ready to send, and the `code()` and `link()` on their own for applications that render their own template (`link()` is `None` for an address change, whose mail holds a code only). `purpose()` tells the kinds apart: `SignIn`, `Change`, and `Changed`, the notice to an account's previous address after its address changed, which has no code (`code()` is empty) and no link. A failure is logged as `rsauth.email.delivery-failed`; the person sees the same answer either way and can ask again.
+
+With SMTP through [`lettre`](https://crates.io/crates/lettre), in the application's own crate (RsAuth does not depend on it; check the `lettre` documentation of your version for the exact builder calls):
+
+```rust,ignore
+use async_trait::async_trait;
+use lettre::message::{Mailbox, MultiPart};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use rsauth::{AuthError, AuthResult, Mail, Mailer};
+
+pub struct SmtpMailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+}
+
+#[async_trait]
+impl Mailer for SmtpMailer {
+    async fn send(&self, mail: &Mail) -> AuthResult<()> {
+        let to = mail.to().parse().map_err(|error| AuthError::internal("my-app.mail.address", error))?;
+        let message = Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(mail.subject())
+            .multipart(MultiPart::alternative_plain_html(mail.text().to_owned(), mail.html().to_owned()))
+            .map_err(|error| AuthError::internal("my-app.mail.build", error))?;
+        self.transport
+            .send(message)
+            .await
+            .map_err(|error| AuthError::internal("my-app.mail.send", error))?;
+        Ok(())
+    }
+}
+```
+
+Pass it to the builder; without a mailer, `build()` fails with `BuildError::MethodUnavailable` while `email` is on:
+
+```rust,ignore
+let auth = RsAuth::builder()
+    .pool(pool)
+    .config(config)
+    .mailer(Arc::new(SmtpMailer::new(/* ... */)))
+    .build()
+    .await?;
+```
+
+Never log `Mail` bodies, codes, or links in production: whoever reads them can sign in. The example server's `LogMailer` does exactly that, for development only.
+
+### Configure the Server
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
+| `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
+| `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`: only addresses of existing accounts get mail; `pending`: the first sign-in creates an account that waits for approval; `open`: it creates an active account |
+| `AUTH_EMAIL_TTL_MINUTES` | `15` | How long a code and its link work (1 to 60) |
+| `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per address per hour, counted in the database; over it, no mail (1 to 100) |
+| `AUTH_EMAIL_IP_PER_HOUR` | `30` | Starts per client IP per hour on this instance, `429` over it |
+
+Configuration in code: `EmailConfig::builder(link_url)` and `AuthConfig::builder().email(...)`; the builder also sets `max_attempts`, the wrong codes that end a challenge (default 5). Failed redemptions also count toward `AUTH_IP_FAILURE_LIMIT`, as wrong passwords do.
+
+### Sign In From the Web App
+
+```ts
+import { authRoutes, emailStartRequestSchema, emailVerifyRequestSchema, signInBodySchema } from "@rsauth/contracts";
+
+// 1. Ask for a mail. The answer is 202 with the same body for every address.
+await fetch(`/api${authRoutes.emailStart}`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(emailStartRequestSchema.parse({ email })),
+});
+// Show: "If an account exists for this address, a code is on its way."
+
+// 2a. The person types the code from the mail.
+const body = emailVerifyRequestSchema.parse({ email, code });
+// 2b. Or, on the link's page, after the person presses a button: { token }.
+const response = await fetch(`/api${authRoutes.emailVerify}`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body),
+});
+const { data } = signInBodySchema.parse(await response.json());
+// data.token: the session token; data.user.pending: the account waits for approval.
+```
+
+Every failed redemption answers `401 INVALID_CODE` ("The code or link is invalid or has expired. Request a new one."), whatever the reason, so the answer never tells whether an address has an account. After a valid code, `AUTH_EMAIL_NEW_ACCOUNTS=off` answers `403 REGISTRATION_CLOSED` for an address without an account, and a disabled account answers `403 FORBIDDEN`.
+
+### Host the Link Page
+
+RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app. Mail security scanners open links before people do, so the page must not redeem the token on load:
+
+- Show a button ("Continue signing in"), and POST `{ token }` to `/auth/email/verify` only when it is pressed. Never on load, not even from script.
+- Send `Referrer-Policy: no-referrer` with the page, and remove the token from the address bar right away (`history.replaceState(null, "", location.pathname)`).
+- Opening the link signs in the device that opens it and uses up the challenge, also its code. People who read mail on another device type the code there instead.
+
+### Add an Address to an Account
+
+Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
+
+### First Administrator
+
+No email sign-in creates an administrator. While no active administrator exists, the operator signs in by email (with `AUTH_EMAIL_NEW_ACCOUNTS` `pending` or `open`, so the first sign-in creates their account) and calls `POST /auth/email/setup` (`authRoutes.emailSetup`) with the session token and `{ "setupToken": "..." }`.
+
+### Call It Without axum
+
+`start` checks the input and the client's limit and returns a `Delivery` without touching accounts; answer the client first, then send, so the answer and its timing never depend on the address:
+
+```rust,ignore
+let email = auth.email().expect("email enabled");
+let delivery = email.start(&address, &client)?; // Validation or RateLimited only
+tokio::spawn(delivery.send()); // looks the address up, stores the challenge, calls the Mailer
+// answer 202 { "data": { "expiresInSecs": ... } } (delivery.lifetime(), read before spawning)
+
+let signed_in = email.verify_code(&address, &code, &client).await?; // or verify_token(&token, &client)
+```
+
+`auth.service().purge()` also deletes old challenges.
+
+### Test Without a Mail Server
+
+With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.ports()` wires it, `fakes.mailer.last("jane@example.com")` returns the last mail to an address (with its `code()` and `link()`), and `FakeMailer::token(&mail)` reads the token out of the link. Against a real database, pass it to `RsAuth::builder().pool(pool).mailer(...)`.
+
+## 14. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -681,6 +960,8 @@ Against a real database, pass a verifier of your own to `RsAuth::builder().pool(
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
+- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
+- [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.

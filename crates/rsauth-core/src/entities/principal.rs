@@ -16,8 +16,9 @@ pub struct Principal {
     pub user_id: UserId,
     pub username: Username,
     pub role: Role,
-    /// The session the request used; `None` for a caller verified by an identity provider's
-    /// token on every request (Microsoft sign-in), which has no session to list or revoke.
+    /// The session the request used (password or OpenID Connect sign-in); `None` for a caller
+    /// verified by an identity provider's token on every request (Microsoft sign-in), which has
+    /// no session to list or revoke.
     pub session_id: Option<SessionId>,
     pub assurance: Assurance,
     /// How the caller proved who they are.
@@ -60,6 +61,14 @@ impl Principal {
     #[must_use]
     pub fn assurance(mut self, assurance: Assurance) -> Self {
         self.assurance = assurance;
+        self
+    }
+
+    /// The same caller signed in with another method (a session that OpenID Connect sign-in
+    /// issued is [`AuthMethod::Oidc`]).
+    #[must_use]
+    pub fn method(mut self, method: AuthMethod) -> Self {
+        self.method = method;
         self
     }
 

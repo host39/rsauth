@@ -1,14 +1,13 @@
 //! `PasswordService`: the `password` sign-in method. Registration, sign-in with a username and
-//! password, the opaque session tokens it issues (verification, listing, revocation), and
-//! password changes, with the brute-force protection of [`LoginGuard`].
+//! password, and password changes, with the brute-force protection of [`LoginGuard`]. The
+//! sessions it issues belong to the shared [`SessionService`]; its session operations here
+//! delegate to it.
 //!
 //! Built by `AuthService::new` only while `password` is enabled (`AUTH_METHODS`). While it is
-//! not, nothing in this module runs: no route reaches it, no dummy hash is computed, and opaque
-//! tokens are refused before they are hashed.
+//! not, nothing in this module runs: no route reaches it, no dummy hash is computed, and
+//! sessions it issued no longer verify.
 
 use std::sync::Arc;
-
-use chrono::{DateTime, Utc};
 
 use crate::config::AuthConfig;
 use crate::entities::{
@@ -18,10 +17,9 @@ use crate::error::{AuthError, AuthResult};
 use crate::ports::Ports;
 use crate::services::guard::{LoginGuard, Slot};
 use crate::services::inputs::{Registration, SignedIn};
+use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
-use crate::values::{
-    Assurance, AuthMethod, ClientInfo, Password, Role, SessionId, UserId, Username,
-};
+use crate::values::{AuthMethod, ClientInfo, Password, Role, SessionId, UserId, Username};
 
 pub struct PasswordService {
     ports: Ports,
@@ -29,6 +27,8 @@ pub struct PasswordService {
     guard: LoginGuard,
     /// The first-run setup token, shared with the other sign-in methods.
     setup: Arc<Setup>,
+    /// The sessions it issues, shared with the other methods that issue sessions.
+    sessions: Arc<SessionService>,
     /// A real hash of a random password: unknown usernames are verified against it so they cost
     /// the same hashing time as real accounts.
     dummy: String,
@@ -40,6 +40,7 @@ impl PasswordService {
         ports: Ports,
         config: AuthConfig,
         setup: Arc<Setup>,
+        sessions: Arc<SessionService>,
     ) -> AuthResult<Self> {
         let (filler, _) = ports.tokens.issue();
         let dummy = ports
@@ -52,6 +53,7 @@ impl PasswordService {
             config,
             guard,
             setup,
+            sessions,
             dummy,
         })
     }
@@ -182,10 +184,7 @@ impl PasswordService {
         if unchanged {
             return Ok(());
         }
-        self.ports
-            .sessions
-            .delete(signed.user.id, signed.session.id)
-            .await?;
+        self.sessions.withdraw(signed).await?;
         tracing::info!(
             user_id = %signed.user.id,
             session_id = %signed.session.id,
@@ -204,59 +203,14 @@ impl PasswordService {
         AuthError::InvalidCredentials
     }
 
-    /// Revokes the caller's current session. A caller verified by an identity provider's token
-    /// has none: `Forbidden`.
+    /// Revokes the caller's current session; see [`SessionService::logout`].
     pub async fn logout(&self, principal: &Principal) -> AuthResult<()> {
-        let Some(session_id) = principal.session_id else {
-            return Err(AuthError::forbidden(
-                "This sign-in has no session to end. Sign out with your identity provider.",
-            ));
-        };
-        self.ports
-            .sessions
-            .delete(principal.user_id, session_id)
-            .await?;
-        tracing::info!(
-            user_id = %principal.user_id,
-            session_id = %session_id,
-            "rsauth.session.revoked"
-        );
-        Ok(())
+        self.sessions.logout(principal).await
     }
 
-    /// Checks a session token: hashes it, loads the session with its user, and rejects expired
-    /// sessions and disabled or deleted users. A session used more than the touch interval (an
-    /// hour) after its last write slides forward: `ttl` from now, never past `max` from creation.
-    /// The principal is marked pending when the account waits for approval.
+    /// Checks a session token; see [`SessionService::verify`].
     pub async fn verify(&self, bearer: &str) -> AuthResult<Principal> {
-        if bearer.is_empty() {
-            return Err(AuthError::Unauthorized);
-        }
-        let hash = self.ports.tokens.hash(bearer);
-        let Some((session, user)) = self.ports.sessions.find(&hash).await? else {
-            return Err(AuthError::Unauthorized);
-        };
-        let now = self.ports.clock.now();
-        if !session.is_active(now, self.config.session_max()) || user.is_disabled() {
-            return Err(AuthError::Unauthorized);
-        }
-        if now - session.last_used_at >= self.config.touch_interval() {
-            let expires_at = self.expiry(session.created_at, now);
-            // A failed touch only delays the slide; the request itself is valid.
-            if let Err(error) = self.ports.sessions.touch(session.id, now, expires_at).await {
-                tracing::warn!(
-                    error = %error,
-                    session_id = %session.id,
-                    "rsauth.session.touch-failed"
-                );
-            }
-        }
-        let pending = user.is_pending();
-        Ok(
-            Principal::new(user.id, user.username, user.role, session.id)
-                .assurance(session.assurance)
-                .pending(pending),
-        )
+        self.sessions.verify(bearer).await
     }
 
     /// Changes the caller's password after checking the current one, and revokes the caller's
@@ -310,50 +264,26 @@ impl PasswordService {
         Ok(())
     }
 
-    /// The caller's active sessions, most recently used first. Compare `id` with
-    /// `principal.session_id` to flag the current one (a caller verified by an identity
-    /// provider's token has none).
+    /// The caller's active sessions; see [`SessionService::list`].
     pub async fn sessions(&self, principal: &Principal) -> AuthResult<Vec<Session>> {
-        let now = self.ports.clock.now();
-        let max = self.config.session_max();
-        let mut sessions: Vec<Session> = self
-            .ports
-            .sessions
-            .list(principal.user_id)
-            .await?
-            .into_iter()
-            .filter(|session| session.is_active(now, max))
-            .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_used_at));
-        Ok(sessions)
+        self.sessions.list(principal).await
     }
 
-    /// Revokes one of the caller's sessions (`NotFound` if it is not theirs).
+    /// Revokes one of the caller's sessions; see [`SessionService::revoke`].
     pub async fn revoke(&self, principal: &Principal, id: SessionId) -> AuthResult<()> {
-        if !self.ports.sessions.delete(principal.user_id, id).await? {
-            return Err(AuthError::not_found("Session"));
-        }
-        tracing::info!(user_id = %principal.user_id, session_id = %id, "rsauth.session.revoked");
-        Ok(())
+        self.sessions.revoke(principal, id).await
     }
 
-    /// Revokes every session of the caller except the current one (all of them for a caller
-    /// without a session); returns how many.
+    /// Revokes the caller's other sessions; see [`SessionService::revoke_others`].
     pub async fn revoke_others(&self, principal: &Principal) -> AuthResult<u64> {
-        let revoked = self
-            .ports
-            .sessions
-            .delete_all(principal.user_id, principal.session_id)
-            .await?;
-        tracing::info!(user_id = %principal.user_id, revoked, "rsauth.session.revoked-others");
-        Ok(revoked)
+        self.sessions.revoke_others(principal).await
     }
 
     /// Deletes expired sessions and the sign-in failures of usernames without an account that
     /// no longer count ([`crate::Lockout::is_stale`]); returns how many rows in all.
     pub async fn purge(&self) -> AuthResult<u64> {
         let now = self.ports.clock.now();
-        let sessions = self.ports.sessions.purge_expired(now).await?;
+        let sessions = self.sessions.purge().await?;
         let names = self
             .ports
             .users
@@ -380,32 +310,9 @@ impl PasswordService {
 
     /// Issues a session for `user`.
     async fn start(&self, user: User, client: &ClientInfo) -> AuthResult<SignedIn> {
-        let now = self.ports.clock.now();
-        let (token, token_hash) = self.ports.tokens.issue();
-        let session = Session {
-            id: SessionId::generate(),
-            user_id: user.id,
-            token_hash,
-            methods: vec![AuthMethod::Password],
-            assurance: Assurance::Aal1,
-            created_at: now,
-            last_used_at: now,
-            expires_at: self.expiry(now, now),
-            user_agent: client.user_agent().to_owned(),
-            ip: client.ip(),
-        };
-        self.ports.sessions.insert(&session).await?;
-        tracing::info!(user_id = %user.id, session_id = %session.id, "rsauth.session.created");
-        Ok(SignedIn {
-            token,
-            session,
-            user,
-        })
-    }
-
-    /// The sliding expiry at `now`, capped by the absolute lifetime from `created_at`.
-    fn expiry(&self, created_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
-        (now + self.config.session_ttl()).min(created_at + self.config.session_max())
+        self.sessions
+            .start(user, AuthMethod::Password, client)
+            .await
     }
 }
 

@@ -78,6 +78,15 @@ pub enum AuthError {
     #[error("The {method} sign-in method is not enabled.")]
     MethodDisabled { method: &'static str },
 
+    /// An email sign-in code or link is wrong, expired, used, superseded, or out of attempts;
+    /// deliberately does not say which. Maps to 401.
+    #[error("The code or link is invalid or has expired. Request a new one.")]
+    InvalidCode,
+
+    /// Another account already verified this email address. Maps to 409.
+    #[error("Another account already uses this email address.")]
+    EmailTaken,
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -146,6 +155,8 @@ impl AuthError {
             Self::AccountLocked { .. } => "ACCOUNT_LOCKED",
             Self::AccountPending => "ACCOUNT_PENDING",
             Self::MethodDisabled { .. } => "METHOD_DISABLED",
+            Self::InvalidCode => "INVALID_CODE",
+            Self::EmailTaken => "EMAIL_TAKEN",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -164,7 +175,7 @@ impl AuthError {
     /// and `429` answers `Retry-After` ([`AuthError::retry_after_secs`]).
     pub fn status(&self) -> u16 {
         match self {
-            Self::InvalidCredentials | Self::Unauthorized => 401,
+            Self::InvalidCredentials | Self::Unauthorized | Self::InvalidCode => 401,
             Self::Forbidden { .. }
             | Self::SetupRequired
             | Self::RegistrationClosed
@@ -172,7 +183,7 @@ impl AuthError {
             | Self::MethodDisabled { .. } => 403,
             Self::Validation { .. } => 400,
             Self::NotFound { .. } => 404,
-            Self::UsernameTaken | Self::UserInUse => 409,
+            Self::UsernameTaken | Self::UserInUse | Self::EmailTaken => 409,
             Self::LastAdministrator => 422,
             Self::RateLimited { .. } | Self::AccountLocked { .. } => 429,
             Self::Internal { .. } => 500,
@@ -228,6 +239,8 @@ mod tests {
             (AuthError::RegistrationClosed, "REGISTRATION_CLOSED"),
             (AuthError::LastAdministrator, "LAST_ADMINISTRATOR"),
             (AuthError::UserInUse, "USER_IN_USE"),
+            (AuthError::InvalidCode, "INVALID_CODE"),
+            (AuthError::EmailTaken, "EMAIL_TAKEN"),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,
@@ -332,6 +345,8 @@ mod tests {
             (AuthError::not_found("User"), 404),
             (AuthError::UsernameTaken, 409),
             (AuthError::UserInUse, 409),
+            (AuthError::InvalidCode, 401),
+            (AuthError::EmailTaken, 409),
             (AuthError::LastAdministrator, 422),
             (
                 AuthError::RateLimited {

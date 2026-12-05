@@ -23,4 +23,9 @@ pending: boolean,
  * End of the most recent lockout after repeated wrong passwords. The account is locked
  * while this lies in the future.
  */
-lockedUntil?: string, createdAt: string, updatedAt: string, };
+lockedUntil?: string, 
+/**
+ * The account's verified email address (lowercase), which email sign-in accepts. Absent
+ * while the account has none.
+ */
+email?: string, createdAt: string, updatedAt: string, };

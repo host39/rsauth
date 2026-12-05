@@ -311,3 +311,94 @@ async fn microsoft_sign_in_runs_on_postgres(pool: PgPool) {
     assert_eq!(me.display_name.as_str(), "Jane Doe");
     assert!(!auth.setup_status().await.expect("status").needs_setup);
 }
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPool) {
+    use rsauth_core::testing::FAKE_ISSUER;
+    use rsauth_core::{ClientInfo, OidcConfig};
+
+    const NONCE: &str = "nonce-for-tests";
+    let fakes = Fakes::new();
+    fakes.oidc.accept(
+        "id.jane",
+        FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
+    );
+    fakes.oidc.accept(
+        "id.jane.2",
+        FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
+    );
+    // Another subject with the same preferred username is another person.
+    fakes.oidc.accept(
+        "id.other",
+        FakeVerifier::openid("sub-other", Some("Jane.Doe"), None, NONCE),
+    );
+    let ports = Ports::new(
+        Arc::new(SqlxUserRepository::new(pool.clone())),
+        Arc::new(SqlxSessionRepository::new(pool.clone())),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    )
+    .identities(Arc::new(SqlxIdentityRepository::new(pool.clone())))
+    .oidc(fakes.oidc.clone());
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Oidc])
+        .oidc(
+            OidcConfig::builder(FAKE_ISSUER, "my-app")
+                .build()
+                .expect("valid"),
+        )
+        .setup_token("a-long-enough-setup-token")
+        .build()
+        .expect("valid");
+    let auth = AuthService::new(ports, config).await.expect("starts");
+    let oidc = auth.oidc().expect("enabled");
+    let client = ClientInfo::new(None, "example-agent/1.0");
+    let jane = oidc
+        .sign_in("id.jane", NONCE, &client)
+        .await
+        .expect("signed in");
+    assert_eq!(jane.user.username.as_str(), "jane_doe");
+    assert!(jane.user.is_pending());
+    let principal = auth.identify(jane.token.expose()).await.expect("session");
+    assert_eq!(principal.method, AuthMethod::Oidc);
+    let root = oidc
+        .setup(&principal, Some("a-long-enough-setup-token"))
+        .await
+        .expect("claimed");
+    assert_eq!(root.role, Role::Administrator);
+    assert!(
+        oidc.sign_in("id.jane", NONCE, &client).await.is_err(),
+        "used"
+    );
+    let again = oidc
+        .sign_in("id.jane.2", NONCE, &client)
+        .await
+        .expect("again");
+    assert_eq!(again.user.id, jane.user.id);
+    let other = oidc
+        .sign_in("id.other", NONCE, &client)
+        .await
+        .expect("other");
+    assert_ne!(other.user.id, jane.user.id);
+    assert_eq!(other.user.username.as_str(), "jane_doe_2");
+    let sessions = auth.session_service().expect("sessions");
+    let listed = sessions.list(&principal).await.expect("listed");
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .all(|session| session.methods == [AuthMethod::Oidc])
+    );
+    let stored = SqlxIdentityRepository::new(pool.clone())
+        .find(&IdentityKey {
+            provider: Provider::Oidc,
+            tenant: FAKE_ISSUER.to_owned(),
+            subject: "sub-jane".to_owned(),
+        })
+        .await
+        .expect("read")
+        .expect("linked");
+    assert_eq!(stored.id, jane.user.id);
+}

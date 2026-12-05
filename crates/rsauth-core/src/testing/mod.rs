@@ -17,6 +17,7 @@
 
 mod clock;
 mod hasher;
+mod mailer;
 mod store;
 mod tokens;
 mod verifier;
@@ -25,9 +26,10 @@ use std::sync::Arc;
 
 pub use crate::testing::clock::FakeClock;
 pub use crate::testing::hasher::FakeHasher;
+pub use crate::testing::mailer::FakeMailer;
 pub use crate::testing::store::MemoryStore;
 pub use crate::testing::tokens::FakeTokens;
-pub use crate::testing::verifier::{FAKE_TENANT, FakeVerifier};
+pub use crate::testing::verifier::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier};
 
 use crate::ports::Ports;
 
@@ -39,6 +41,10 @@ pub struct Fakes {
     pub store: Arc<MemoryStore>,
     pub tokens: Arc<FakeTokens>,
     pub verifier: Arc<FakeVerifier>,
+    /// Checks OpenID Connect ID tokens (used only while the configuration enables `oidc`).
+    pub oidc: Arc<FakeVerifier>,
+    /// Keeps the mail of email sign-in (used only while the configuration enables `email`).
+    pub mailer: Arc<FakeMailer>,
 }
 
 impl Fakes {
@@ -46,8 +52,9 @@ impl Fakes {
         Self::default()
     }
 
-    /// The fakes as service ports. `store` serves as every repository, and `verifier` checks
-    /// Microsoft tokens (used only while the configuration enables Microsoft sign-in).
+    /// The fakes as service ports. `store` serves as every repository, `verifier` checks
+    /// Microsoft tokens and `oidc` OpenID Connect ID tokens, and `mailer` keeps the mail of
+    /// email sign-in (each used only while the configuration enables its method).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -58,5 +65,8 @@ impl Fakes {
         )
         .identities(self.store.clone())
         .microsoft(self.verifier.clone())
+        .oidc(self.oidc.clone())
+        .emails(self.store.clone())
+        .mailer(self.mailer.clone())
     }
 }

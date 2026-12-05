@@ -4,13 +4,11 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rsauth_core::{
-    AuthError, AuthResult, IdentityKey, IdentityRepository, NewUser, Role, User, UserId,
-};
+use rsauth_core::{AuthResult, IdentityKey, IdentityRepository, NewUser, User, UserId};
 use sqlx::PgPool;
 
 use crate::repositories::rows::{UserRow, user_columns};
-use crate::repositories::shared::{advisory_lock, internal};
+use crate::repositories::shared::internal;
 use crate::repositories::users::SqlxUserRepository;
 
 /// First key of the two-integer advisory lock `link` takes per identity (the second is a hash of
@@ -110,27 +108,6 @@ impl IdentityRepository for SqlxIdentityRepository {
     }
 
     async fn claim(&self, user: UserId, at: DateTime<Utc>) -> AuthResult<User> {
-        const KEY: &str = "rsauth.identities.claim.failed";
-        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        advisory_lock(&mut tx, KEY).await?;
-        if SqlxUserRepository::administrators_on(&mut tx, KEY).await? > 0 {
-            return Err(AuthError::forbidden("Setup is already complete."));
-        }
-        let row: Option<UserRow> = sqlx::query_as(concat!(
-            "UPDATE auth.users AS u SET role = $2, pending_since = NULL, updated_at = $3 ",
-            "WHERE u.id = $1 RETURNING ",
-            user_columns!()
-        ))
-        .bind(user.as_uuid())
-        .bind(Role::Administrator.as_str())
-        .bind(at)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal(KEY))?;
-        let Some(row) = row else {
-            return Err(AuthError::not_found("User"));
-        };
-        tx.commit().await.map_err(internal(KEY))?;
-        User::try_from(row)
+        SqlxUserRepository::claim(&self.pool, user, at, "rsauth.identities.claim.failed").await
     }
 }

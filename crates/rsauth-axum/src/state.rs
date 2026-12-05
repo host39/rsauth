@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rsauth_core::{
-    AdminService, AuthError, AuthMethod, AuthResult, AuthService, IpRange, MicrosoftService,
-    PasswordService, RateLimiter,
+    AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
+    MicrosoftService, OidcService, PasswordService, RateLimiter, SessionService,
 };
 
 use crate::guard::Guard;
@@ -60,6 +60,35 @@ impl AuthState {
             .map(AsRef::as_ref)
             .ok_or(AuthError::MethodDisabled {
                 method: AuthMethod::Microsoft.as_str(),
+            })
+    }
+
+    /// OpenID Connect sign-in; `MethodDisabled` while it is off (its routes are not mounted
+    /// then).
+    pub fn oidc(&self) -> AuthResult<&OidcService> {
+        self.auth
+            .oidc()
+            .map(AsRef::as_ref)
+            .ok_or(AuthError::MethodDisabled {
+                method: AuthMethod::Oidc.as_str(),
+            })
+    }
+
+    /// Email sign-in; `MethodDisabled` while it is off (its routes are not mounted then).
+    pub fn email(&self) -> AuthResult<&Arc<EmailService>> {
+        self.auth.email().ok_or(AuthError::MethodDisabled {
+            method: AuthMethod::Email.as_str(),
+        })
+    }
+
+    /// The sessions of password, OpenID Connect, and email sign-in; `MethodDisabled` while neither is on
+    /// (their routes are not mounted then).
+    pub fn sessions(&self) -> AuthResult<&SessionService> {
+        self.auth
+            .session_service()
+            .map(AsRef::as_ref)
+            .ok_or(AuthError::MethodDisabled {
+                method: AuthMethod::Password.as_str(),
             })
     }
 

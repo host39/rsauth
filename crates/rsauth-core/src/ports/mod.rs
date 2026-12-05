@@ -1,13 +1,15 @@
 //! Ports implemented by adapter crates: `Clock`, `PasswordHasher`, `TokenIssuer`,
 //! `UserRepository`, and `SessionRepository`, bundled as `Ports` for the services, plus the
-//! optional `IdentityVerifier` and `IdentityRepository` of Microsoft sign-in.
+//! optional `IdentityVerifier` and `IdentityRepository` of Microsoft and OpenID Connect sign-in.
 //!
 //! Every async method returns `AuthResult<_>`; traits are `Send + Sync` and used as
 //! `Arc<dyn Trait>`. Infrastructure failures surface as `AuthError::internal("rsauth.<area>...")`.
 
 mod clock;
+mod emails;
 mod hasher;
 mod identities;
+mod mailer;
 mod sessions;
 mod tokens;
 mod users;
@@ -15,8 +17,10 @@ mod users;
 use std::sync::Arc;
 
 pub use crate::ports::clock::{Clock, SystemClock};
+pub use crate::ports::emails::EmailRepository;
 pub use crate::ports::hasher::PasswordHasher;
 pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
+pub use crate::ports::mailer::{Mail, Mailer};
 pub use crate::ports::sessions::SessionRepository;
 pub use crate::ports::tokens::TokenIssuer;
 pub use crate::ports::users::UserRepository;
@@ -25,7 +29,8 @@ pub use crate::ports::users::UserRepository;
 /// adapters; tests fill it with the in-memory fakes from the `testing` module.
 ///
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
-/// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`]), so code
+/// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
+/// [`Ports::oidc`], [`Ports::emails`], [`Ports::mailer`]), so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
 #[derive(Clone)]
@@ -41,6 +46,13 @@ pub struct Ports {
     /// The Microsoft token verifier; needed for Microsoft sign-in (the `rsauth` facade builds
     /// the default one from the configuration when it is not set).
     pub microsoft: Option<Arc<dyn IdentityVerifier>>,
+    /// The OpenID Connect ID token verifier; needed for OpenID Connect sign-in (the `rsauth`
+    /// facade builds the default one from the configuration when it is not set).
+    pub oidc: Option<Arc<dyn IdentityVerifier>>,
+    /// Challenges and verified addresses; needed for email sign-in.
+    pub emails: Option<Arc<dyn EmailRepository>>,
+    /// The application's mail delivery; needed for email sign-in.
+    pub mailer: Option<Arc<dyn Mailer>>,
 }
 
 impl Ports {
@@ -59,6 +71,9 @@ impl Ports {
             clock,
             identities: None,
             microsoft: None,
+            oidc: None,
+            emails: None,
+            mailer: None,
         }
     }
 
@@ -73,6 +88,27 @@ impl Ports {
     #[must_use]
     pub fn microsoft(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
         self.microsoft = Some(verifier);
+        self
+    }
+
+    /// The OpenID Connect ID token verifier.
+    #[must_use]
+    pub fn oidc(mut self, verifier: Arc<dyn IdentityVerifier>) -> Self {
+        self.oidc = Some(verifier);
+        self
+    }
+
+    /// The storage of email sign-in.
+    #[must_use]
+    pub fn emails(mut self, emails: Arc<dyn EmailRepository>) -> Self {
+        self.emails = Some(emails);
+        self
+    }
+
+    /// The application's mail delivery, for email sign-in.
+    #[must_use]
+    pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.mailer = Some(mailer);
         self
     }
 }

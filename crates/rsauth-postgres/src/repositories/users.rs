@@ -87,6 +87,38 @@ impl SqlxUserRepository {
         User::try_from(row)
     }
 
+    /// First-run setup with a sign-in method that has no password: under the `register` lock,
+    /// while no active administrator exists, `user` becomes an approved administrator;
+    /// `Forbidden` otherwise. Errors carry `key`.
+    pub(crate) async fn claim(
+        pool: &PgPool,
+        user: UserId,
+        at: DateTime<Utc>,
+        key: &'static str,
+    ) -> AuthResult<User> {
+        let mut tx = pool.begin().await.map_err(internal(key))?;
+        advisory_lock(&mut tx, key).await?;
+        if Self::administrators_on(&mut tx, key).await? > 0 {
+            return Err(AuthError::forbidden("Setup is already complete."));
+        }
+        let row: Option<UserRow> = sqlx::query_as(concat!(
+            "UPDATE auth.users AS u SET role = $2, pending_since = NULL, updated_at = $3 ",
+            "WHERE u.id = $1 RETURNING ",
+            user_columns!()
+        ))
+        .bind(user.as_uuid())
+        .bind(Role::Administrator.as_str())
+        .bind(at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal(key))?;
+        let Some(row) = row else {
+            return Err(AuthError::not_found("User"));
+        };
+        tx.commit().await.map_err(internal(key))?;
+        User::try_from(row)
+    }
+
     /// The active administrators ([`User::is_active_administrator`]) on `conn`.
     pub(crate) async fn administrators_on(
         conn: &mut PgConnection,

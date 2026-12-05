@@ -8,9 +8,12 @@ import {
   AUTH_ERROR_CODES,
   authRoutes,
   createUserRequestSchema,
+  emailStartRequestSchema,
+  emailVerifyRequestSchema,
   errorResponseSchema,
   hasRole,
   microsoftSetupRequestSchema,
+  oidcSessionRequestSchema,
   registerRequestSchema,
   retryAfterSecs,
   sessionListBodySchema,
@@ -51,6 +54,19 @@ describe("responses", () => {
       registrationOpen: false,
       methods: ["microsoft", "password"],
     });
+  });
+
+  test("setup status names the OpenID Connect provider", () => {
+    const body = setupStatusBodySchema.parse({
+      data: {
+        needsSetup: false,
+        registrationOpen: false,
+        methods: ["oidc"],
+        oidc: { name: "Example SSO", issuer: "https://auth.example.com", clientId: "my-app" },
+      },
+    });
+    assert.deepEqual(body.data.methods, ["oidc"]);
+    assert.equal(body.data.oidc?.clientId, "my-app");
   });
 
   test("an older server's setup status means password sign-in", () => {
@@ -259,4 +275,25 @@ test("routes encode ids", () => {
 test("the Microsoft setup request needs a token", () => {
   assert.equal(microsoftSetupRequestSchema.safeParse({ setupToken: "" }).success, false);
   assert.equal(microsoftSetupRequestSchema.safeParse({ setupToken: "a-token" }).success, true);
+});
+
+test("the OpenID Connect session request needs a token and a nonce", () => {
+  assert.equal(authRoutes.oidcSession, "/auth/oidc/session");
+  assert.equal(authRoutes.oidcSetup, "/auth/oidc/setup");
+  assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "a.b.c", nonce: "" }).success, false);
+  assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "", nonce: "n" }).success, false);
+  assert.equal(oidcSessionRequestSchema.safeParse({ idToken: "a.b.c", nonce: "n" }).success, true);
+});
+
+test("email sign-in takes a code with its address or the token of a link", () => {
+  assert.equal(authRoutes.emailStart, "/auth/email/start");
+  assert.equal(authRoutes.emailVerify, "/auth/email/verify");
+  assert.ok(AUTH_ERROR_CODES.includes("INVALID_CODE"));
+  assert.equal(emailStartRequestSchema.safeParse({ email: "not an address" }).success, false);
+  assert.equal(emailStartRequestSchema.safeParse({ email: "jane@example.com" }).success, true);
+  const code = { email: "jane@example.com", code: "ABCD-EFGH" };
+  assert.equal(emailVerifyRequestSchema.safeParse(code).success, true);
+  assert.equal(emailVerifyRequestSchema.safeParse({ token: "a-token" }).success, true);
+  assert.equal(emailVerifyRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
+  assert.equal(emailVerifyRequestSchema.safeParse({}).success, false);
 });

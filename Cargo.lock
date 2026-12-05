@@ -380,6 +380,7 @@ dependencies = [
 name = "example-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "http-body-util",
  "rsauth",
@@ -1161,6 +1162,7 @@ dependencies = [
  "rsauth-core",
  "rsauth-crypto",
  "rsauth-microsoft",
+ "rsauth-oidc",
  "rsauth-postgres",
  "serde_json",
  "sqlx",
@@ -1250,6 +1252,28 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "rsauth-oidc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "ring",
+ "rsauth-core",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "webpki-roots",
 ]
 

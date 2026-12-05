@@ -1,13 +1,13 @@
 //! `RsAuth::builder()`: the composition root. Wires the crypto and Postgres adapters (or the
-//! ports a caller supplies) into the core services, and the Microsoft verifier only while
-//! Microsoft sign-in is enabled.
+//! ports a caller supplies) into the core services, and the Microsoft and OpenID Connect
+//! verifiers only while their sign-in method is enabled.
 
 use std::fmt;
 use std::sync::Arc;
 
 use rsauth_core::{
-    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, MicrosoftService,
-    PasswordService, Ports, RateLimiter,
+    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer,
+    MicrosoftService, OidcService, PasswordService, Ports, RateLimiter, SessionService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -32,8 +32,9 @@ pub enum BuildError {
     #[error("Auth schema does not match this version of rsauth: applied migrations changed")]
     SchemaChanged { changed: Vec<i64> },
 
-    /// The configuration enables a sign-in method this build cannot serve: `microsoft` without
-    /// the `microsoft` feature, or custom ports without the identity storage it needs.
+    /// The configuration enables a sign-in method this build cannot serve: `microsoft` or
+    /// `oidc` without its feature, custom ports without the identity storage it needs, or
+    /// `email` without a mailer.
     #[error("The {method} sign-in method is enabled but {missing}")]
     MethodUnavailable {
         method: &'static str,
@@ -90,6 +91,24 @@ impl RsAuth {
     /// enabled. Its tokens are checked by [`AuthService::verify`] and the guard.
     pub fn microsoft(&self) -> Option<&Arc<MicrosoftService>> {
         self.auth.microsoft()
+    }
+
+    /// OpenID Connect sign-in (exchanging an ID token for a session, first-run setup), while
+    /// `oidc` is enabled.
+    pub fn oidc(&self) -> Option<&Arc<OidcService>> {
+        self.auth.oidc()
+    }
+
+    /// Email sign-in (a code and a link mailed to the address, first-run setup, adding an
+    /// address), while `email` is enabled.
+    pub fn email(&self) -> Option<&Arc<EmailService>> {
+        self.auth.email()
+    }
+
+    /// The sessions of password, OpenID Connect, and email sign-in (the caller's list, sign-out,
+    /// revocation), while any of them is enabled.
+    pub fn sessions(&self) -> Option<&Arc<SessionService>> {
+        self.auth.session_service()
     }
 
     /// Account administration (administrators only).
@@ -157,10 +176,15 @@ pub struct RsAuthBuilder {
     storage: Storage,
     config: Option<AuthConfig>,
     allow_newer_schema: bool,
+    mailer: Option<Arc<dyn Mailer>>,
     #[cfg(feature = "microsoft")]
     microsoft_keys: Option<Arc<dyn rsauth_microsoft::KeySource>>,
     #[cfg(feature = "testing")]
     verifier: Option<Arc<dyn rsauth_core::IdentityVerifier>>,
+    #[cfg(feature = "oidc")]
+    oidc_documents: Option<Arc<dyn rsauth_oidc::DocumentSource>>,
+    #[cfg(feature = "testing")]
+    oidc_verifier: Option<Arc<dyn rsauth_core::IdentityVerifier>>,
 }
 
 impl RsAuthBuilder {
@@ -200,6 +224,15 @@ impl RsAuthBuilder {
         self
     }
 
+    /// How email sign-in sends its mail: the application's [`Mailer`] (SMTP, a mail provider's
+    /// API, a queue). Required while `email` is enabled; unused otherwise. RsAuth never sends
+    /// mail itself.
+    #[must_use]
+    pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.mailer = Some(mailer);
+        self
+    }
+
     /// Replaces the Microsoft token verifier altogether, also with [`RsAuthBuilder::pool`]:
     /// for integration tests against a real database that sign in without Microsoft (feature
     /// `testing`, so production builds cannot skip signature checks this way). Used only while
@@ -221,6 +254,27 @@ impl RsAuthBuilder {
         self
     }
 
+    /// Replaces the OpenID Connect ID token verifier altogether, also with
+    /// [`RsAuthBuilder::pool`]: for integration tests against a real database that sign in
+    /// without a provider (feature `testing`, so production builds cannot skip signature checks
+    /// this way). Used only while OpenID Connect sign-in is enabled.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn oidc_verifier(mut self, verifier: Arc<dyn rsauth_core::IdentityVerifier>) -> Self {
+        self.oidc_verifier = Some(verifier);
+        self
+    }
+
+    /// Where OpenID Connect sign-in gets the provider's discovery document and key set,
+    /// instead of the built-in HTTPS client ([`crate::oidc::HttpsDocuments`]): a client of the
+    /// application's own, or fixed documents. Used only while OpenID Connect sign-in is enabled.
+    #[cfg(feature = "oidc")]
+    #[must_use]
+    pub fn oidc_documents(mut self, source: Arc<dyn rsauth_oidc::DocumentSource>) -> Self {
+        self.oidc_documents = Some(source);
+        self
+    }
+
     /// Checks the schema (Postgres storage), then starts the services of the enabled sign-in
     /// methods (`AUTH_METHODS`) and only those. While no active administrator exists and no
     /// setup token is configured, the service generates one and logs it once
@@ -228,8 +282,8 @@ impl RsAuthBuilder {
     ///
     /// Needs a reachable database (the schema check, and an administrator count without a
     /// configured setup token, run here without retries): with a lazy pool, call it once the
-    /// database answers. Microsoft's signing keys are fetched on the first Microsoft token, not
-    /// here.
+    /// database answers. Microsoft's signing keys are fetched on the first Microsoft token, and
+    /// the OpenID Connect provider's metadata and keys on the first ID token, not here.
     pub async fn build(self) -> Result<RsAuth, BuildError> {
         let config = self.config.unwrap_or_default();
         let ports = match self.storage {
@@ -246,8 +300,47 @@ impl RsAuthBuilder {
             Some(verifier) if config.enabled(AuthMethod::Microsoft) => ports.microsoft(verifier),
             _ => ports,
         };
+        #[cfg(feature = "testing")]
+        let ports = match self.oidc_verifier {
+            Some(verifier) if config.enabled(AuthMethod::Oidc) => ports.oidc(verifier),
+            _ => ports,
+        };
+        let ports = match self.mailer {
+            Some(mailer) if config.enabled(AuthMethod::Email) => ports.mailer(mailer),
+            _ => ports,
+        };
         #[cfg(feature = "microsoft")]
         let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
+        #[cfg(feature = "oidc")]
+        let ports = oidc_ports(ports, &config, self.oidc_documents)?;
+        if config.enabled(AuthMethod::Oidc) {
+            if ports.oidc.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Oidc.as_str(),
+                    missing: "the rsauth `oidc` feature is off",
+                });
+            }
+            if ports.identities.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Oidc.as_str(),
+                    missing: "the ports have no identity storage (Ports::identities)",
+                });
+            }
+        }
+        if config.enabled(AuthMethod::Email) {
+            if ports.mailer.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Email.as_str(),
+                    missing: "no mailer is set (RsAuthBuilder::mailer)",
+                });
+            }
+            if ports.emails.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Email.as_str(),
+                    missing: "the ports have no email storage (Ports::emails)",
+                });
+            }
+        }
         if config.enabled(AuthMethod::Microsoft) {
             if ports.microsoft.is_none() {
                 return Err(BuildError::MethodUnavailable {
@@ -286,6 +379,7 @@ impl fmt::Debug for RsAuthBuilder {
             .field("storage", &storage)
             .field("config", &self.config)
             .field("allow_newer_schema", &self.allow_newer_schema)
+            .field("mailer", &self.mailer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -316,7 +410,7 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 }
 
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
-/// Microsoft sign-in is enabled.
+/// Microsoft or OpenID Connect sign-in is enabled, and email storage while email sign-in is.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -326,7 +420,14 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
         Arc::new(rsauth_crypto::RandomTokens),
         Arc::new(rsauth_core::SystemClock),
     );
-    if config.enabled(AuthMethod::Microsoft) {
+    let ports = if config.enabled(AuthMethod::Email) {
+        ports.emails(Arc::new(rsauth_postgres::SqlxEmailRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    if config.enabled(AuthMethod::Microsoft) || config.enabled(AuthMethod::Oidc) {
         ports.identities(Arc::new(rsauth_postgres::SqlxIdentityRepository::new(pool)))
     } else {
         ports
@@ -352,4 +453,25 @@ fn microsoft_ports(
         None => rsauth_microsoft::MicrosoftVerifier::new(settings)?,
     };
     Ok(ports.microsoft(Arc::new(verifier)))
+}
+
+/// `ports` with the OpenID Connect ID token verifier while OpenID Connect sign-in is enabled and
+/// the ports have none: on the documents from `source`, or fetched over HTTPS.
+#[cfg(feature = "oidc")]
+fn oidc_ports(
+    ports: Ports,
+    config: &AuthConfig,
+    source: Option<Arc<dyn rsauth_oidc::DocumentSource>>,
+) -> Result<Ports, BuildError> {
+    let Some(settings) = config.oidc() else {
+        return Ok(ports);
+    };
+    if ports.oidc.is_some() {
+        return Ok(ports);
+    }
+    let verifier = match source {
+        Some(source) => rsauth_oidc::OidcVerifier::with_source(settings, source),
+        None => rsauth_oidc::OidcVerifier::new(settings)?,
+    };
+    Ok(ports.oidc(Arc::new(verifier)))
 }

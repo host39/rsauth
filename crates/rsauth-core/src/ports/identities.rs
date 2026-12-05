@@ -1,6 +1,6 @@
 //! `IdentityVerifier` and `IdentityRepository`: the ports of sign-in with an identity provider
-//! (Microsoft Entra ID). Only the Microsoft service uses them, and only while `microsoft` is
-//! enabled.
+//! (Microsoft Entra ID, OpenID Connect). Only the services of those methods use them, and only
+//! while their method is enabled.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -9,8 +9,8 @@ use crate::entities::{Identity, IdentityKey, NewUser, User};
 use crate::error::AuthResult;
 use crate::values::UserId;
 
-/// Checks a provider's bearer token (for Microsoft, an Entra ID access token) and says whose it
-/// is. The Microsoft adapter is `rsauth-microsoft`.
+/// Checks a provider's token (for Microsoft, an Entra ID access token; for OpenID Connect, an ID
+/// token) and says whose it is. The adapters are `rsauth-microsoft` and `rsauth-oidc`.
 #[async_trait]
 pub trait IdentityVerifier: Send + Sync {
     /// The identity a valid token names, checked at `now`. A token that is malformed, signed by

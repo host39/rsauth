@@ -7,11 +7,15 @@
 //!
 //! The library is functions first: [`AuthService`] (`auth.service()`), the services of the enabled
 //! sign-in methods ([`PasswordService`] at `auth.password()`, [`MicrosoftService`] at
-//! `auth.microsoft()`), and [`AdminService`] (`auth.admin()`) hold every operation, and
+//! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`, [`EmailService`] at `auth.email()`),
+//! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
+//! `auth.sessions()`), and [`AdminService`]
+//! (`auth.admin()`) hold every operation, and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
-//! adapter (routes, guard layer, extractors) and the Microsoft verifier are the opt-in `axum` and
-//! `microsoft` features; see the README and `docs/integration.md` for them.
+//! adapter (routes, guard layer, extractors), the Microsoft verifier, and the OpenID Connect
+//! verifier are the opt-in `axum`, `microsoft`, and `oidc` features; see the README and
+//! `docs/integration.md` for them.
 //!
 //! ```no_run
 //! use std::collections::HashMap;
@@ -75,11 +79,16 @@
 //! - `microsoft` (opt-in): Microsoft sign-in's token verifier (`microsoft`), with the HTTPS
 //!   client for the tenant's signing keys. Whether it runs is decided at startup
 //!   (`AUTH_METHODS`).
+//! - `oidc` (opt-in): OpenID Connect sign-in's ID token verifier (`oidc`), with the HTTPS client
+//!   for the provider's discovery document and signing keys. Whether it runs is decided at
+//!   startup (`AUTH_METHODS`).
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
 //!
-//! Sign-in methods are chosen at startup with `AUTH_METHODS` (`password`, `microsoft`, or both).
+//! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
+//! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
+//! ([`RsAuthBuilder::mailer`]); RsAuth sends no mail itself.
 //! A method that is not enabled gets no service, no routes, and no token checks: its code never
 //! runs.
 //!
@@ -90,9 +99,11 @@ mod builder;
 pub use crate::builder::{BuildError, RsAuth, RsAuthBuilder};
 pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, DisplayName, IpRange, Lockout, MicrosoftBuilder,
-    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, Page, Password,
-    PasswordService, Principal, RateLimiter, Registration, Role, Session, SessionId, SessionToken,
+    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
+    EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
+    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
+    OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
+    Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
 
@@ -113,10 +124,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "contracts")]
 pub mod contracts {
     pub use rsauth_contracts::{
-        ChangePasswordRequest, CreateUserRequest, DetailsResponse, ErrorResponse, ListResponse,
-        ListUsersQuery, LoginRequest, MicrosoftSetupRequest, RegisterRequest, SessionResponse,
-        SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest, UpdateUserRequest,
-        UserResponse, UserRole,
+        ChangePasswordRequest, CreateUserRequest, DetailsResponse, EmailConfirmRequest,
+        EmailSetupRequest, EmailStartRequest, EmailStartResponse, EmailVerifyRequest,
+        ErrorResponse, ListResponse, ListUsersQuery, LoginRequest, MicrosoftSetupRequest,
+        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, RegisterRequest,
+        SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
+        UpdateUserRequest, UserResponse, UserRole,
     };
 }
 
@@ -124,7 +137,8 @@ pub mod contracts {
 /// from [`testing`]. The default crypto adapters are here too, to combine with custom storage.
 pub mod ports {
     pub use rsauth_core::{
-        Clock, Identity, IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
+        Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
+        IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
         PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, Reservation,
         SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch, UserRepository,
     };
@@ -138,7 +152,8 @@ pub mod ports {
 #[cfg(feature = "testing")]
 pub mod testing {
     pub use rsauth_core::testing::{
-        FAKE_TENANT, FakeClock, FakeHasher, FakeTokens, FakeVerifier, Fakes, MemoryStore,
+        FAKE_ISSUER, FAKE_TENANT, FakeClock, FakeHasher, FakeMailer, FakeTokens, FakeVerifier,
+        Fakes, MemoryStore,
     };
 }
 
@@ -148,6 +163,14 @@ pub mod testing {
 #[cfg(feature = "microsoft")]
 pub mod microsoft {
     pub use rsauth_microsoft::{HttpsKeys, KeySource, MicrosoftVerifier};
+}
+
+/// OpenID Connect sign-in's ID token verifier and the sources of the provider's documents, for
+/// [`RsAuthBuilder::oidc_documents`] or custom ports. The builder makes the default verifier
+/// from the configuration.
+#[cfg(feature = "oidc")]
+pub mod oidc {
+    pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
 }
 
 #[cfg(test)]

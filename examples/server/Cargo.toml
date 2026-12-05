@@ -9,8 +9,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Implements `rsauth::Mailer` (the development-only `LogMailer`).
+async-trait = { workspace = true }
 axum = { workspace = true }
-rsauth = { workspace = true, features = ["axum", "postgres"] }
+# `oidc` shows OpenID Connect sign-in; it runs only when `AUTH_METHODS` lists it.
+rsauth = { workspace = true, features = ["axum", "oidc", "postgres"] }
 serde = { workspace = true }
 # The application owns the pool, so it picks the TLS backend (rustls with ring, like the template).
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }

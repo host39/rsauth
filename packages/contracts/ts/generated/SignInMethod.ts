@@ -4,4 +4,4 @@
  * A sign-in method the server accepts. More may appear in a later release, so clients should
  * skip a value they do not know.
  */
-export type SignInMethod = "password" | "microsoft";
+export type SignInMethod = "password" | "microsoft" | "oidc" | "email";

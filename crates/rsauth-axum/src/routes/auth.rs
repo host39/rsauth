@@ -3,7 +3,8 @@
 use axum::Json;
 use axum::extract::State;
 use rsauth_contracts::{
-    DetailsResponse, ErrorResponse, SetupStatusResponse, UpdateProfileRequest, UserResponse,
+    DetailsResponse, ErrorResponse, OidcProviderResponse, SetupStatusResponse,
+    UpdateProfileRequest, UserResponse,
 };
 use rsauth_core::DisplayName;
 
@@ -38,6 +39,11 @@ pub(crate) async fn setup(
         needs_setup: status.needs_setup,
         registration_open: status.registration_open,
         methods: to_methods(&status.methods),
+        oidc: status.oidc.map(|oidc| OidcProviderResponse {
+            name: oidc.name,
+            issuer: oidc.issuer,
+            client_id: oidc.client_id,
+        }),
     }))
 }
 

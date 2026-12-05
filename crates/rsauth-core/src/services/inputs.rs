@@ -15,6 +15,21 @@ pub struct SetupStatus {
     pub registration_open: bool,
     /// The enabled sign-in methods, so a client shows only those.
     pub methods: Vec<AuthMethod>,
+    /// Where a client signs in with OpenID Connect, while `oidc` is enabled.
+    pub oidc: Option<OidcProvider>,
+}
+
+/// The OpenID Connect provider a client signs in with: what a sign-in screen shows and what the
+/// client's authorization request needs. Nothing in it is secret.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OidcProvider {
+    /// The provider's name for sign-in screens (`AUTH_OIDC_NAME`).
+    pub name: String,
+    /// The issuer URL; its discovery document names the authorization endpoint.
+    pub issuer: String,
+    /// The client id to sign in with.
+    pub client_id: String,
 }
 
 /// A successful registration or sign-in. `token` is shown to the client once; only its hash is
