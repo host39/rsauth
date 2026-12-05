@@ -12,8 +12,8 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    Assurance, AuthError, AuthMethod, AuthResult, BoxError, DisplayName, Lockout,
-    PasswordCredential, Role, Session, TokenHash, User, UserId, Username,
+    Assurance, AuthError, AuthMethod, AuthResult, BoxError, Challenge, DisplayName, Email, Lockout,
+    PasswordCredential, Purpose, Role, Session, TokenHash, User, UserId, Username,
 };
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ macro_rules! user_columns {
     () => {
         "u.id, u.username, u.display_name, u.role, u.disabled_at, u.created_at, u.updated_at, \
          u.failed_login_count, u.lockout_count, u.last_failed_login_at, u.locked_until, \
-         u.pending_since"
+         u.pending_since, u.email, u.email_verified_at"
     };
 }
 pub(crate) use user_columns;
@@ -89,6 +89,8 @@ pub(crate) struct UserRow {
     #[sqlx(flatten)]
     lockout: LockoutRow,
     pending_since: Option<DateTime<Utc>>,
+    email: Option<String>,
+    email_verified_at: Option<DateTime<Utc>>,
 }
 
 impl TryFrom<UserRow> for User {
@@ -105,6 +107,8 @@ impl TryFrom<UserRow> for User {
             updated_at: row.updated_at,
             lockout: Lockout::try_from(row.lockout)?,
             pending_since: row.pending_since,
+            email: row.email.map(Email::stored),
+            email_verified_at: row.email_verified_at,
         })
     }
 }
@@ -194,5 +198,55 @@ pub(crate) struct SignedInRow {
 impl SignedInRow {
     pub(crate) fn decode(self) -> AuthResult<(Session, User)> {
         Ok((Session::try_from(self.session)?, User::try_from(self.user)?))
+    }
+}
+
+/// The `auth.email_challenges` columns that [`ChallengeRow`] reads.
+macro_rules! challenge_columns {
+    () => {
+        "id, email, purpose, user_id, code_hash, token_hash, attempts, created_at, expires_at, \
+         consumed_at"
+    };
+}
+pub(crate) use challenge_columns;
+
+fn challenge_error(error: impl Into<BoxError>) -> AuthError {
+    AuthError::internal("rsauth.email-challenges.decode.failed", error)
+}
+
+/// One `auth.email_challenges` row ([`challenge_columns`]).
+#[derive(sqlx::FromRow)]
+pub(crate) struct ChallengeRow {
+    id: Uuid,
+    email: String,
+    purpose: String,
+    user_id: Option<Uuid>,
+    code_hash: Vec<u8>,
+    token_hash: Vec<u8>,
+    attempts: i32,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    consumed_at: Option<DateTime<Utc>>,
+}
+
+impl ChallengeRow {
+    /// The challenge, or `None` for a purpose this release does not know (written by a newer
+    /// one), which readers treat as no challenge.
+    pub(crate) fn decode(self) -> AuthResult<Option<Challenge>> {
+        let Ok(purpose) = self.purpose.parse::<Purpose>() else {
+            return Ok(None);
+        };
+        Ok(Some(Challenge {
+            id: self.id.into(),
+            email: Email::stored(self.email),
+            purpose,
+            user_id: self.user_id.map(UserId::from),
+            code_hash: TokenHash::try_from(self.code_hash.as_slice()).map_err(challenge_error)?,
+            token_hash: TokenHash::try_from(self.token_hash.as_slice()).map_err(challenge_error)?,
+            attempts: u32::try_from(self.attempts).map_err(challenge_error)?,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            consumed_at: self.consumed_at,
+        }))
     }
 }

@@ -341,24 +341,27 @@ impl Delivery {
         result
     }
 
+    /// What to store and whether to mail it: a change is always mailed; a sign-in only to an
+    /// enabled account, or to an address without one while new accounts are allowed.
+    async fn plan(&self) -> AuthResult<(Purpose, ChallengeKey, bool)> {
+        if let Some(user) = self.change {
+            return Ok((Purpose::Change, ChallengeKey::Change(user), true));
+        }
+        let mailed = match self.service.emails.account(&self.email).await? {
+            Some(user) => !user.is_disabled(),
+            None => self.service.config.new_accounts() != EmailAccounts::Off,
+        };
+        Ok((
+            Purpose::SignIn,
+            ChallengeKey::SignIn(self.email.clone()),
+            mailed,
+        ))
+    }
+
     async fn deliver(&self) -> AuthResult<()> {
         let service = &self.service;
         let config = &service.config;
-        let (purpose, key, mailed) = match self.change {
-            Some(user) => (Purpose::Change, ChallengeKey::Change(user), true),
-            None => {
-                let account = service.emails.account(&self.email).await?;
-                let mailed = match &account {
-                    Some(user) => !user.is_disabled(),
-                    None => config.new_accounts() != EmailAccounts::Off,
-                };
-                (
-                    Purpose::SignIn,
-                    ChallengeKey::SignIn(self.email.clone()),
-                    mailed,
-                )
-            }
-        };
+        let (purpose, key, mailed) = self.plan().await?;
         let now = service.clock.now();
         let (token, token_hash) = service.tokens.issue();
         let (_, random) = service.tokens.issue();

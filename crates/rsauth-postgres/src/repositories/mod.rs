@@ -1,15 +1,18 @@
-//! sqlx implementations of `UserRepository`, `SessionRepository`, and `IdentityRepository`.
+//! sqlx implementations of `UserRepository`, `SessionRepository`, `IdentityRepository`, and
+//! `EmailRepository`.
 //!
 //! Queries are checked at runtime (`sqlx::query_as`), so builds never need a database. Driver
 //! errors become `AuthError::internal("rsauth.<table>.<operation>.failed", error)`; a duplicate
 //! username becomes `AuthError::UsernameTaken`.
 
+mod emails;
 mod identities;
 mod rows;
 mod sessions;
 mod shared;
 mod users;
 
+pub use crate::repositories::emails::SqlxEmailRepository;
 pub use crate::repositories::identities::SqlxIdentityRepository;
 pub use crate::repositories::sessions::SqlxSessionRepository;
 pub use crate::repositories::users::SqlxUserRepository;
