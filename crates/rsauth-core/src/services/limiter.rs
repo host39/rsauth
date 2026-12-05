@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::error::{AuthError, AuthResult};
 use crate::ports::Clock;
@@ -32,14 +32,23 @@ impl Bucket {
 pub struct RateLimiter {
     clock: Arc<dyn Clock>,
     capacity: f64,
+    /// Seconds in which an empty bucket fills up again.
+    period: f64,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
 
 impl RateLimiter {
     pub fn new(clock: Arc<dyn Clock>, per_minute: u32) -> Self {
+        Self::per(clock, per_minute, TimeDelta::minutes(1))
+    }
+
+    /// Allows `count` requests per client IP per `period` (at least a second), with bursts up
+    /// to `count`; for example the starts of email sign-in per hour.
+    pub fn per(clock: Arc<dyn Clock>, count: u32, period: TimeDelta) -> Self {
         Self {
             clock,
-            capacity: f64::from(per_minute.max(1)),
+            capacity: f64::from(count.max(1)),
+            period: period.num_seconds().max(1) as f64,
             buckets: Mutex::new(HashMap::new()),
         }
     }
@@ -53,7 +62,7 @@ impl RateLimiter {
         };
         let now = self.clock.now();
         let capacity = self.capacity;
-        let rate = capacity / 60.0;
+        let rate = capacity / self.period;
         let key = ip_key(ip);
         let mut buckets = lock(&self.buckets);
         if !buckets.contains_key(&key) && buckets.len() >= MAX_ENTRIES {
@@ -89,8 +98,6 @@ impl RateLimiter {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
-
     use super::*;
     use crate::testing::FakeClock;
 
@@ -117,6 +124,24 @@ mod tests {
                 retry_after_secs: 1
             }
         ));
+    }
+
+    #[test]
+    fn counts_over_a_longer_period() {
+        let clock = Arc::new(FakeClock::default());
+        let limiter = RateLimiter::per(clock.clone(), 3, TimeDelta::hours(1));
+        for _ in 0..3 {
+            limiter.check(ip("192.0.2.1")).expect("within the limit");
+        }
+        let error = limiter.check(ip("192.0.2.1")).expect_err("over the limit");
+        assert!(matches!(
+            error,
+            AuthError::RateLimited {
+                retry_after_secs: 1200
+            }
+        ));
+        clock.advance(TimeDelta::minutes(20));
+        limiter.check(ip("192.0.2.1")).expect("one refilled");
     }
 
     #[test]

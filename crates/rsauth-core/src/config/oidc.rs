@@ -290,7 +290,7 @@ impl OidcBuilder {
 /// Whether `value` is an issuer or key set URL RsAuth fetches from: `https://` with a host, or
 /// `http://` to the loopback host (`localhost`, `127.0.0.1`, `[::1]`) for local providers and
 /// tests; no user info, query, or fragment; no whitespace or control characters.
-fn url(value: &str) -> bool {
+pub(crate) fn url(value: &str) -> bool {
     if value.is_empty()
         || value.chars().count() > MAX_URL_CHARS
         || value

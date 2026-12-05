@@ -7,16 +7,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::{AuthConfig, MicrosoftConfig, OidcConfig};
-use crate::entities::{Identity, IdentityKey, NewUser, Principal, Session, User};
+use crate::config::{AuthConfig, EmailAccounts, EmailConfig, MicrosoftConfig, OidcConfig};
+use crate::entities::{
+    Challenge, ChallengeKey, Identity, IdentityKey, NewUser, Principal, Session, User,
+};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
+    EmailRepository, IdentityRepository, IdentityVerifier, Mail, Mailer, PasswordHasher, Ports,
+    SessionRepository,
 };
 use crate::services::fixture::{PASSWORD, SETUP, client, registration};
-use crate::services::{AdminService, AuthService, NewAccount, UserChanges};
+use crate::services::{AdminService, AuthService, NewAccount, SignedIn, UserChanges};
 use crate::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
-use crate::values::{AuthMethod, Password, Role, SessionId, TokenHash, UserId, Username};
+use crate::values::{AuthMethod, Email, Password, Role, SessionId, TokenHash, UserId, Username};
 
 const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
@@ -106,6 +109,69 @@ impl SessionRepository for Sealed {
     }
 }
 
+#[async_trait]
+impl EmailRepository for Sealed {
+    async fn account(&self, _email: &Email) -> AuthResult<Option<User>> {
+        self.touched()
+    }
+
+    async fn issue(
+        &self,
+        _challenge: &Challenge,
+        _since: DateTime<Utc>,
+        _limit: u32,
+    ) -> AuthResult<bool> {
+        self.touched()
+    }
+
+    async fn redeem(
+        &self,
+        _key: &ChallengeKey,
+        _code_hash: &TokenHash,
+        _at: DateTime<Utc>,
+        _max_attempts: u32,
+    ) -> AuthResult<Option<Challenge>> {
+        self.touched()
+    }
+
+    async fn redeem_token(
+        &self,
+        _token_hash: &TokenHash,
+        _at: DateTime<Utc>,
+        _max_attempts: u32,
+    ) -> AuthResult<Option<Challenge>> {
+        self.touched()
+    }
+
+    async fn enroll(
+        &self,
+        _user: NewUser,
+        _email: &Email,
+        _pending: bool,
+    ) -> AuthResult<(User, bool)> {
+        self.touched()
+    }
+
+    async fn verify(&self, _user: UserId, _email: &Email, _at: DateTime<Utc>) -> AuthResult<User> {
+        self.touched()
+    }
+
+    async fn promote(&self, _user: UserId, _at: DateTime<Utc>) -> AuthResult<User> {
+        self.touched()
+    }
+
+    async fn purge(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl Mailer for Sealed {
+    async fn send(&self, _mail: &Mail) -> AuthResult<()> {
+        self.touched()
+    }
+}
+
 fn microsoft() -> MicrosoftConfig {
     MicrosoftConfig::builder(FAKE_TENANT, CLIENT)
         .build()
@@ -120,11 +186,19 @@ fn oidc() -> OidcConfig {
 
 const NONCE: &str = "nonce-for-tests";
 
+fn email() -> EmailConfig {
+    EmailConfig::builder("https://app.example/auth/email")
+        .new_accounts(EmailAccounts::Open)
+        .build()
+        .expect("valid")
+}
+
 fn config(methods: &[AuthMethod]) -> AuthConfig {
     AuthConfig::builder()
         .methods(methods.to_vec())
         .microsoft(microsoft())
         .oidc(oidc())
+        .email(email())
         .setup_token(SETUP)
         .build()
         .expect("valid config")
@@ -139,6 +213,8 @@ fn microsoft_only(fakes: &Fakes) -> Ports {
         ..fakes.ports()
     }
     .oidc(Arc::new(Sealed("OpenID Connect verifier")))
+    .emails(Arc::new(Sealed("email storage")))
+    .mailer(Arc::new(Sealed("mailer")))
 }
 
 /// Fakes for password sign-in; the Microsoft and OpenID Connect ports are sealed.
@@ -148,6 +224,8 @@ fn password_only(fakes: &Fakes) -> Ports {
         .microsoft(Arc::new(Sealed("Microsoft verifier")))
         .oidc(Arc::new(Sealed("OpenID Connect verifier")))
         .identities(Arc::new(Sealed("identity")))
+        .emails(Arc::new(Sealed("email storage")))
+        .mailer(Arc::new(Sealed("mailer")))
 }
 
 /// Fakes for OpenID Connect sign-in; the password hasher and the Microsoft verifier are sealed.
@@ -157,6 +235,36 @@ fn oidc_only(fakes: &Fakes) -> Ports {
         ..fakes.ports()
     }
     .microsoft(Arc::new(Sealed("Microsoft verifier")))
+    .emails(Arc::new(Sealed("email storage")))
+    .mailer(Arc::new(Sealed("mailer")))
+}
+
+/// Fakes for email sign-in; the password hasher, both verifiers, and the identity storage are
+/// sealed.
+fn email_only(fakes: &Fakes) -> Ports {
+    Ports {
+        hasher: Arc::new(Sealed("password hasher")),
+        ..fakes.ports()
+    }
+    .microsoft(Arc::new(Sealed("Microsoft verifier")))
+    .oidc(Arc::new(Sealed("OpenID Connect verifier")))
+    .identities(Arc::new(Sealed("identity")))
+}
+
+/// Signs in by email through `auth` with the mail the fake mailer kept.
+async fn email_sign_in(auth: &AuthService, fakes: &Fakes, address: &str) -> SignedIn {
+    let email = auth.email().expect("email").clone();
+    email
+        .start(address, &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("delivered");
+    let mail = fakes.mailer.last(address).expect("mailed");
+    email
+        .verify_code(address, mail.code(), &client())
+        .await
+        .expect("signed in")
 }
 
 fn alice() -> Identity {
@@ -267,6 +375,87 @@ async fn with_oidc_only_password_and_microsoft_code_never_runs() {
     assert!(auth.verify(signed.token.expose()).await.is_err(), "revoked");
     auth.purge().await.expect("purged");
     assert_eq!(fakes.hasher.hashes(), 0);
+}
+
+#[tokio::test]
+async fn email_sign_in_needs_its_ports() {
+    let fakes = Fakes::new();
+    let ports = Ports::new(
+        fakes.store.clone(),
+        fakes.store.clone(),
+        fakes.hasher.clone(),
+        fakes.tokens.clone(),
+        fakes.clock.clone(),
+    )
+    .emails(fakes.store.clone());
+    let error = AuthService::new(ports, config(&[AuthMethod::Email]))
+        .await
+        .err()
+        .expect("missing mailer");
+    assert!(
+        matches!(&error, AuthError::Internal { key, .. } if key == "rsauth.email.ports-missing"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_email_only_other_methods_never_run() {
+    let fakes = Fakes::new();
+    let config = config(&[AuthMethod::Email]);
+    let auth = AuthService::new(email_only(&fakes), config.clone())
+        .await
+        .expect("starts without hashing anything");
+    assert!(auth.email().is_some() && auth.session_service().is_some());
+    assert!(auth.password().is_none() && auth.microsoft().is_none() && auth.oidc().is_none());
+    let admin = AdminService::new(email_only(&fakes), &config);
+    for token in ["jwt.alice", "a.b.c"] {
+        let error = auth.verify(token).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    }
+    let signed = email_sign_in(&auth, &fakes, "alice@example.com").await;
+    let principal = auth.identify(signed.token.expose()).await.expect("session");
+    assert_eq!(principal.method, AuthMethod::Email);
+    let root = auth
+        .email()
+        .expect("email")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("first administrator");
+    let actor = auth.verify(signed.token.expose()).await.expect("approved");
+    assert_eq!(actor.role, Role::Administrator);
+    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
+    let error = admin.create(&actor, account).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
+    auth.purge().await.expect("purged");
+    assert_eq!(fakes.hasher.hashes(), 0);
+}
+
+#[tokio::test]
+async fn email_sessions_stop_verifying_when_email_is_off() {
+    let fakes = Fakes::new();
+    let both = AuthService::new(
+        fakes.ports(),
+        config(&[AuthMethod::Password, AuthMethod::Email]),
+    )
+    .await
+    .expect("starts");
+    let signed = email_sign_in(&both, &fakes, "alice@example.com").await;
+    assert!(both.identify(signed.token.expose()).await.is_ok());
+    let password = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
+        .await
+        .expect("starts");
+    assert!(password.email().is_none());
+    let error = password
+        .identify(signed.token.expose())
+        .await
+        .expect_err("off");
+    assert!(matches!(error, AuthError::Unauthorized));
+    password
+        .purge()
+        .await
+        .expect("purged without email storage");
 }
 
 #[tokio::test]

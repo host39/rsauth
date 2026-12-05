@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 
 use crate::entities::lockout::Lockout;
 use crate::error::{AuthError, AuthResult};
-use crate::values::{DisplayName, Role, UserId, Username};
+use crate::values::{DisplayName, Email, Role, UserId, Username};
 
 /// An account.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,9 +23,21 @@ pub struct User {
     /// and it waits for the application or an administrator to approve it. The guard refuses it
     /// except on routes that admit pending accounts.
     pub pending_since: Option<DateTime<Utc>>,
+    /// The account's email address, lowercase. It selects the account for email sign-in only
+    /// while [`User::email_verified_at`] is set ([`User::verified_email`]).
+    pub email: Option<Email>,
+    /// When the owner proved they read mail sent to [`User::email`].
+    pub email_verified_at: Option<DateTime<Utc>>,
 }
 
 impl User {
+    /// The email address, while it is verified.
+    pub fn verified_email(&self) -> Option<&Email> {
+        self.email
+            .as_ref()
+            .filter(|_| self.email_verified_at.is_some())
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.disabled_at.is_some()
     }
@@ -153,6 +165,8 @@ mod tests {
             updated_at: now,
             lockout: Lockout::default(),
             pending_since: None,
+            email: None,
+            email_verified_at: None,
         }
     }
 

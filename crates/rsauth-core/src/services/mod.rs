@@ -1,7 +1,8 @@
 //! Use cases over the ports. One service per sign-in method, each built only while its method is
 //! enabled: `PasswordService` (registration, sign-in with a password, sessions, password
 //! changes), `MicrosoftService` (Microsoft Entra ID access tokens), and `OidcService` (an OpenID
-//! Connect ID token exchanged for a session). `SessionService` serves the sessions that password
+//! Connect ID token exchanged for a session), and `EmailService` (a code or link mailed to an
+//! address). `SessionService` serves the sessions that password
 //! and OpenID Connect sign-in issue. `AuthService` holds the enabled ones and serves what they
 //! share (token dispatch, setup status, the caller's account, approval); `AdminService` administers accounts with the last-administrator guard;
 //! `LoginGuard` is the account lockout and per-IP failure limit of password sign-in; and
@@ -9,6 +10,7 @@
 
 mod admin;
 mod auth;
+mod email;
 #[cfg(test)]
 mod fixture;
 mod guard;
@@ -23,6 +25,7 @@ mod shared;
 
 pub use crate::services::admin::AdminService;
 pub use crate::services::auth::AuthService;
+pub use crate::services::email::{Delivery, EmailService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
     NewAccount, OidcProvider, Registration, SetupStatus, SignedIn, UserChanges,

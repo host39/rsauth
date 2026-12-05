@@ -1,5 +1,5 @@
 //! `AuthService`: what every sign-in method shares. It holds the services of the enabled methods
-//! ([`PasswordService`], [`MicrosoftService`], [`OidcService`]) and nothing of the others, plus
+//! ([`PasswordService`], [`MicrosoftService`], [`OidcService`], [`EmailService`]) and nothing of the others, plus
 //! the [`SessionService`] while a method that issues sessions is enabled. It sends each bearer
 //! token to the one place that issues tokens of its shape, and serves what does not depend on the
 //! method: setup status, the caller's account, approval of pending accounts, and account reads
@@ -11,6 +11,7 @@ use crate::config::AuthConfig;
 use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
+use crate::services::email::EmailService;
 use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
 use crate::services::microsoft::MicrosoftService;
 use crate::services::oidc::OidcService;
@@ -27,14 +28,15 @@ pub struct AuthService {
     password: Option<Arc<PasswordService>>,
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
+    email: Option<Arc<EmailService>>,
 }
 
 impl AuthService {
     /// Starts the services of the enabled sign-in methods ([`AuthConfig::methods`]) and only
     /// those: password sign-in computes its dummy hash here, Microsoft sign-in needs
     /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`]
-    /// and [`Ports::identities`]. Sessions are served while password or OpenID Connect sign-in is
-    /// enabled. The setup token is hashed (or generated
+    /// and [`Ports::identities`], and email sign-in [`Ports::emails`] and [`Ports::mailer`].
+    /// Sessions are served while password, OpenID Connect, or email sign-in is enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
         let setup = Arc::new(Setup::new(&ports, &config).await?);
@@ -58,6 +60,16 @@ impl AuthService {
             )?)),
             _ => None,
         };
+        let email = match (config.email(), &sessions) {
+            (Some(settings), Some(sessions)) => Some(Arc::new(EmailService::new(
+                &ports,
+                &config,
+                settings,
+                sessions.clone(),
+                setup.clone(),
+            )?)),
+            _ => None,
+        };
         let password = match &sessions {
             Some(sessions) if config.enabled(AuthMethod::Password) => {
                 let service =
@@ -75,6 +87,7 @@ impl AuthService {
             password,
             microsoft,
             oidc,
+            email,
         })
     }
 
@@ -97,7 +110,12 @@ impl AuthService {
         self.oidc.as_ref()
     }
 
-    /// The sessions of password and OpenID Connect sign-in (verification, the caller's list,
+    /// Email sign-in (a code and a link mailed to the address), while `email` is enabled.
+    pub fn email(&self) -> Option<&Arc<EmailService>> {
+        self.email.as_ref()
+    }
+
+    /// The sessions of password, OpenID Connect, and email sign-in (verification, the caller's list,
     /// sign-out, revocation), while either is enabled.
     pub fn session_service(&self) -> Option<&Arc<SessionService>> {
         self.sessions.as_ref()
@@ -210,15 +228,20 @@ impl AuthService {
         Ok(user)
     }
 
-    /// Deletes expired sessions and the sign-in failures of usernames without an account that
-    /// no longer count; returns how many rows in all (none while no method that issues sessions
+    /// Deletes expired sessions, the sign-in failures of usernames without an account that no
+    /// longer count, and expired email challenges; returns how many rows in all (none while no method that issues sessions
     /// is enabled). Applications call it periodically (hourly is plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
-        match (&self.password, &self.sessions) {
-            (Some(password), _) => password.purge().await,
-            (None, Some(sessions)) => sessions.purge().await,
-            (None, None) => Ok(0),
-        }
+        let purged = match (&self.password, &self.sessions) {
+            (Some(password), _) => password.purge().await?,
+            (None, Some(sessions)) => sessions.purge().await?,
+            (None, None) => 0,
+        };
+        let challenges = match &self.email {
+            Some(email) => email.purge().await?,
+            None => 0,
+        };
+        Ok(purged + challenges)
     }
 
     fn password_method(&self) -> AuthResult<&PasswordService> {

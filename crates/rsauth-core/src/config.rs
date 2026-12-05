@@ -3,6 +3,7 @@
 //! (`AUTH_METHODS`) are chosen here, at startup; the settings of a method that is not enabled
 //! are not even read.
 
+mod email;
 mod microsoft;
 mod oidc;
 
@@ -16,6 +17,7 @@ use chrono::TimeDelta;
 
 use crate::values::{AuthMethod, IpRange};
 
+pub use crate::config::email::{EmailAccounts, EmailBuilder, EmailConfig};
 pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
 };
@@ -36,7 +38,7 @@ const RATE_LIMIT_PER_MINUTE: &str = "AUTH_RATE_LIMIT_PER_MINUTE";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 28] = [
+const ORDER: [&str; 35] = [
     METHODS,
     REGISTRATION_OPEN,
     SETUP_TOKEN,
@@ -63,6 +65,13 @@ const ORDER: [&str; 28] = [
     oidc::KEYS_URL,
     oidc::NEW_ACCOUNTS,
     oidc::MAX_AGE,
+    email::LINK_URL,
+    email::PRODUCT_NAME,
+    email::NEW_ACCOUNTS,
+    email::TTL_MINUTES,
+    email::PER_HOUR,
+    email::IP_PER_HOUR,
+    email::MAX_ATTEMPTS,
     FAILURE_WINDOW,
     TOUCH_INTERVAL,
 ];
@@ -88,6 +97,7 @@ pub struct AuthConfig {
     methods: Vec<AuthMethod>,
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
+    email: Option<EmailConfig>,
     registration_open: bool,
     setup_token: Option<String>,
     session_ttl: TimeDelta,
@@ -108,6 +118,7 @@ impl Default for AuthConfig {
             methods: vec![AuthMethod::Password],
             microsoft: None,
             oidc: None,
+            email: None,
             registration_open: false,
             setup_token: None,
             session_ttl: TimeDelta::days(30),
@@ -158,6 +169,11 @@ impl AuthConfig {
         } else {
             None
         };
+        let email = if methods.contains(&AuthMethod::Email) {
+            EmailConfig::parse(&mut reader)
+        } else {
+            None
+        };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
         let setup_token = reader.text(SETUP_TOKEN);
         let session_ttl = reader.number(SESSION_TTL_DAYS, 30, MAX_SESSION_DAYS);
@@ -189,6 +205,9 @@ impl AuthConfig {
         if let Some(oidc) = oidc {
             builder = builder.oidc(oidc);
         }
+        if let Some(email) = email {
+            builder = builder.email(email);
+        }
         let mut fields = reader.invalid;
         match builder.build() {
             Ok(config) if fields.is_empty() => Ok(config),
@@ -204,6 +223,7 @@ impl AuthConfig {
                     microsoft::CLIENT_ID,
                     oidc::ISSUER,
                     oidc::CLIENT_ID,
+                    email::LINK_URL,
                 ];
                 for field in error.fields {
                     if !fields.contains(&field) && !read.contains(&field) {
@@ -242,10 +262,19 @@ impl AuthConfig {
             .filter(|_| self.enabled(AuthMethod::Oidc))
     }
 
-    /// Whether a sign-in method that issues RsAuth sessions (`password` or `oidc`) is enabled:
-    /// only then are session tokens looked up and sessions managed.
+    /// The email sign-in settings, while `email` is enabled.
+    pub fn email(&self) -> Option<&EmailConfig> {
+        self.email
+            .as_ref()
+            .filter(|_| self.enabled(AuthMethod::Email))
+    }
+
+    /// Whether a sign-in method that issues RsAuth sessions (`password`, `oidc`, or `email`) is
+    /// enabled: only then are session tokens looked up and sessions managed.
     pub fn sessions(&self) -> bool {
-        self.enabled(AuthMethod::Password) || self.enabled(AuthMethod::Oidc)
+        self.enabled(AuthMethod::Password)
+            || self.enabled(AuthMethod::Oidc)
+            || self.enabled(AuthMethod::Email)
     }
 
     /// Whether anyone may sign up after the first (administrator) account. Default `false`.
@@ -318,6 +347,7 @@ impl fmt::Debug for AuthConfig {
             .field("methods", &self.methods)
             .field("microsoft", &self.microsoft())
             .field("oidc", &self.oidc())
+            .field("email", &self.email())
             .field("registration_open", &self.registration_open)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
             .field("session_ttl", &self.session_ttl)
@@ -345,7 +375,8 @@ pub struct AuthConfigBuilder {
 impl AuthConfigBuilder {
     /// The sign-in methods to accept; duplicates are dropped. At least one. With
     /// [`AuthMethod::Microsoft`], [`AuthConfigBuilder::microsoft`] is required, and with
-    /// [`AuthMethod::Oidc`], [`AuthConfigBuilder::oidc`].
+    /// [`AuthMethod::Oidc`], [`AuthConfigBuilder::oidc`], and with [`AuthMethod::Email`],
+    /// [`AuthConfigBuilder::email`].
     pub fn methods(mut self, methods: Vec<AuthMethod>) -> Self {
         let mut unique = Vec::with_capacity(methods.len());
         for method in methods {
@@ -366,6 +397,12 @@ impl AuthConfigBuilder {
     /// The OpenID Connect sign-in settings, used while [`AuthMethod::Oidc`] is enabled.
     pub fn oidc(mut self, oidc: OidcConfig) -> Self {
         self.config.oidc = Some(oidc);
+        self
+    }
+
+    /// The email sign-in settings, used while [`AuthMethod::Email`] is enabled.
+    pub fn email(mut self, email: EmailConfig) -> Self {
+        self.config.email = Some(email);
         self
     }
 
@@ -439,12 +476,14 @@ impl AuthConfigBuilder {
         let within = |value: TimeDelta, max: TimeDelta| value > TimeDelta::zero() && value <= max;
         let microsoft = !config.enabled(AuthMethod::Microsoft) || config.microsoft.is_some();
         let oidc = !config.enabled(AuthMethod::Oidc) || config.oidc.is_some();
+        let email = !config.enabled(AuthMethod::Email) || config.email.is_some();
         let checks = [
             (METHODS, !config.methods.is_empty()),
             (microsoft::TENANT_ID, microsoft),
             (microsoft::CLIENT_ID, microsoft),
             (oidc::ISSUER, oidc),
             (oidc::CLIENT_ID, oidc),
+            (email::LINK_URL, email),
             (
                 SETUP_TOKEN,
                 config.setup_token.as_ref().is_none_or(|token| {
@@ -846,6 +885,58 @@ mod tests {
             .build()
             .expect("valid");
         assert!(config.microsoft().is_none());
+    }
+
+    #[test]
+    fn reads_every_email_variable() {
+        let config = AuthConfig::parse(&env(&[
+            ("AUTH_METHODS", "email"),
+            ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+            ("AUTH_EMAIL_PRODUCT_NAME", "Example"),
+            ("AUTH_EMAIL_NEW_ACCOUNTS", "pending"),
+            ("AUTH_EMAIL_TTL_MINUTES", "10"),
+            ("AUTH_EMAIL_PER_HOUR", "3"),
+            ("AUTH_EMAIL_IP_PER_HOUR", "50"),
+        ]))
+        .expect("valid");
+        assert!(config.sessions());
+        let email = config.email().expect("email settings");
+        assert_eq!(email.link_url(), "https://app.example/auth/email");
+        assert_eq!(email.product(), Some("Example"));
+        assert_eq!(email.new_accounts(), EmailAccounts::Pending);
+        assert_eq!(email.ttl(), TimeDelta::minutes(10));
+        assert_eq!(email.per_hour(), 3);
+        assert_eq!(email.ip_per_hour(), 50);
+        assert_eq!(email.max_attempts(), 5);
+    }
+
+    #[test]
+    fn email_needs_a_valid_link_url() {
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "email")]),
+            ["AUTH_EMAIL_LINK_URL"]
+        );
+        assert_eq!(
+            fields(&[
+                ("AUTH_METHODS", "email"),
+                ("AUTH_EMAIL_LINK_URL", "http://app.example/auth"),
+                ("AUTH_EMAIL_NEW_ACCOUNTS", "maybe"),
+                ("AUTH_EMAIL_TTL_MINUTES", "61"),
+            ]),
+            [
+                "AUTH_EMAIL_LINK_URL",
+                "AUTH_EMAIL_NEW_ACCOUNTS",
+                "AUTH_EMAIL_TTL_MINUTES"
+            ]
+        );
+        let error = AuthConfig::builder()
+            .methods(vec![AuthMethod::Email])
+            .build()
+            .expect_err("no email settings");
+        assert_eq!(error.fields, ["AUTH_EMAIL_LINK_URL"]);
+        let config =
+            AuthConfig::parse(&env(&[("AUTH_EMAIL_LINK_URL", "not a url")])).expect("email is off");
+        assert!(config.email().is_none());
     }
 
     #[test]

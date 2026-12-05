@@ -3,10 +3,11 @@
 //! Services hold their ports as `Arc<dyn Trait>` (bundled in [`Ports`]). Adapter crates implement
 //! the ports (`rsauth-crypto` for password hashing and session tokens, `rsauth-postgres` for
 //! storage, `rsauth-microsoft` for Microsoft access tokens, `rsauth-oidc` for OpenID Connect ID
-//! tokens), and the `rsauth` facade wires them together. Each sign-in method has its own service
-//! ([`PasswordService`], [`MicrosoftService`], [`OidcService`]), built only while the
-//! configuration enables it; [`SessionService`] serves the sessions of password and OpenID
-//! Connect sign-in.
+//! tokens), and the `rsauth` facade wires them together. Mail goes out through the application's
+//! [`Mailer`]. Each sign-in method has its own service ([`PasswordService`],
+//! [`MicrosoftService`], [`OidcService`], [`EmailService`]), built only while the configuration
+//! enables it; [`SessionService`] serves the sessions of password, OpenID Connect, and email
+//! sign-in.
 //!
 //! This crate must not depend on HTTP, database, OpenAPI, TypeScript, or hashing crates, or on any
 //! other rsauth crate (`make boundaries`). See `docs/design/rsauth.md` for the domain model.
@@ -29,25 +30,27 @@ pub mod testing;
 pub mod values;
 
 pub use crate::config::{
-    AuthConfig, AuthConfigBuilder, ConfigError, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig,
-    NewAccounts, OIDC_ALGORITHMS, OidcBuilder, OidcConfig,
+    AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
+    MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig,
 };
 pub use crate::entities::{
-    Identity, IdentityKey, Lockout, NewPassword, NewUser, PasswordCredential, Principal, Provider,
-    RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
+    Attempt, Challenge, ChallengeKey, Identity, IdentityKey, Lockout, NewPassword, NewUser,
+    PasswordCredential, Principal, Provider, Purpose, RegisterPolicy, Reservation, Session,
+    Subject, User, UserPatch,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
-    Clock, IdentityRepository, IdentityVerifier, PasswordHasher, Ports, SessionRepository,
-    SystemClock, TokenIssuer, UserRepository,
+    Clock, EmailRepository, IdentityRepository, IdentityVerifier, Mail, Mailer, PasswordHasher,
+    Ports, SessionRepository, SystemClock, TokenIssuer, UserRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, LoginGuard, MicrosoftService, NewAccount, OidcProvider, OidcService,
-    PasswordService, RateLimiter, Registration, SessionService, SetupStatus, SignedIn, Slot,
-    UserChanges,
+    AdminService, AuthService, Delivery, EmailService, LoginGuard, MicrosoftService, NewAccount,
+    OidcProvider, OidcService, PasswordService, RateLimiter, Registration, SessionService,
+    SetupStatus, SignedIn, Slot, UserChanges,
 };
 pub use crate::values::{
-    Assurance, AuthMethod, ClientInfo, DisplayName, IpRange, Page, Password, Role, SessionId,
-    SessionToken, TokenHash, UserId, Username,
+    Assurance, AuthMethod, ChallengeId, ClientInfo, DisplayName, Email, IpRange, Page, Password,
+    Role, SessionId, SessionToken, TokenHash, UserId, Username,
 };

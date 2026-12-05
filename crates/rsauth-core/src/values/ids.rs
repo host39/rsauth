@@ -1,4 +1,4 @@
-//! Identifiers: `UserId` and `SessionId`, UUID v7 generated in Rust.
+//! Identifiers: `UserId`, `SessionId`, and `ChallengeId`, UUID v7 generated in Rust.
 
 use std::fmt;
 
@@ -49,6 +49,12 @@ identifier! {
 identifier! {
     /// Identifies a session (one signed-in device). Not secret: the bearer token is.
     SessionId
+}
+
+identifier! {
+    /// Identifies an email challenge (one mailed code and link). Not secret: the code and the
+    /// token are.
+    ChallengeId
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use crate::error::AuthError;
 /// A sign-in method: how a caller proved who they are. `password` signs in with a username and
 /// password and then uses an opaque session token; `microsoft` presents a Microsoft Entra ID
 /// access token on every request; `oidc` exchanges an OpenID Connect ID token once for an opaque
+/// session token; `email` redeems a code or link mailed to a verified address for an opaque
 /// session token. `totp` and `passkey` come later, so match with a wildcard arm.
 ///
 /// The methods a server accepts are chosen at startup (`AUTH_METHODS`); see
@@ -18,6 +19,7 @@ pub enum AuthMethod {
     Password,
     Microsoft,
     Oidc,
+    Email,
 }
 
 impl AuthMethod {
@@ -32,6 +34,7 @@ impl AuthMethod {
             Self::Password => "password",
             Self::Microsoft => "microsoft",
             Self::Oidc => "oidc",
+            Self::Email => "email",
         }
     }
 }
@@ -50,9 +53,10 @@ impl FromStr for AuthMethod {
             "password" => Ok(Self::Password),
             "microsoft" => Ok(Self::Microsoft),
             "oidc" => Ok(Self::Oidc),
+            "email" => Ok(Self::Email),
             _ => Err(AuthError::validation(
                 "method",
-                "Sign-in method must be password, microsoft, or oidc.",
+                "Sign-in method must be password, microsoft, oidc, or email.",
             )),
         }
     }
@@ -121,6 +125,11 @@ mod tests {
             AuthMethod::Oidc
         );
         assert_eq!(AuthMethod::Oidc.to_string(), "oidc");
+        assert_eq!(
+            "email".parse::<AuthMethod>().expect("known"),
+            AuthMethod::Email
+        );
+        assert_eq!(AuthMethod::Email.to_string(), "email");
         assert_eq!("aal1".parse::<Assurance>().expect("known"), Assurance::Aal1);
         assert_eq!(Assurance::Aal1.to_string(), "aal1");
     }

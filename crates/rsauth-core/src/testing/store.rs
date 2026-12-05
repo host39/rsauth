@@ -11,12 +11,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
-    IdentityKey, Lockout, NewPassword, NewUser, PasswordCredential, RegisterPolicy, Reservation,
-    Session, Subject, User, UserPatch,
+    Attempt, Challenge, ChallengeKey, IdentityKey, Lockout, NewPassword, NewUser,
+    PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{IdentityRepository, SessionRepository, UserRepository};
-use crate::values::{Page, Role, SessionId, TokenHash, UserId, Username};
+use crate::ports::{EmailRepository, IdentityRepository, SessionRepository, UserRepository};
+use crate::values::{ChallengeId, Email, Page, Role, SessionId, TokenHash, UserId, Username};
 
 #[derive(Debug, Default)]
 struct State {
@@ -27,6 +27,8 @@ struct State {
     names: HashMap<String, Lockout>,
     /// Provider identities and the accounts they are linked to.
     identities: HashMap<IdentityKey, UserId>,
+    /// Email challenges.
+    challenges: HashMap<ChallengeId, Challenge>,
 }
 
 impl State {
@@ -48,6 +50,21 @@ impl State {
             .values()
             .filter(|user| user.id != id && user.is_active_administrator())
             .count() as u64
+    }
+
+    /// The account whose verified email is `email`.
+    fn verified(&self, email: &Email) -> Option<&User> {
+        self.users
+            .values()
+            .find(|user| user.verified_email() == Some(email))
+    }
+
+    /// The newest open challenge of `key`.
+    fn open_challenge(&mut self, key: &ChallengeKey) -> Option<&mut Challenge> {
+        self.challenges
+            .values_mut()
+            .filter(|challenge| challenge.consumed_at.is_none() && key_matches(key, challenge))
+            .max_by_key(|challenge| challenge.created_at)
     }
 
     fn administrators(&self) -> u64 {
@@ -90,6 +107,8 @@ impl State {
             updated_at: user.created_at,
             lockout: Lockout::default(),
             pending_since: pending.then_some(user.created_at),
+            email: None,
+            email_verified_at: None,
         };
         self.users.insert(user.id, user.clone());
         Ok(user)
@@ -118,6 +137,19 @@ impl MemoryStore {
     /// Every stored session, for assertions.
     pub fn all_sessions(&self) -> Vec<Session> {
         self.state().sessions.values().cloned().collect()
+    }
+
+    /// Marks the account's email as unverified, for tests of what an unverified address may
+    /// not do.
+    pub fn unverify(&self, user: UserId) {
+        if let Some(user) = self.state().users.get_mut(&user) {
+            user.email_verified_at = None;
+        }
+    }
+
+    /// Every stored email challenge, for assertions.
+    pub fn all_challenges(&self) -> Vec<Challenge> {
+        self.state().challenges.values().cloned().collect()
     }
 
     /// Every stored account, for assertions.
@@ -439,6 +471,140 @@ impl IdentityRepository for MemoryStore {
         let stored = state.user(user)?;
         *stored = stored.patched(&patch, at);
         Ok(stored.clone())
+    }
+}
+
+/// Whether `challenge` belongs to `key`.
+fn key_matches(key: &ChallengeKey, challenge: &Challenge) -> bool {
+    match key {
+        ChallengeKey::SignIn(email) => {
+            challenge.purpose == Purpose::SignIn && challenge.email == *email
+        }
+        ChallengeKey::Change(user) => {
+            challenge.purpose == Purpose::Change && challenge.user_id == Some(*user)
+        }
+    }
+}
+
+#[async_trait]
+impl EmailRepository for MemoryStore {
+    async fn account(&self, email: &Email) -> AuthResult<Option<User>> {
+        Ok(self.open()?.verified(email).cloned())
+    }
+
+    async fn issue(
+        &self,
+        challenge: &Challenge,
+        since: DateTime<Utc>,
+        limit: u32,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        let recent = state
+            .challenges
+            .values()
+            .filter(|stored| stored.email == challenge.email && stored.created_at > since)
+            .count();
+        if recent >= limit as usize {
+            return Ok(false);
+        }
+        let key = match challenge.user_id {
+            Some(user) if challenge.purpose == Purpose::Change => ChallengeKey::Change(user),
+            _ => ChallengeKey::SignIn(challenge.email.clone()),
+        };
+        for stored in state.challenges.values_mut() {
+            if stored.consumed_at.is_none() && key_matches(&key, stored) {
+                stored.consumed_at = Some(challenge.created_at);
+            }
+        }
+        state.challenges.insert(challenge.id, challenge.clone());
+        Ok(true)
+    }
+
+    async fn redeem(
+        &self,
+        key: &ChallengeKey,
+        code_hash: &TokenHash,
+        at: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> AuthResult<Option<Challenge>> {
+        let mut state = self.open()?;
+        let Some(challenge) = state.open_challenge(key) else {
+            return Ok(None);
+        };
+        match challenge.attempt(code_hash, at, max_attempts) {
+            Attempt::Redeemed => {
+                challenge.consumed_at = Some(at);
+                Ok(Some(challenge.clone()))
+            }
+            Attempt::Failed => {
+                challenge.attempts += 1;
+                Ok(None)
+            }
+            Attempt::Spent => Ok(None),
+        }
+    }
+
+    async fn redeem_token(
+        &self,
+        token_hash: &TokenHash,
+        at: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> AuthResult<Option<Challenge>> {
+        let mut state = self.open()?;
+        let Some(challenge) = state.challenges.values_mut().find(|challenge| {
+            challenge.purpose == Purpose::SignIn && challenge.token_hash == *token_hash
+        }) else {
+            return Ok(None);
+        };
+        if !challenge.is_open(at, max_attempts) {
+            return Ok(None);
+        }
+        challenge.consumed_at = Some(at);
+        Ok(Some(challenge.clone()))
+    }
+
+    async fn enroll(
+        &self,
+        user: NewUser,
+        email: &Email,
+        pending: bool,
+    ) -> AuthResult<(User, bool)> {
+        let mut state = self.open()?;
+        if let Some(existing) = state.verified(email) {
+            return Ok((existing.clone(), false));
+        }
+        let role = user.role;
+        let created_at = user.created_at;
+        let user = state.add(user, role, pending)?;
+        let stored = state.user(user.id)?;
+        stored.email = Some(email.clone());
+        stored.email_verified_at = Some(created_at);
+        Ok((stored.clone(), true))
+    }
+
+    async fn verify(&self, user: UserId, email: &Email, at: DateTime<Utc>) -> AuthResult<User> {
+        let mut state = self.open()?;
+        if state.verified(email).is_some_and(|other| other.id != user) {
+            return Err(AuthError::EmailTaken);
+        }
+        let stored = state.user(user)?;
+        stored.email = Some(email.clone());
+        stored.email_verified_at = Some(at);
+        stored.updated_at = at;
+        Ok(stored.clone())
+    }
+
+    async fn promote(&self, user: UserId, at: DateTime<Utc>) -> AuthResult<User> {
+        IdentityRepository::claim(self, user, at).await
+    }
+
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let count = state.challenges.len();
+        state
+            .challenges
+            .retain(|_, challenge| challenge.expires_at >= before);
+        Ok((count - state.challenges.len()) as u64)
     }
 }
 

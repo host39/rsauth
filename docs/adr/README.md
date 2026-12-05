@@ -15,3 +15,4 @@ To add a new ADR:
 - [003 - Sign-In Methods Chosen at Startup, and Microsoft Sign-In](./003-sign-in-methods.md)
 - [004 - Functions First, Axum Opt-In, and the Name RsAuth](./004-functions-first.md)
 - [005 - OpenID Connect Sign-In by Issuer URL](./005-openid-connect.md)
+- [006 - Passwordless Email Sign-In with a Code and a Link](./006-email-sign-in.md)

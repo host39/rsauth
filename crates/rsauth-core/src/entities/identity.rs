@@ -123,43 +123,7 @@ impl Identity {
             .map(|(local, _)| local)
             .filter(|local| !local.is_empty());
         let source = preferred.or(email).unwrap_or(&self.key.subject);
-        let mut base = String::new();
-        for char in source.chars() {
-            if char.is_ascii_alphanumeric() {
-                base.push(char.to_ascii_lowercase());
-            } else if !base.is_empty() && !base.ends_with('_') {
-                base.push('_');
-            }
-        }
-        let mut base = base.trim_end_matches('_').to_owned();
-        if base.is_empty() {
-            base = FALLBACK_USERNAME.to_owned();
-        } else if base.len() < Username::MIN_CHARS {
-            base = format!("{base}_{FALLBACK_USERNAME}");
-        }
-        let suffix: String = suffix
-            .map(|suffix| {
-                suffix
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .take(Username::MAX_CHARS / 2)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let room = if suffix.is_empty() {
-            Username::MAX_CHARS
-        } else {
-            Username::MAX_CHARS - suffix.len() - 1
-        };
-        // `base` is ASCII, so byte and character counts agree.
-        base.truncate(room);
-        let base = base.trim_end_matches('_');
-        let value = if suffix.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base}_{suffix}")
-        };
-        Username::new(&value).unwrap_or_else(|_| Username::stored(FALLBACK_USERNAME))
+        derive_username(source, suffix)
     }
 
     /// The display name of a new account: the provider's name for the person, else the email,
@@ -179,6 +143,50 @@ impl Identity {
             })
             .unwrap_or_else(|| DisplayName::stored(username.as_str()))
     }
+}
+
+/// A username for a new account from `source` (a provider's name for the person, or an email's
+/// local part), with `_<suffix>` appended when given: lowercased, every run of characters a
+/// username cannot hold turned into one `_`, and cut so the suffix fits in
+/// [`Username::MAX_CHARS`].
+pub(crate) fn derive_username(source: &str, suffix: Option<&str>) -> Username {
+    let mut base = String::new();
+    for char in source.chars() {
+        if char.is_ascii_alphanumeric() {
+            base.push(char.to_ascii_lowercase());
+        } else if !base.is_empty() && !base.ends_with('_') {
+            base.push('_');
+        }
+    }
+    let mut base = base.trim_end_matches('_').to_owned();
+    if base.is_empty() {
+        base = FALLBACK_USERNAME.to_owned();
+    } else if base.len() < Username::MIN_CHARS {
+        base = format!("{base}_{FALLBACK_USERNAME}");
+    }
+    let suffix: String = suffix
+        .map(|suffix| {
+            suffix
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(Username::MAX_CHARS / 2)
+                .collect()
+        })
+        .unwrap_or_default();
+    let room = if suffix.is_empty() {
+        Username::MAX_CHARS
+    } else {
+        Username::MAX_CHARS - suffix.len() - 1
+    };
+    // `base` is ASCII, so byte and character counts agree.
+    base.truncate(room);
+    let base = base.trim_end_matches('_');
+    let value = if suffix.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}_{suffix}")
+    };
+    Username::new(&value).unwrap_or_else(|_| Username::stored(FALLBACK_USERNAME))
 }
 
 #[cfg(test)]
