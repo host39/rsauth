@@ -57,18 +57,20 @@ impl Mail {
         &self.html
     }
 
-    /// The one-time code as the mail shows it (`ABCD-EFGH`). Secret.
+    /// The one-time code as the mail shows it (`ABCD-EFGH`); empty for a notice
+    /// ([`Purpose::Changed`]). Secret.
     pub fn code(&self) -> &str {
         &self.code
     }
 
     /// The sign-in link (the configured URL with `token=...`); `None` for an address change,
-    /// which mails a code only. Secret.
+    /// which mails a code only, and for a notice. Secret.
     pub fn link(&self) -> Option<&str> {
         self.link.as_deref()
     }
 
-    /// Whether the mail signs someone in or confirms a new address.
+    /// Whether the mail signs someone in, confirms a new address, or tells the previous address
+    /// that the account's address changed.
     pub fn purpose(&self) -> Purpose {
         self.purpose
     }

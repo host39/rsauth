@@ -17,6 +17,7 @@
 mod message;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::TimeDelta;
 
@@ -25,8 +26,8 @@ use crate::entities::{
     Challenge, ChallengeKey, NewUser, Principal, Purpose, User, code, derive_username, read_code,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{Clock, EmailRepository, Mailer, Ports, TokenIssuer};
-use crate::services::email::message::compose;
+use crate::ports::{Clock, EmailRepository, Mailer, Ports, TokenIssuer, UserRepository};
+use crate::services::email::message::{compose, notice};
 use crate::services::guard::LoginGuard;
 use crate::services::inputs::SignedIn;
 use crate::services::limiter::RateLimiter;
@@ -44,9 +45,15 @@ const NUMBERED: std::ops::RangeInclusive<u32> = 2..=5;
 const RANDOM: usize = 2;
 /// Longest token accepted from a client (issued tokens are 43 characters).
 const MAX_TOKEN_CHARS: usize = 128;
+/// Deliveries that may exist at once (started and not yet finished or dropped). Bounds the
+/// detached tasks a flood of starts from many addresses can pile up behind a slow mailer.
+const MAX_DELIVERIES: usize = 256;
+/// The wait `RateLimited` names while every delivery slot is taken.
+const BUSY_RETRY_SECS: u64 = 5;
 
 pub struct EmailService {
     emails: Arc<dyn EmailRepository>,
+    users: Arc<dyn UserRepository>,
     mailer: Arc<dyn Mailer>,
     tokens: Arc<dyn TokenIssuer>,
     clock: Arc<dyn Clock>,
@@ -57,6 +64,8 @@ pub struct EmailService {
     guard: LoginGuard,
     /// Starts per client IP.
     starts: RateLimiter,
+    /// Deliveries in flight, at most [`MAX_DELIVERIES`].
+    deliveries: Arc<AtomicUsize>,
     config: EmailConfig,
 }
 
@@ -77,6 +86,7 @@ impl EmailService {
         };
         Ok(Self {
             emails,
+            users: ports.users.clone(),
             mailer,
             tokens: ports.tokens.clone(),
             clock: ports.clock.clone(),
@@ -88,6 +98,7 @@ impl EmailService {
                 settings.ip_per_hour(),
                 TimeDelta::hours(1),
             ),
+            deliveries: Arc::new(AtomicUsize::new(0)),
             config: settings.clone(),
         })
     }
@@ -100,15 +111,33 @@ impl EmailService {
     /// Starts a sign-in for `email`: validates it (`Validation` on `email`) and counts the
     /// start against the client's IP (`RateLimited` over `AUTH_EMAIL_IP_PER_HOUR`), then returns
     /// the [`Delivery`] that mails the code and link. Answer the client first and run
-    /// [`Delivery::send`] after (spawn it): the answer must not depend on the address.
+    /// [`Delivery::send`] after (spawn it): the answer must not depend on the address. While
+    /// 256 deliveries are in flight, further starts fail with `RateLimited` for every address.
     pub fn start(self: &Arc<Self>, email: &str, client: &ClientInfo) -> AuthResult<Delivery> {
+        self.delivery(email, None, client)
+    }
+
+    /// Validates `email`, counts the start against the client's IP, and takes a delivery slot.
+    fn delivery(
+        self: &Arc<Self>,
+        email: &str,
+        change: Option<UserId>,
+        client: &ClientInfo,
+    ) -> AuthResult<Delivery> {
         let email = Email::new(email)?;
         self.starts.check(client.ip())?;
+        let Some(slot) = Slot::take(&self.deliveries) else {
+            tracing::warn!(ip = ?client.ip(), "rsauth.email.deliveries-full");
+            return Err(AuthError::RateLimited {
+                retry_after_secs: BUSY_RETRY_SECS,
+            });
+        };
         Ok(Delivery {
             service: self.clone(),
             email,
-            change: None,
+            change,
             ip: client.ip(),
+            _slot: slot,
         })
     }
 
@@ -175,19 +204,13 @@ impl EmailService {
         email: &str,
         client: &ClientInfo,
     ) -> AuthResult<Delivery> {
-        let email = Email::new(email)?;
-        self.starts.check(client.ip())?;
-        Ok(Delivery {
-            service: self.clone(),
-            email,
-            change: Some(principal.user_id),
-            ip: client.ip(),
-        })
+        self.delivery(email, Some(principal.user_id), client)
     }
 
     /// Confirms the caller's new address with the `code` from its mail: the address becomes
     /// the account's verified email. `InvalidCode` as for sign-in; `EmailTaken` when another
-    /// account verified the address meanwhile.
+    /// account verified the address meanwhile. The previous verified address, if any, gets a
+    /// notice of the change ([`Purpose::Changed`]); a failure to send it is logged only.
     pub async fn confirm(
         &self,
         principal: &Principal,
@@ -212,12 +235,39 @@ impl EmailService {
             return Err(AuthError::InvalidCode);
         };
         drop(slot);
+        let previous = self
+            .users
+            .get(principal.user_id)
+            .await?
+            .and_then(|user| user.verified_email().cloned())
+            .filter(|previous| *previous != challenge.email);
         let user = self
             .emails
             .verify(principal.user_id, &challenge.email, now)
             .await?;
         tracing::info!(user_id = %user.id, email = %challenge.email, "rsauth.email.verified");
+        if let Some(previous) = previous {
+            self.notify(user.id, previous, &challenge.email).await;
+        }
         Ok(user)
+    }
+
+    /// Tells the account's `previous` address that its address is now `new`, so a change the
+    /// owner did not make (a stolen session) does not go unnoticed. Failures are logged only:
+    /// the change itself stands.
+    async fn notify(&self, user: UserId, previous: Email, new: &Email) {
+        let mail = notice(&self.config, previous, new);
+        match self.mailer.send(&mail).await {
+            Ok(()) => {
+                tracing::info!(user_id = %user, email = %mail.recipient(), "rsauth.email.notice-sent")
+            }
+            Err(error) => tracing::warn!(
+                user_id = %user,
+                email = %mail.recipient(),
+                error = %error,
+                "rsauth.email.notice-failed"
+            ),
+        }
     }
 
     /// First-run setup with email sign-in: when `setup_token` matches and no active
@@ -320,6 +370,28 @@ pub struct Delivery {
     /// The account of an address change; `None` for sign-in.
     change: Option<UserId>,
     ip: Option<std::net::IpAddr>,
+    /// Held until the delivery is sent or dropped.
+    _slot: Slot,
+}
+
+/// One of the [`MAX_DELIVERIES`] delivery slots, given back when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(count: &Arc<AtomicUsize>) -> Option<Self> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < MAX_DELIVERIES).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| Self(count.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Delivery {

@@ -14,7 +14,7 @@ pub const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Characters in a code (40 bits).
 pub const CODE_CHARS: usize = 8;
 
-/// What a challenge proves when it is redeemed.
+/// What a challenge proves when it is redeemed, and what a [`Mail`](crate::ports::Mail) is for.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Purpose {
@@ -22,6 +22,9 @@ pub enum Purpose {
     SignIn,
     /// Confirm a new address for a signed-in account (`change`): code only.
     Change,
+    /// Tell the previous address of an account that the account's address changed
+    /// (`changed`): a notice without a code or link. Mails only, never a stored challenge.
+    Changed,
 }
 
 impl Purpose {
@@ -29,6 +32,7 @@ impl Purpose {
         match self {
             Self::SignIn => "sign_in",
             Self::Change => "change",
+            Self::Changed => "changed",
         }
     }
 }
@@ -39,6 +43,7 @@ impl fmt::Display for Purpose {
     }
 }
 
+/// Reads the purposes a stored challenge can have (`sign_in`, `change`).
 impl FromStr for Purpose {
     type Err = AuthError;
 
@@ -234,5 +239,6 @@ mod tests {
             assert_eq!(purpose.as_str().parse::<Purpose>().expect("known"), purpose);
         }
         assert!("other".parse::<Purpose>().is_err());
+        assert!("changed".parse::<Purpose>().is_err());
     }
 }

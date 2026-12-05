@@ -824,7 +824,7 @@ With `email` in `AUTH_METHODS`, people sign in without a password: they enter th
 
 ### Implement the Mailer
 
-`Mailer` has one method. `Mail` carries the recipient (`to()`), `subject()`, plain `text()`, and `html()` ready to send, and the `code()` and `link()` on their own for applications that render their own template (`link()` is `None` for an address change, whose mail holds a code only). A failure is logged as `rsauth.email.delivery-failed`; the person sees the same answer either way and can ask again.
+`Mailer` has one method. `Mail` carries the recipient (`to()`), `subject()`, plain `text()`, and `html()` ready to send, and the `code()` and `link()` on their own for applications that render their own template (`link()` is `None` for an address change, whose mail holds a code only). `purpose()` tells the kinds apart: `SignIn`, `Change`, and `Changed`, the notice to an account's previous address after its address changed, which has no code (`code()` is empty) and no link. A failure is logged as `rsauth.email.delivery-failed`; the person sees the same answer either way and can ask again.
 
 With SMTP through [`lettre`](https://crates.io/crates/lettre), in the application's own crate (RsAuth does not depend on it; check the `lettre` documentation of your version for the exact builder calls):
 
@@ -921,7 +921,7 @@ RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app.
 
 ### Add an Address to an Account
 
-Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
+Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
 
 ### First Administrator
 

@@ -36,7 +36,7 @@ pub(crate) fn compose(
                  can ignore this email."
             ),
         ),
-        _ => (
+        Purpose::SignIn | Purpose::Changed => (
             match product {
                 Some(product) => format!("Your sign-in code for {product}"),
                 None => "Your sign-in code".to_owned(),
@@ -84,6 +84,40 @@ fn minutes(ttl: TimeDelta) -> String {
     match ttl.num_minutes() {
         1 => "1 minute".to_owned(),
         count => format!("{count} minutes"),
+    }
+}
+
+/// The notice to the previous address `to` of an account whose address changed to `new` (shown
+/// masked): no code, no link.
+pub(crate) fn notice(config: &EmailConfig, to: Email, new: &Email) -> Mail {
+    let subject = match config.product() {
+        Some(product) => format!("Your email address for {product} was changed"),
+        None => "Your email address was changed".to_owned(),
+    };
+    let account = match config.product() {
+        Some(product) => format!("your {product} account"),
+        None => "your account".to_owned(),
+    };
+    let body = format!(
+        "The email address of {account} was changed from this address to {}. Sign-in codes and \
+         links now go to the new address.",
+        new.masked()
+    );
+    let closing = "If you did not make this change, contact the administrator right away.";
+    let text = format!("{body}\n\n{closing}\n");
+    let html = format!(
+        "<!DOCTYPE html>\n<html>\n<body>\n<p>{}</p>\n<p>{}</p>\n</body>\n</html>\n",
+        escape(&body),
+        escape(closing)
+    );
+    Mail {
+        to,
+        subject,
+        text,
+        html,
+        code: String::new(),
+        link: None,
+        purpose: Purpose::Changed,
     }
 }
 
@@ -162,5 +196,22 @@ mod tests {
         assert_eq!(mail.subject(), "Confirm your email address");
         assert_eq!(mail.link(), None);
         assert!(!mail.text().contains("http"));
+    }
+
+    #[test]
+    fn change_notice_masks_the_new_address_and_has_no_secret() {
+        let config = EmailConfig::builder("https://app.example/auth/email")
+            .product("Example")
+            .build()
+            .expect("valid");
+        let new = Email::new("john@example.org").expect("valid");
+        let mail = notice(&config, email(), &new);
+        assert_eq!(mail.to(), "jane@example.com");
+        assert_eq!(mail.purpose(), Purpose::Changed);
+        assert_eq!(mail.subject(), "Your email address for Example was changed");
+        assert_eq!(mail.code(), "");
+        assert_eq!(mail.link(), None);
+        assert!(mail.text().contains("j***@example.org"));
+        assert!(!mail.text().contains("john@") && !mail.html().contains("john@"));
     }
 }

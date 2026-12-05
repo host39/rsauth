@@ -551,3 +551,124 @@ async fn purge_drops_old_challenges() {
     assert_eq!(auth.purge().await.expect("purged"), 1);
     assert!(fakes.store.all_challenges().is_empty());
 }
+
+#[tokio::test]
+async fn a_confirmed_change_notifies_the_previous_address() {
+    let fakes = Fakes::new();
+    let auth = start(&fakes, EmailAccounts::Open).await;
+    let email = auth.email().expect("enabled").clone();
+    send(&email, JANE).await;
+    let signed = email
+        .verify_code(JANE, &code(&last(&fakes, JANE)), &client())
+        .await
+        .expect("signed in");
+    let principal = auth.verify(signed.token.expose()).await.expect("session");
+    let new = "jane.new@example.org";
+    email
+        .change(&principal, new, &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("delivered");
+    let before = fakes.mailer.sent().len();
+    let user = email
+        .confirm(&principal, &code(&last(&fakes, new)), &client())
+        .await
+        .expect("confirmed");
+    assert_eq!(user.verified_email().map(Email::as_str), Some(new));
+    let sent = fakes.mailer.sent();
+    assert_eq!(sent.len(), before + 1, "one notice");
+    let notice = last(&fakes, JANE);
+    assert_eq!(notice.purpose(), Purpose::Changed);
+    assert_eq!(notice.code(), "");
+    assert_eq!(notice.link(), None);
+    assert!(notice.text().contains("j***@example.org"));
+    assert!(!notice.text().contains(new));
+
+    // The notice failing does not undo the change.
+    let newer = "jane.newer@example.org";
+    email
+        .change(&principal, newer, &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("delivered");
+    let code = code(&last(&fakes, newer));
+    fakes.mailer.set_failing(true);
+    let user = email
+        .confirm(&principal, &code, &client())
+        .await
+        .expect("confirmed though the notice failed");
+    assert_eq!(user.verified_email().map(Email::as_str), Some(newer));
+}
+
+#[tokio::test]
+async fn a_first_address_sends_no_notice() {
+    let fakes = Fakes::new();
+    let auth = start_with(
+        &fakes,
+        &[AuthMethod::Password, AuthMethod::Email],
+        EmailConfig::builder("https://app.example/auth/email")
+            .build()
+            .expect("valid"),
+    )
+    .await;
+    let password = auth.password().expect("enabled").clone();
+    let email = auth.email().expect("enabled").clone();
+    let root = password
+        .register(registration("root"), Some(SETUP), &client())
+        .await
+        .expect("registered");
+    let principal = auth.verify(root.token.expose()).await.expect("session");
+    email
+        .change(&principal, JANE, &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("delivered");
+    email
+        .confirm(&principal, &code(&last(&fakes, JANE)), &client())
+        .await
+        .expect("confirmed");
+    assert!(
+        fakes
+            .mailer
+            .sent()
+            .iter()
+            .all(|mail| mail.purpose() == Purpose::Change)
+    );
+}
+
+#[tokio::test]
+async fn deliveries_in_flight_are_bounded() {
+    let fakes = Fakes::new();
+    let auth = start_with(
+        &fakes,
+        &[AuthMethod::Email],
+        EmailConfig::builder("https://app.example/auth/email")
+            .ip_per_hour(100_000)
+            .build()
+            .expect("valid"),
+    )
+    .await;
+    let email = auth.email().expect("enabled").clone();
+    let mut held = Vec::new();
+    for number in 0..256 {
+        held.push(
+            email
+                .start(&format!("user{number}@example.com"), &client())
+                .expect("a slot"),
+        );
+    }
+    let error = email
+        .start("late@example.com", &client())
+        .err()
+        .expect("every slot is taken");
+    assert!(matches!(error, AuthError::RateLimited { .. }), "{error:?}");
+    // A delivery gives its slot back once sent (or dropped).
+    held.pop().expect("held").send().await.expect("delivered");
+    drop(held.pop());
+    held.push(email.start("late@example.com", &client()).expect("a slot"));
+    held.push(email.start("later@example.com", &client()).expect("a slot"));
+    assert!(email.start("last@example.com", &client()).is_err());
+}
