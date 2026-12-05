@@ -138,12 +138,13 @@ pub mod contracts {
 pub mod ports {
     pub use rsauth_core::{
         Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
-        IdentityKey, IdentityRepository, IdentityVerifier, NewPassword, NewUser,
-        PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, Reservation,
-        SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch, UserRepository,
+        IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
+        PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, ReplayRepository,
+        Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
+        UserRepository,
     };
     #[cfg(feature = "crypto")]
-    pub use rsauth_crypto::{Argon2Hasher, RandomTokens};
+    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens};
 }
 
 /// In-memory fakes of every port, for tests without Postgres:

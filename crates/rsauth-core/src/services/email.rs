@@ -26,7 +26,9 @@ use crate::entities::{
     Challenge, ChallengeKey, NewUser, Principal, Purpose, User, code, derive_username, read_code,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{Clock, EmailRepository, Mailer, Ports, TokenIssuer, UserRepository};
+use crate::ports::{
+    Clock, EmailRepository, KeyedHasher, Mailer, Ports, TokenIssuer, UserRepository,
+};
 use crate::services::email::message::{compose, notice};
 use crate::services::guard::LoginGuard;
 use crate::services::inputs::SignedIn;
@@ -56,10 +58,14 @@ pub struct EmailService {
     users: Arc<dyn UserRepository>,
     mailer: Arc<dyn Mailer>,
     tokens: Arc<dyn TokenIssuer>,
+    /// Keys the stored hashes of codes and tokens with the server secret.
+    keyed: Arc<dyn KeyedHasher>,
     clock: Arc<dyn Clock>,
     sessions: Arc<SessionService>,
     /// The first-run setup token, shared with the other sign-in methods.
     setup: Arc<Setup>,
+    /// How recent the sign-in of a caller who changes their address must be.
+    recent: TimeDelta,
     /// Failed redemptions per client IP (shared limit with wrong passwords, own counts).
     guard: LoginGuard,
     /// Starts per client IP.
@@ -70,7 +76,7 @@ pub struct EmailService {
 }
 
 impl EmailService {
-    /// Needs [`Ports::emails`] and [`Ports::mailer`].
+    /// Needs [`Ports::emails`], [`Ports::mailer`], and [`Ports::keyed`].
     pub(crate) fn new(
         ports: &Ports,
         config: &AuthConfig,
@@ -78,10 +84,14 @@ impl EmailService {
         sessions: Arc<SessionService>,
         setup: Arc<Setup>,
     ) -> AuthResult<Self> {
-        let (Some(emails), Some(mailer)) = (ports.emails.clone(), ports.mailer.clone()) else {
+        let (Some(emails), Some(mailer), Some(keyed)) = (
+            ports.emails.clone(),
+            ports.mailer.clone(),
+            ports.keyed.clone(),
+        ) else {
             return Err(AuthError::internal(
                 "rsauth.email.ports-missing",
-                "email sign-in needs Ports::emails and Ports::mailer",
+                "email sign-in needs Ports::emails, Ports::mailer, and Ports::keyed",
             ));
         };
         Ok(Self {
@@ -89,9 +99,11 @@ impl EmailService {
             users: ports.users.clone(),
             mailer,
             tokens: ports.tokens.clone(),
+            keyed,
             clock: ports.clock.clone(),
             sessions,
             setup,
+            recent: config.recent_sign_in(),
             guard: LoginGuard::new(ports.users.clone(), ports.clock.clone(), config),
             starts: RateLimiter::per(
                 ports.clock.clone(),
@@ -156,9 +168,9 @@ impl EmailService {
         let key = ChallengeKey::SignIn(email);
         let challenge = match read_code(code) {
             Some(code) => {
-                let hash = self.code_hash(&key, &code);
+                let hashes = self.code_hashes(&key, &code);
                 self.emails
-                    .redeem(&key, &hash, self.clock.now(), self.config.max_attempts())
+                    .redeem(&key, &hashes, self.clock.now(), self.config.max_attempts())
                     .await?
             }
             None => None,
@@ -180,9 +192,9 @@ impl EmailService {
     pub async fn verify_token(&self, token: &str, client: &ClientInfo) -> AuthResult<SignedIn> {
         let slot = self.guard.admit(client)?;
         let challenge = if valid_token(token) {
-            let hash = self.tokens.hash(token);
+            let hashes = self.token_hashes(token);
             self.emails
-                .redeem_token(&hash, self.clock.now(), self.config.max_attempts())
+                .redeem_token(&hashes, self.clock.now(), self.config.max_attempts())
                 .await?
         } else {
             None
@@ -198,12 +210,27 @@ impl EmailService {
 
     /// Starts confirming `email` as the caller's address: as [`EmailService::start`], but the
     /// mail holds a code only, which [`EmailService::confirm`] redeems for this account.
+    ///
+    /// Since anyone who confirms an address can then sign in with it, this needs a caller who
+    /// signed in recently: their session was created within `AUTH_RECENT_SIGNIN_MINUTES`
+    /// (`ReauthRequired` otherwise, also for a caller without a session, as with Microsoft
+    /// sign-in). A pending account fails with `AccountPending`. The mail is bounded as for
+    /// sign-in (per client IP and per mailbox), and also per account: at most
+    /// `AUTH_EMAIL_PER_HOUR` change challenges per hour, so a signed-in caller cannot mail
+    /// arbitrary addresses, also while new accounts are `off`.
     pub fn change(
         self: &Arc<Self>,
         principal: &Principal,
         email: &str,
         client: &ClientInfo,
     ) -> AuthResult<Delivery> {
+        if principal.pending {
+            return Err(AuthError::AccountPending);
+        }
+        if !principal.signed_in_within(self.recent, self.clock.now()) {
+            tracing::info!(user_id = %principal.user_id, "rsauth.email.reauth-required");
+            return Err(AuthError::ReauthRequired);
+        }
         self.delivery(email, Some(principal.user_id), client)
     }
 
@@ -222,9 +249,9 @@ impl EmailService {
         let now = self.clock.now();
         let challenge = match read_code(code) {
             Some(code) => {
-                let hash = self.code_hash(&key, &code);
+                let hashes = self.code_hashes(&key, &code);
                 self.emails
-                    .redeem(&key, &hash, now, self.config.max_attempts())
+                    .redeem(&key, &hashes, now, self.config.max_attempts())
                     .await?
             }
             None => None,
@@ -301,9 +328,35 @@ impl EmailService {
         self.emails.purge(self.clock.now() - WINDOW).await
     }
 
-    /// The hash a code is stored and compared as: the code with the challenge's key.
+    /// The hash a new code is stored as: HMAC-SHA256 of the code with the challenge's key,
+    /// keyed by the current secret.
     fn code_hash(&self, key: &ChallengeKey, code: &str) -> TokenHash {
-        self.tokens.hash(&format!("{}:{code}", key.salt()))
+        self.keyed
+            .hash(self.config.secret(), &code_message(key, code))
+    }
+
+    /// The hashes a presented code is compared as: under the current secret, then the previous
+    /// one during a rotation.
+    fn code_hashes(&self, key: &ChallengeKey, code: &str) -> Vec<TokenHash> {
+        let message = code_message(key, code);
+        self.config
+            .secrets()
+            .map(|secret| self.keyed.hash(secret, &message))
+            .collect()
+    }
+
+    /// The hash a new link token is stored as, keyed by the current secret.
+    fn token_hash(&self, token: &str) -> TokenHash {
+        self.keyed.hash(self.config.secret(), &token_message(token))
+    }
+
+    /// The hashes a presented link token is looked up by, under each accepted secret.
+    fn token_hashes(&self, token: &str) -> Vec<TokenHash> {
+        let message = token_message(token);
+        self.config
+            .secrets()
+            .map(|secret| self.keyed.hash(secret, &message))
+            .collect()
     }
 
     /// The session of a redeemed sign-in challenge.
@@ -435,7 +488,8 @@ impl Delivery {
         let config = &service.config;
         let (purpose, key, mailed) = self.plan().await?;
         let now = service.clock.now();
-        let (token, token_hash) = service.tokens.issue();
+        let (token, _) = service.tokens.issue();
+        let token_hash = service.token_hash(token.expose());
         let (_, random) = service.tokens.issue();
         let code = code(&random);
         let challenge = Challenge {
@@ -468,6 +522,17 @@ impl Delivery {
         tracing::info!(email = %self.email, purpose = %purpose, ip = ?self.ip, "rsauth.email.sent");
         Ok(())
     }
+}
+
+/// What a code's keyed hash covers: a label, the challenge's key, and the code. The labels keep
+/// code and token hashes apart under one secret.
+fn code_message(key: &ChallengeKey, code: &str) -> String {
+    format!("rsauth.email.code:{}:{code}", key.salt())
+}
+
+/// What a link token's keyed hash covers.
+fn token_message(token: &str) -> String {
+    format!("rsauth.email.token:{token}")
 }
 
 /// Whether `token` can be an issued token: base64url, 1 to 128 characters.

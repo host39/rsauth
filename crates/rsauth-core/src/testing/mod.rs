@@ -53,8 +53,9 @@ impl Fakes {
     }
 
     /// The fakes as service ports. `store` serves as every repository, `verifier` checks
-    /// Microsoft tokens and `oidc` OpenID Connect ID tokens, and `mailer` keeps the mail of
-    /// email sign-in (each used only while the configuration enables its method).
+    /// Microsoft tokens and `oidc` OpenID Connect ID tokens (`store` records the exchanged
+    /// ones), and `mailer` keeps the mail of email sign-in, whose codes `tokens` hashes (each
+    /// used only while the configuration enables its method).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -68,5 +69,7 @@ impl Fakes {
         .oidc(self.oidc.clone())
         .emails(self.store.clone())
         .mailer(self.mailer.clone())
+        .keyed(self.tokens.clone())
+        .replays(self.store.clone())
     }
 }

@@ -9,7 +9,9 @@ mod clock;
 mod emails;
 mod hasher;
 mod identities;
+mod keyed;
 mod mailer;
+mod replays;
 mod sessions;
 mod tokens;
 mod users;
@@ -20,7 +22,9 @@ pub use crate::ports::clock::{Clock, SystemClock};
 pub use crate::ports::emails::EmailRepository;
 pub use crate::ports::hasher::PasswordHasher;
 pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
+pub use crate::ports::keyed::KeyedHasher;
 pub use crate::ports::mailer::{Mail, Mailer};
+pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
 pub use crate::ports::tokens::TokenIssuer;
 pub use crate::ports::users::UserRepository;
@@ -30,7 +34,8 @@ pub use crate::ports::users::UserRepository;
 ///
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
-/// [`Ports::oidc`], [`Ports::emails`], [`Ports::mailer`]), so code
+/// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`]),
+/// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
 #[derive(Clone)]
@@ -53,6 +58,11 @@ pub struct Ports {
     pub emails: Option<Arc<dyn EmailRepository>>,
     /// The application's mail delivery; needed for email sign-in.
     pub mailer: Option<Arc<dyn Mailer>>,
+    /// The keyed hash of codes and link tokens; needed for email sign-in.
+    pub keyed: Option<Arc<dyn KeyedHasher>>,
+    /// The record of exchanged ID tokens, shared by every instance; needed for OpenID Connect
+    /// sign-in.
+    pub replays: Option<Arc<dyn ReplayRepository>>,
 }
 
 impl Ports {
@@ -74,6 +84,8 @@ impl Ports {
             oidc: None,
             emails: None,
             mailer: None,
+            keyed: None,
+            replays: None,
         }
     }
 
@@ -109,6 +121,20 @@ impl Ports {
     #[must_use]
     pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
         self.mailer = Some(mailer);
+        self
+    }
+
+    /// The keyed hash of codes and link tokens, for email sign-in.
+    #[must_use]
+    pub fn keyed(mut self, keyed: Arc<dyn KeyedHasher>) -> Self {
+        self.keyed = Some(keyed);
+        self
+    }
+
+    /// The record of exchanged ID tokens, for OpenID Connect sign-in.
+    #[must_use]
+    pub fn replays(mut self, replays: Arc<dyn ReplayRepository>) -> Self {
+        self.replays = Some(replays);
         self
     }
 }

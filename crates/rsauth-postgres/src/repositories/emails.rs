@@ -14,8 +14,8 @@ use crate::repositories::shared::{count, internal, violates};
 use crate::repositories::users::SqlxUserRepository;
 
 /// First key of the two-integer advisory lock taken per address (the second is a hash of the
-/// address): the ASCII bytes of `rmai`. Serializes the challenges and the first account of one
-/// address across connections and processes.
+/// address, of its mailbox, or of an account): the ASCII bytes of `rmai`. Serializes the
+/// challenges and the first account of one address across connections and processes.
 const EMAIL_LOCK: i32 = i32::from_be_bytes(*b"rmai");
 
 /// The unique index on the lowercase verified email.
@@ -32,11 +32,12 @@ impl SqlxEmailRepository {
         Self { pool }
     }
 
-    /// Takes the lock of `email` until the transaction on `conn` ends.
-    async fn lock(conn: &mut PgConnection, email: &Email, key: &'static str) -> AuthResult<()> {
+    /// Takes the lock of `name` (an address, a mailbox, or `account:<id>`) until the
+    /// transaction on `conn` ends.
+    async fn lock(conn: &mut PgConnection, name: &str, key: &'static str) -> AuthResult<()> {
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
             .bind(EMAIL_LOCK)
-            .bind(email.as_str())
+            .bind(name)
             .execute(conn)
             .await
             .map_err(internal(key))?;
@@ -92,17 +93,35 @@ impl EmailRepository for SqlxEmailRepository {
         limit: u32,
     ) -> AuthResult<bool> {
         const KEY: &str = "rsauth.email-challenges.insert.failed";
+        let mailbox = challenge.email.mailbox();
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        Self::lock(&mut tx, &challenge.email, KEY).await?;
-        let recent: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM auth.email_challenges WHERE email = $1 AND created_at > $2",
-        )
-        .bind(challenge.email.as_str())
+        // The account first, then the mailbox: every transaction takes them in this order.
+        if let Some(user) = challenge.user_id {
+            Self::lock(&mut tx, &format!("account:{user}"), KEY).await?;
+        }
+        Self::lock(&mut tx, &mailbox, KEY).await?;
+        // Rows written before `mailbox` existed count by their address.
+        let recent: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM auth.email_challenges ",
+            "WHERE coalesce(mailbox, email) = $1 AND created_at > $2"
+        ))
+        .bind(&mailbox)
         .bind(since)
         .fetch_one(&mut *tx)
         .await
         .map_err(internal(KEY))?;
-        if count(recent) >= u64::from(limit) {
+        let changes: i64 = match challenge.user_id {
+            Some(user) => sqlx::query_scalar(
+                "SELECT count(*) FROM auth.email_challenges WHERE user_id = $1 AND created_at > $2",
+            )
+            .bind(user.as_uuid())
+            .bind(since)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal(KEY))?,
+            None => 0,
+        };
+        if count(recent) >= u64::from(limit) || count(changes) >= u64::from(limit) {
             tx.rollback().await.map_err(internal(KEY))?;
             return Ok(false);
         }
@@ -123,8 +142,8 @@ impl EmailRepository for SqlxEmailRepository {
         .map_err(internal(KEY))?;
         sqlx::query(concat!(
             "INSERT INTO auth.email_challenges (created_at, expires_at, consumed_at, attempts, ",
-            "id, user_id, code_hash, token_hash, purpose, email) ",
-            "VALUES ($1, $2, NULL, 0, $3, $4, $5, $6, $7, $8)"
+            "id, user_id, code_hash, token_hash, purpose, email, mailbox) ",
+            "VALUES ($1, $2, NULL, 0, $3, $4, $5, $6, $7, $8, $9)"
         ))
         .bind(challenge.created_at)
         .bind(challenge.expires_at)
@@ -134,6 +153,7 @@ impl EmailRepository for SqlxEmailRepository {
         .bind(challenge.token_hash.as_bytes().as_slice())
         .bind(challenge.purpose.as_str())
         .bind(challenge.email.as_str())
+        .bind(&mailbox)
         .execute(&mut *tx)
         .await
         .map_err(internal(KEY))?;
@@ -144,7 +164,7 @@ impl EmailRepository for SqlxEmailRepository {
     async fn redeem(
         &self,
         key: &ChallengeKey,
-        code_hash: &TokenHash,
+        code_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
@@ -175,7 +195,7 @@ impl EmailRepository for SqlxEmailRepository {
             tx.rollback().await.map_err(internal(KEY))?;
             return Ok(None);
         };
-        let redeemed = match challenge.attempt(code_hash, at, max_attempts) {
+        let redeemed = match challenge.attempt(code_hashes, at, max_attempts) {
             Attempt::Redeemed => {
                 sqlx::query("UPDATE auth.email_challenges SET consumed_at = $2 WHERE id = $1")
                     .bind(challenge.id.as_uuid())
@@ -206,19 +226,23 @@ impl EmailRepository for SqlxEmailRepository {
 
     async fn redeem_token(
         &self,
-        token_hash: &TokenHash,
+        token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
+        let hashes: Vec<&[u8]> = token_hashes
+            .iter()
+            .map(|hash| hash.as_bytes().as_slice())
+            .collect();
         // One statement: of concurrent redemptions of the same token, one updates the row and
-        // the others find it consumed.
+        // the others find it consumed. Token hashes are unique, so at most one row matches.
         let row: Option<ChallengeRow> = sqlx::query_as(concat!(
             "UPDATE auth.email_challenges SET consumed_at = $2 ",
-            "WHERE token_hash = $1 AND purpose = 'sign_in' AND consumed_at IS NULL ",
+            "WHERE token_hash = ANY($1) AND purpose = 'sign_in' AND consumed_at IS NULL ",
             "AND expires_at > $2 AND attempts < $3 RETURNING ",
             challenge_columns!()
         ))
-        .bind(token_hash.as_bytes().as_slice())
+        .bind(hashes)
         .bind(at)
         .bind(i32::try_from(max_attempts).unwrap_or(i32::MAX))
         .fetch_optional(&self.pool)
@@ -235,7 +259,7 @@ impl EmailRepository for SqlxEmailRepository {
     ) -> AuthResult<(User, bool)> {
         const KEY: &str = "rsauth.users.enroll.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        Self::lock(&mut tx, email, KEY).await?;
+        Self::lock(&mut tx, email.as_str(), KEY).await?;
         if let Some(existing) = Self::verified(&mut tx, email, KEY).await? {
             tx.rollback().await.map_err(internal(KEY))?;
             return Ok((existing, false));

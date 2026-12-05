@@ -113,6 +113,8 @@ pub(crate) async fn verify(
 }
 
 /// Mails a code to a new address of the caller, to confirm it with `POST /auth/email/confirm`.
+/// Needs a recent sign-in (the session was created within `AUTH_RECENT_SIGNIN_MINUTES`), and is
+/// limited per client IP, per mailbox, and per account.
 #[utoipa::path(
     post,
     path = "/auth/email/change",
@@ -123,7 +125,8 @@ pub(crate) async fn verify(
     responses(
         (status = 202, description = "A code is on its way to the address", body = DetailsResponse<EmailStartResponse>),
         (status = 400, description = "Not a valid email address, or a malformed body (`VALIDATION_ERROR`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or a sign-in older than `AUTH_RECENT_SIGNIN_MINUTES` or without a session (`REAUTH_REQUIRED`): sign in again", body = ErrorResponse),
+        (status = 403, description = "The account waits for approval (`ACCOUNT_PENDING`)", body = ErrorResponse),
         (status = 429, description = "Too many requests from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )

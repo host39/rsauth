@@ -289,6 +289,7 @@ test("email sign-in takes a code with its address or the token of a link", () =>
   assert.equal(authRoutes.emailStart, "/auth/email/start");
   assert.equal(authRoutes.emailVerify, "/auth/email/verify");
   assert.ok(AUTH_ERROR_CODES.includes("INVALID_CODE"));
+  assert.ok(AUTH_ERROR_CODES.includes("REAUTH_REQUIRED"));
   assert.equal(emailStartRequestSchema.safeParse({ email: "not an address" }).success, false);
   assert.equal(emailStartRequestSchema.safeParse({ email: "jane@example.com" }).success, true);
   const code = { email: "jane@example.com", code: "ABCD-EFGH" };

@@ -34,11 +34,12 @@ const LOCKOUT_MINUTES: &str = "AUTH_LOCKOUT_MINUTES";
 const LOCKOUT_MAX_MINUTES: &str = "AUTH_LOCKOUT_MAX_MINUTES";
 const IP_FAILURE_LIMIT: &str = "AUTH_IP_FAILURE_LIMIT";
 const RATE_LIMIT_PER_MINUTE: &str = "AUTH_RATE_LIMIT_PER_MINUTE";
+const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 /// Builder-only settings have no variable; errors name the builder method instead.
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 35] = [
+const ORDER: [&str; 38] = [
     METHODS,
     REGISTRATION_OPEN,
     SETUP_TOKEN,
@@ -50,6 +51,7 @@ const ORDER: [&str; 35] = [
     LOCKOUT_MAX_MINUTES,
     IP_FAILURE_LIMIT,
     RATE_LIMIT_PER_MINUTE,
+    RECENT_SIGNIN_MINUTES,
     microsoft::TENANT_ID,
     microsoft::CLIENT_ID,
     microsoft::CLOUD,
@@ -66,6 +68,8 @@ const ORDER: [&str; 35] = [
     oidc::NEW_ACCOUNTS,
     oidc::MAX_AGE,
     email::LINK_URL,
+    email::SECRET,
+    email::SECRET_PREVIOUS,
     email::PRODUCT_NAME,
     email::NEW_ACCOUNTS,
     email::TTL_MINUTES,
@@ -82,6 +86,8 @@ const MAX_SESSION_DAYS: u32 = 3650;
 const MAX_LOCKOUT_MINUTES: u32 = 525_600;
 /// Setup tokens shorter than this are too easy to guess.
 const MIN_SETUP_TOKEN_CHARS: usize = 16;
+/// Longest recent sign-in window accepted (one day).
+const MAX_RECENT_SIGNIN_MINUTES: u32 = 1440;
 
 /// Invalid configuration: names every offending variable (or builder setting) at once.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -110,6 +116,7 @@ pub struct AuthConfig {
     ip_failure_limit: u32,
     rate_limit_per_minute: u32,
     touch_interval: TimeDelta,
+    recent_sign_in: TimeDelta,
 }
 
 impl Default for AuthConfig {
@@ -131,6 +138,7 @@ impl Default for AuthConfig {
             ip_failure_limit: 30,
             rate_limit_per_minute: 60,
             touch_interval: TimeDelta::hours(1),
+            recent_sign_in: TimeDelta::minutes(10),
         }
     }
 }
@@ -184,6 +192,7 @@ impl AuthConfig {
         let lockout_max_minutes = reader.number(LOCKOUT_MAX_MINUTES, 1440, MAX_LOCKOUT_MINUTES);
         let ip_failure_limit = reader.number(IP_FAILURE_LIMIT, 30, u32::MAX);
         let rate_limit_per_minute = reader.number(RATE_LIMIT_PER_MINUTE, 60, u32::MAX);
+        let recent_minutes = reader.number(RECENT_SIGNIN_MINUTES, 10, MAX_RECENT_SIGNIN_MINUTES);
 
         let mut builder = Self::builder()
             .methods(methods)
@@ -195,7 +204,8 @@ impl AuthConfig {
             .lockout_duration(TimeDelta::minutes(lockout_minutes.into()))
             .lockout_max(TimeDelta::minutes(lockout_max_minutes.into()))
             .ip_failure_limit(ip_failure_limit)
-            .rate_limit_per_minute(rate_limit_per_minute);
+            .rate_limit_per_minute(rate_limit_per_minute)
+            .recent_sign_in(TimeDelta::minutes(recent_minutes.into()));
         if let Some(token) = setup_token {
             builder = builder.setup_token(token);
         }
@@ -224,6 +234,7 @@ impl AuthConfig {
                     oidc::ISSUER,
                     oidc::CLIENT_ID,
                     email::LINK_URL,
+                    email::SECRET,
                 ];
                 for field in error.fields {
                     if !fields.contains(&field) && !read.contains(&field) {
@@ -338,6 +349,12 @@ impl AuthConfig {
     pub fn touch_interval(&self) -> TimeDelta {
         self.touch_interval
     }
+
+    /// How recent a sign-in must be for operations that need one (confirming a new email
+    /// address): the caller's session was created within this window. Default 10 minutes.
+    pub fn recent_sign_in(&self) -> TimeDelta {
+        self.recent_sign_in
+    }
 }
 
 impl fmt::Debug for AuthConfig {
@@ -360,6 +377,7 @@ impl fmt::Debug for AuthConfig {
             .field("ip_failure_limit", &self.ip_failure_limit)
             .field("rate_limit_per_minute", &self.rate_limit_per_minute)
             .field("touch_interval", &self.touch_interval)
+            .field("recent_sign_in", &self.recent_sign_in)
             .finish()
     }
 }
@@ -469,6 +487,12 @@ impl AuthConfigBuilder {
         self
     }
 
+    /// How recent a sign-in must be for operations that need one: 1 minute to 1 day.
+    pub fn recent_sign_in(mut self, window: TimeDelta) -> Self {
+        self.config.recent_sign_in = window;
+        self
+    }
+
     pub fn build(self) -> Result<AuthConfig, ConfigError> {
         let config = self.config;
         let sessions = TimeDelta::days(MAX_SESSION_DAYS.into());
@@ -505,6 +529,12 @@ impl AuthConfigBuilder {
             ),
             (IP_FAILURE_LIMIT, config.ip_failure_limit >= 1),
             (RATE_LIMIT_PER_MINUTE, config.rate_limit_per_minute >= 1),
+            (
+                RECENT_SIGNIN_MINUTES,
+                config.recent_sign_in >= TimeDelta::minutes(1)
+                    && config.recent_sign_in
+                        <= TimeDelta::minutes(MAX_RECENT_SIGNIN_MINUTES.into()),
+            ),
             (FAILURE_WINDOW, within(config.failure_window, lockouts)),
             (TOUCH_INTERVAL, within(config.touch_interval, sessions)),
         ];
@@ -664,6 +694,7 @@ mod tests {
         assert_eq!(config.ip_failure_limit(), 30);
         assert_eq!(config.rate_limit_per_minute(), 60);
         assert_eq!(config.touch_interval(), TimeDelta::hours(1));
+        assert_eq!(config.recent_sign_in(), TimeDelta::minutes(10));
     }
 
     #[test]
@@ -679,6 +710,7 @@ mod tests {
             ("AUTH_LOCKOUT_MAX_MINUTES", "60"),
             ("AUTH_IP_FAILURE_LIMIT", "10"),
             ("AUTH_RATE_LIMIT_PER_MINUTE", "120"),
+            ("AUTH_RECENT_SIGNIN_MINUTES", "5"),
         ]))
         .expect("valid");
         assert!(config.registration_open());
@@ -696,6 +728,7 @@ mod tests {
         assert_eq!(config.lockout_max(), TimeDelta::minutes(60));
         assert_eq!(config.ip_failure_limit(), 10);
         assert_eq!(config.rate_limit_per_minute(), 120);
+        assert_eq!(config.recent_sign_in(), TimeDelta::minutes(5));
     }
 
     #[test]
@@ -719,6 +752,7 @@ mod tests {
                 ("AUTH_LOCKOUT_THRESHOLD", "-1"),
                 ("AUTH_IP_FAILURE_LIMIT", "many"),
                 ("AUTH_RATE_LIMIT_PER_MINUTE", "0"),
+                ("AUTH_RECENT_SIGNIN_MINUTES", "1441"),
             ]),
             [
                 "AUTH_REGISTRATION_OPEN",
@@ -727,6 +761,7 @@ mod tests {
                 "AUTH_LOCKOUT_THRESHOLD",
                 "AUTH_IP_FAILURE_LIMIT",
                 "AUTH_RATE_LIMIT_PER_MINUTE",
+                "AUTH_RECENT_SIGNIN_MINUTES",
             ]
         );
     }
@@ -892,6 +927,8 @@ mod tests {
         let config = AuthConfig::parse(&env(&[
             ("AUTH_METHODS", "email"),
             ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+            ("AUTH_EMAIL_SECRET", SECRET),
+            ("AUTH_EMAIL_SECRET_PREVIOUS", PREVIOUS),
             ("AUTH_EMAIL_PRODUCT_NAME", "Example"),
             ("AUTH_EMAIL_NEW_ACCOUNTS", "pending"),
             ("AUTH_EMAIL_TTL_MINUTES", "10"),
@@ -908,18 +945,26 @@ mod tests {
         assert_eq!(email.per_hour(), 3);
         assert_eq!(email.ip_per_hour(), 50);
         assert_eq!(email.max_attempts(), 5);
+        let secrets: Vec<&[u8]> = email.secrets().collect();
+        assert_eq!(secrets, [SECRET.as_bytes(), PREVIOUS.as_bytes()]);
+        assert!(!format!("{config:?}").contains(SECRET));
+        assert!(!format!("{config:?}").contains(PREVIOUS));
     }
 
+    const SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
+    const PREVIOUS: &str = "u8Rk2Lx7Pq1Wv5Nt9Yb3Hc6Gm0Df4Js2A";
+
     #[test]
-    fn email_needs_a_valid_link_url() {
+    fn email_needs_a_valid_link_url_and_a_strong_secret() {
         assert_eq!(
             fields(&[("AUTH_METHODS", "email")]),
-            ["AUTH_EMAIL_LINK_URL"]
+            ["AUTH_EMAIL_LINK_URL", "AUTH_EMAIL_SECRET"]
         );
         assert_eq!(
             fields(&[
                 ("AUTH_METHODS", "email"),
                 ("AUTH_EMAIL_LINK_URL", "http://app.example/auth"),
+                ("AUTH_EMAIL_SECRET", SECRET),
                 ("AUTH_EMAIL_NEW_ACCOUNTS", "maybe"),
                 ("AUTH_EMAIL_TTL_MINUTES", "61"),
             ]),
@@ -929,6 +974,37 @@ mod tests {
                 "AUTH_EMAIL_TTL_MINUTES"
             ]
         );
+        for weak in [
+            "too-short-0123456789",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "abcabcabcabcabcabcabcabcabcabcabcabc",
+            "changeme-Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0",
+            "my-email-SECRET-Zq4Hk1Vb9zR7mT2xW8pL3",
+            "Zq4Hk1Vb9zR7mT2x W8pL3nC6yF0dJ5sGa",
+        ] {
+            assert_eq!(
+                fields(&[
+                    ("AUTH_METHODS", "email"),
+                    ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+                    ("AUTH_EMAIL_SECRET", weak),
+                ]),
+                ["AUTH_EMAIL_SECRET"],
+                "{weak}"
+            );
+        }
+        // The previous secret is held to the same rules and must differ from the current one.
+        for previous in ["short", SECRET] {
+            assert_eq!(
+                fields(&[
+                    ("AUTH_METHODS", "email"),
+                    ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+                    ("AUTH_EMAIL_SECRET", SECRET),
+                    ("AUTH_EMAIL_SECRET_PREVIOUS", previous),
+                ]),
+                ["AUTH_EMAIL_SECRET_PREVIOUS"],
+                "{previous}"
+            );
+        }
         let error = AuthConfig::builder()
             .methods(vec![AuthMethod::Email])
             .build()

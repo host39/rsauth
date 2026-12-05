@@ -44,6 +44,7 @@ async fn creates_the_auth_schema_and_tracks_it_there(pool: PgPool) {
             "auth.email_challenges",
             "auth.identities",
             "auth.login_failures",
+            "auth.oidc_exchanges",
             "auth.password_credentials",
             "auth.sessions",
             "auth.users",
@@ -117,7 +118,7 @@ async fn down_migrations_revert_to_an_empty_schema(pool: PgPool) {
     assert_eq!(tables(&pool).await, ["auth._sqlx_migrations"]);
     assert!(applied(&pool, "auth._sqlx_migrations").await.is_empty());
     migrate(&pool).await.expect("migrated again");
-    assert_eq!(tables(&pool).await.len(), 7);
+    assert_eq!(tables(&pool).await.len(), 8);
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

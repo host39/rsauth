@@ -10,6 +10,8 @@ use crate::config::oidc::url;
 use crate::config::{ConfigError, Reader};
 
 pub(crate) const LINK_URL: &str = "AUTH_EMAIL_LINK_URL";
+pub(crate) const SECRET: &str = "AUTH_EMAIL_SECRET";
+pub(crate) const SECRET_PREVIOUS: &str = "AUTH_EMAIL_SECRET_PREVIOUS";
 pub(crate) const PRODUCT_NAME: &str = "AUTH_EMAIL_PRODUCT_NAME";
 pub(crate) const NEW_ACCOUNTS: &str = "AUTH_EMAIL_NEW_ACCOUNTS";
 pub(crate) const TTL_MINUTES: &str = "AUTH_EMAIL_TTL_MINUTES";
@@ -27,6 +29,22 @@ const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 const MAX_ATTEMPTS_LIMIT: u32 = 10;
 const MAX_URL_CHARS: usize = 512;
 const MAX_NAME_CHARS: usize = 64;
+/// Shortest secret accepted: 32 bytes, the HMAC-SHA256 block of security it keys.
+const MIN_SECRET_BYTES: usize = 32;
+/// Longest secret accepted.
+const MAX_SECRET_BYTES: usize = 512;
+/// Fewest distinct characters a secret must have (a random hex secret has about 16).
+const MIN_SECRET_SYMBOLS: usize = 10;
+/// Placeholders that mark a secret copied from an example, compared in lowercase.
+const PLACEHOLDERS: [&str; 7] = [
+    "changeme",
+    "change-me",
+    "change_me",
+    "replace",
+    "example",
+    "secret",
+    "password",
+];
 
 /// What the first email sign-in of an address without an account does.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -75,11 +93,45 @@ impl FromStr for EmailAccounts {
     }
 }
 
-/// Settings of email sign-in: where the link points, what the mail calls the product, and the
-/// limits of each challenge.
+/// A server secret that keys the hashes of codes and link tokens. Redacted in `Debug`.
+#[derive(Clone, Eq, PartialEq)]
+struct Secret(String);
+
+impl Secret {
+    fn bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// At least 32 bytes and 10 distinct characters, at most 512 bytes, no whitespace or
+    /// control characters, and no placeholder words (`changeme`, `example`, `secret`, ...).
+    fn strong(&self) -> bool {
+        let value = self.0.as_str();
+        let lower = value.to_ascii_lowercase();
+        let mut symbols: Vec<char> = value.chars().collect();
+        symbols.sort_unstable();
+        symbols.dedup();
+        (MIN_SECRET_BYTES..=MAX_SECRET_BYTES).contains(&value.len())
+            && symbols.len() >= MIN_SECRET_SYMBOLS
+            && !value
+                .chars()
+                .any(|char| char.is_whitespace() || char.is_control())
+            && !PLACEHOLDERS.iter().any(|word| lower.contains(word))
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("***")
+    }
+}
+
+/// Settings of email sign-in: where the link points, the secret that keys the stored hashes,
+/// what the mail calls the product, and the limits of each challenge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EmailConfig {
     link_url: String,
+    secret: Secret,
+    previous_secret: Option<Secret>,
     product: Option<String>,
     new_accounts: EmailAccounts,
     ttl: TimeDelta,
@@ -90,13 +142,22 @@ pub struct EmailConfig {
 
 impl EmailConfig {
     /// Starts from the defaults with the application page the link opens (`link_url`, for
-    /// example `https://app.example/auth/email`). The page shows a button that POSTs the token
-    /// to `/auth/email/verify`; RsAuth appends `#token=<token>` as a fragment, so the token never
-    /// reaches server, proxy, or CDN logs and is not sent in `Referer`.
-    pub fn builder(link_url: impl Into<String>) -> EmailBuilder {
+    /// example `https://app.example/auth/email`) and the server secret (`AUTH_EMAIL_SECRET`).
+    /// The page shows a button that POSTs the token to `/auth/email/verify`; RsAuth appends
+    /// `#token=<token>` as a fragment, so the token never reaches server, proxy, or CDN logs and
+    /// is not sent in `Referer`.
+    ///
+    /// The secret keys the HMAC-SHA256 hashes that codes and link tokens are stored as, so a
+    /// copy of the database alone does not let anyone recover a code by trying all of them. It
+    /// must be at least 32 bytes of random text (for example `openssl rand -base64 32`), the same
+    /// on every instance, and kept out of the database and the repository. Weak values are
+    /// refused by [`EmailBuilder::build`].
+    pub fn builder(link_url: impl Into<String>, secret: impl Into<String>) -> EmailBuilder {
         EmailBuilder {
             config: Self {
                 link_url: link_url.into(),
+                secret: Secret(secret.into()),
+                previous_secret: None,
                 product: None,
                 new_accounts: EmailAccounts::default(),
                 ttl: TimeDelta::minutes(DEFAULT_TTL_MINUTES.into()),
@@ -115,6 +176,21 @@ impl EmailConfig {
     /// The link for `token`: the page with `#token=<token>` appended as a fragment.
     pub fn link(&self, token: &str) -> String {
         format!("{}#token={token}", self.link_url)
+    }
+
+    /// The secrets the hashes of codes and link tokens are keyed with: the current one
+    /// (`AUTH_EMAIL_SECRET`) first, which new challenges use, then the previous one
+    /// (`AUTH_EMAIL_SECRET_PREVIOUS`) while one is set, which only verifies challenges issued
+    /// before a rotation.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(&self.secret)
+            .chain(self.previous_secret.as_ref())
+            .map(Secret::bytes)
+    }
+
+    /// The current secret, which new challenges are hashed with.
+    pub(crate) fn secret(&self) -> &[u8] {
+        self.secret.bytes()
     }
 
     /// The product name the mail mentions (`AUTH_EMAIL_PRODUCT_NAME`); `None` (the default)
@@ -156,18 +232,26 @@ impl EmailConfig {
         if link_url.is_none() {
             reader.reject(LINK_URL);
         }
+        let secret = reader.text(SECRET);
+        if secret.is_none() {
+            reader.reject(SECRET);
+        }
+        let previous = reader.text(SECRET_PREVIOUS);
         let product = reader.text(PRODUCT_NAME);
         let new_accounts = reader.choice(NEW_ACCOUNTS, EmailAccounts::default());
         let ttl = reader.number(TTL_MINUTES, DEFAULT_TTL_MINUTES, MAX_TTL_MINUTES);
         let per_hour = reader.number(PER_HOUR, DEFAULT_PER_HOUR, MAX_PER_HOUR);
         let ip_per_hour = reader.number(IP_PER_HOUR, DEFAULT_IP_PER_HOUR, u32::MAX);
-        let mut builder = Self::builder(link_url?)
+        let mut builder = Self::builder(link_url?, secret?)
             .new_accounts(new_accounts)
             .ttl(TimeDelta::minutes(ttl.into()))
             .per_hour(per_hour)
             .ip_per_hour(ip_per_hour);
         if let Some(product) = product {
             builder = builder.product(product);
+        }
+        if let Some(previous) = previous {
+            builder = builder.previous_secret(previous);
         }
         match builder.build() {
             Ok(config) => Some(config),
@@ -189,6 +273,16 @@ pub struct EmailBuilder {
 }
 
 impl EmailBuilder {
+    /// The secret used before the current one (`AUTH_EMAIL_SECRET_PREVIOUS`), during a
+    /// rotation: challenges hashed with it still verify, new ones use the current secret. Remove
+    /// it once the longest challenge lifetime has passed since the rotation. As strong as the
+    /// current secret, and different from it.
+    #[must_use]
+    pub fn previous_secret(mut self, secret: impl Into<String>) -> Self {
+        self.config.previous_secret = Some(Secret(secret.into()));
+        self
+    }
+
     /// The product name the mail mentions, 1 to 64 characters without control characters.
     #[must_use]
     pub fn product(mut self, product: impl Into<String>) -> Self {
@@ -234,6 +328,14 @@ impl EmailBuilder {
         let config = self.config;
         let checks = [
             (LINK_URL, link_url(&config.link_url)),
+            (SECRET, config.secret.strong()),
+            (
+                SECRET_PREVIOUS,
+                config
+                    .previous_secret
+                    .as_ref()
+                    .is_none_or(|previous| previous.strong() && *previous != config.secret),
+            ),
             (
                 PRODUCT_NAME,
                 config.product.as_deref().is_none_or(|name| {
@@ -284,16 +386,18 @@ fn link_url(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
+
     #[test]
     fn builds_links_with_a_token_fragment() {
-        let config = EmailConfig::builder("https://app.example/auth/email")
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid");
         assert_eq!(
             config.link("abc"),
             "https://app.example/auth/email#token=abc"
         );
-        let config = EmailConfig::builder("https://app.example/auth?step=email")
+        let config = EmailConfig::builder("https://app.example/auth?step=email", TEST_SECRET)
             .build()
             .expect("valid");
         assert_eq!(
@@ -314,11 +418,13 @@ mod tests {
             "https://app.example/a b",
             "https:///auth",
         ] {
-            let error = EmailConfig::builder(value).build().expect_err(value);
+            let error = EmailConfig::builder(value, TEST_SECRET)
+                .build()
+                .expect_err(value);
             assert_eq!(error.fields, [LINK_URL], "{value}");
         }
         assert!(
-            EmailConfig::builder("http://localhost:4000/auth/email")
+            EmailConfig::builder("http://localhost:4000/auth/email", TEST_SECRET)
                 .build()
                 .is_ok()
         );
@@ -326,7 +432,7 @@ mod tests {
 
     #[test]
     fn validates_limits_and_names() {
-        let error = EmailConfig::builder("https://app.example/auth/email")
+        let error = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .product("")
             .ttl(TimeDelta::minutes(61))
             .per_hour(0)

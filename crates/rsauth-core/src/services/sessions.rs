@@ -81,8 +81,8 @@ impl SessionService {
     /// sessions, sessions of a sign-in method that is not enabled, and disabled or deleted users.
     /// A session used more than the touch interval (an hour) after its last write slides
     /// forward: `ttl` from now, never past `max` from creation. The principal carries the method
-    /// the session was established with, and is marked pending when the account waits for
-    /// approval.
+    /// the session was established with and its creation time (`signed_in_at`), and is marked
+    /// pending when the account waits for approval.
     pub async fn verify(&self, bearer: &str) -> AuthResult<Principal> {
         if bearer.is_empty() {
             return Err(AuthError::Unauthorized);
@@ -123,7 +123,8 @@ impl SessionService {
             Principal::new(user.id, user.username, user.role, session.id)
                 .assurance(session.assurance)
                 .method(method)
-                .pending(pending),
+                .pending(pending)
+                .signed_in(session.created_at),
         )
     }
 

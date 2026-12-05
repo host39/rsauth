@@ -20,6 +20,7 @@ pub mod schema;
 
 pub use crate::migrate::{MIGRATIONS_TABLE, MIGRATOR, SCHEMA, migrate};
 pub use crate::repositories::{
-    SqlxEmailRepository, SqlxIdentityRepository, SqlxSessionRepository, SqlxUserRepository,
+    SqlxEmailRepository, SqlxIdentityRepository, SqlxReplayRepository, SqlxSessionRepository,
+    SqlxUserRepository,
 };
 pub use crate::schema::{SchemaStatus, schema_status};

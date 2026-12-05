@@ -10,6 +10,7 @@ use crate::{
 };
 
 const SETUP: &str = "a-long-enough-setup-token";
+const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 const PASSWORD: &str = "correct horse battery";
 
 async fn build() -> RsAuth {
@@ -143,6 +144,17 @@ async fn exchanges_an_oidc_id_token_without_a_framework() {
         fakes.clock.clone(),
     )
     .identities(fakes.store.clone());
+    // Without a shared record of exchanged ID tokens, the method cannot run.
+    let unrecorded = RsAuth::builder()
+        .ports(bare.clone())
+        .config(config())
+        .build()
+        .await;
+    assert!(matches!(
+        unrecorded.err(),
+        Some(BuildError::MethodUnavailable { method: "oidc", .. })
+    ));
+    let bare = bare.replays(fakes.store.clone());
     let built = RsAuth::builder().ports(bare).config(config()).build().await;
     if cfg!(feature = "oidc") {
         assert!(built.expect("built").oidc().is_some());
@@ -168,7 +180,7 @@ async fn signs_in_by_email_without_a_framework() {
         AuthConfig::builder()
             .methods(vec![AuthMethod::Email])
             .email(
-                EmailConfig::builder("https://app.example/auth/email")
+                EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
                     .new_accounts(EmailAccounts::Open)
                     .build()
                     .expect("valid"),

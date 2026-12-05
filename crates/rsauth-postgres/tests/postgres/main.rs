@@ -8,6 +8,7 @@ mod emails;
 mod identities;
 mod migrate;
 mod newer;
+mod replays;
 mod services;
 mod sessions;
 mod support;

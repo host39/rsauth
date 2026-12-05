@@ -17,8 +17,10 @@ pub trait EmailRepository: Send + Sync {
 
     /// Stores `challenge` and marks the open challenges it supersedes (same purpose, and the
     /// same address for sign-in or the same account for a change) as consumed, in one
-    /// transaction serialized per address. Stores nothing and returns `false` when `limit`
-    /// challenges for the address were created after `since`.
+    /// transaction serialized per mailbox (and per account for a change). Stores nothing and
+    /// returns `false` when `limit` challenges were created after `since` for the address's
+    /// mailbox ([`Email::mailbox`], so plus-addressed variants count together), or, for a
+    /// change, `limit` change challenges for the account.
     async fn issue(
         &self,
         challenge: &Challenge,
@@ -26,22 +28,24 @@ pub trait EmailRepository: Send + Sync {
         limit: u32,
     ) -> AuthResult<bool>;
 
-    /// Presents a code (`code_hash`) to the newest open challenge of `key`, in one transaction
-    /// that locks it and applies [`Challenge::attempt`]: a redeemed challenge is consumed and
-    /// returned; a wrong code is counted. `None` for every failure.
+    /// Presents a code (its hashes under each accepted secret, `code_hashes`) to the newest
+    /// open challenge of `key`, in one transaction that locks it and applies
+    /// [`Challenge::attempt`]: a redeemed challenge is consumed and returned; a wrong code is
+    /// counted once. `None` for every failure.
     async fn redeem(
         &self,
         key: &ChallengeKey,
-        code_hash: &TokenHash,
+        code_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>>;
 
-    /// Redeems the open sign-in challenge whose token hashes to `token_hash` (consumes and
-    /// returns it); `None` when there is none.
+    /// Redeems the open sign-in challenge whose token hash is one of `token_hashes` (the
+    /// token's hashes under each accepted secret): consumes and returns it; `None` when there is
+    /// none.
     async fn redeem_token(
         &self,
-        token_hash: &TokenHash,
+        token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>>;

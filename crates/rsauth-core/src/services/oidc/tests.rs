@@ -228,6 +228,54 @@ async fn exchanged_tokens_are_forgotten_once_they_could_no_longer_verify() {
 }
 
 #[tokio::test]
+async fn each_token_is_exchanged_once_across_instances() {
+    let fakes = Fakes::new();
+    accept(&fakes, "id.jane", "sub-jane", "jane");
+    // Two instances on one store: the record of exchanged tokens is shared, as in Postgres.
+    let first = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    let second = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    first
+        .oidc()
+        .expect("enabled")
+        .sign_in("id.jane", NONCE, &client())
+        .await
+        .expect("signed in");
+    let error = second
+        .oidc()
+        .expect("enabled")
+        .sign_in("id.jane", NONCE, &client())
+        .await
+        .expect_err("replayed on another instance");
+    assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
+    // The purge drops the record once the verifier could no longer accept the token.
+    assert_eq!(first.purge().await.expect("purged"), 0);
+    fakes.clock.advance(chrono::TimeDelta::minutes(13));
+    assert_eq!(first.purge().await.expect("purged"), 1);
+}
+
+#[tokio::test]
+async fn a_failing_record_refuses_the_exchange() {
+    let fakes = Fakes::new();
+    accept(&fakes, "id.jane", "sub-jane", "jane");
+    let auth = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    fakes.store.set_failing(true);
+    let error = auth
+        .oidc()
+        .expect("enabled")
+        .sign_in("id.jane", NONCE, &client())
+        .await
+        .expect_err("no record, no session");
+    assert!(matches!(error, AuthError::Internal { .. }), "{error:?}");
+    fakes.store.set_failing(false);
+    assert!(fakes.store.all_sessions().is_empty());
+    auth.oidc()
+        .expect("enabled")
+        .sign_in("id.jane", NONCE, &client())
+        .await
+        .expect("the token was not used up");
+}
+
+#[tokio::test]
 async fn identities_of_another_provider_or_issuer_are_refused() {
     let fakes = Fakes::new();
     let mut other = FakeVerifier::openid("sub-jane", Some("jane"), None, NONCE);
