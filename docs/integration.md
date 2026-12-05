@@ -1,6 +1,6 @@
 # Integration Guide
 
-How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, and OpenID Connect sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, and email sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
@@ -818,7 +818,135 @@ let auth = RsAuth::builder().ports(fakes.ports()).config(config).build().await?;
 
 Against a real database, pass a verifier of your own to `RsAuth::builder().pool(pool).oidc_verifier(...)` (with the `testing` feature, in `[dev-dependencies]` only).
 
-## 13. Upgrade
+## 13. Email Sign-In
+
+With `email` in `AUTH_METHODS`, people sign in without a password: they enter their email address, and RsAuth mails them one challenge that they redeem in either of two ways, by typing the **code** (`ABCD-EFGH`, on any device) or by opening the **link** (one click, on the device that opens it). Either one ends in a normal RsAuth session, the same as a password sign-in. RsAuth never sends mail itself: the application implements the `Mailer` port with whatever it already uses. The reasons are in [ADR-006](./adr/006-email-sign-in.md).
+
+### Implement the Mailer
+
+`Mailer` has one method. `Mail` carries the recipient (`to()`), `subject()`, plain `text()`, and `html()` ready to send, and the `code()` and `link()` on their own for applications that render their own template (`link()` is `None` for an address change, whose mail holds a code only). A failure is logged as `rsauth.email.delivery-failed`; the person sees the same answer either way and can ask again.
+
+With SMTP through [`lettre`](https://crates.io/crates/lettre), in the application's own crate (RsAuth does not depend on it; check the `lettre` documentation of your version for the exact builder calls):
+
+```rust,ignore
+use async_trait::async_trait;
+use lettre::message::{Mailbox, MultiPart};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use rsauth::{AuthError, AuthResult, Mail, Mailer};
+
+pub struct SmtpMailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+}
+
+#[async_trait]
+impl Mailer for SmtpMailer {
+    async fn send(&self, mail: &Mail) -> AuthResult<()> {
+        let to = mail.to().parse().map_err(|error| AuthError::internal("my-app.mail.address", error))?;
+        let message = Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(mail.subject())
+            .multipart(MultiPart::alternative_plain_html(mail.text().to_owned(), mail.html().to_owned()))
+            .map_err(|error| AuthError::internal("my-app.mail.build", error))?;
+        self.transport
+            .send(message)
+            .await
+            .map_err(|error| AuthError::internal("my-app.mail.send", error))?;
+        Ok(())
+    }
+}
+```
+
+Pass it to the builder; without a mailer, `build()` fails with `BuildError::MethodUnavailable` while `email` is on:
+
+```rust,ignore
+let auth = RsAuth::builder()
+    .pool(pool)
+    .config(config)
+    .mailer(Arc::new(SmtpMailer::new(/* ... */)))
+    .build()
+    .await?;
+```
+
+Never log `Mail` bodies, codes, or links in production: whoever reads them can sign in. The example server's `LogMailer` does exactly that, for development only.
+
+### Configure the Server
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `token=<token>` as a query parameter (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
+| `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
+| `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`: only addresses of existing accounts get mail; `pending`: the first sign-in creates an account that waits for approval; `open`: it creates an active account |
+| `AUTH_EMAIL_TTL_MINUTES` | `15` | How long a code and its link work (1 to 60) |
+| `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per address per hour, counted in the database; over it, no mail (1 to 100) |
+| `AUTH_EMAIL_IP_PER_HOUR` | `30` | Starts per client IP per hour on this instance, `429` over it |
+
+Configuration in code: `EmailConfig::builder(link_url)` and `AuthConfig::builder().email(...)`; the builder also sets `max_attempts`, the wrong codes that end a challenge (default 5). Failed redemptions also count toward `AUTH_IP_FAILURE_LIMIT`, as wrong passwords do.
+
+### Sign In From the Web App
+
+```ts
+import { authRoutes, emailStartRequestSchema, emailVerifyRequestSchema, signInBodySchema } from "@rsauth/contracts";
+
+// 1. Ask for a mail. The answer is 202 with the same body for every address.
+await fetch(`/api${authRoutes.emailStart}`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(emailStartRequestSchema.parse({ email })),
+});
+// Show: "If an account exists for this address, a code is on its way."
+
+// 2a. The person types the code from the mail.
+const body = emailVerifyRequestSchema.parse({ email, code });
+// 2b. Or, on the link's page, after the person presses a button: { token }.
+const response = await fetch(`/api${authRoutes.emailVerify}`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body),
+});
+const { data } = signInBodySchema.parse(await response.json());
+// data.token: the session token; data.user.pending: the account waits for approval.
+```
+
+Every failed redemption answers `401 INVALID_CODE` ("The code or link is invalid or has expired. Request a new one."), whatever the reason, so the answer never tells whether an address has an account. After a valid code, `AUTH_EMAIL_NEW_ACCOUNTS=off` answers `403 REGISTRATION_CLOSED` for an address without an account, and a disabled account answers `403 FORBIDDEN`.
+
+### Host the Link Page
+
+RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app. Mail security scanners open links before people do, so the page must not redeem the token on load:
+
+- Show a button ("Continue signing in"), and POST `{ token }` to `/auth/email/verify` only when it is pressed. Never on load, not even from script.
+- Send `Referrer-Policy: no-referrer` with the page, and remove the token from the address bar right away (`history.replaceState(null, "", location.pathname)`).
+- Opening the link signs in the device that opens it and uses up the challenge, also its code. People who read mail on another device type the code there instead.
+
+### Add an Address to an Account
+
+Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
+
+### First Administrator
+
+No email sign-in creates an administrator. While no active administrator exists, the operator signs in by email (with `AUTH_EMAIL_NEW_ACCOUNTS` `pending` or `open`, so the first sign-in creates their account) and calls `POST /auth/email/setup` (`authRoutes.emailSetup`) with the session token and `{ "setupToken": "..." }`.
+
+### Call It Without axum
+
+`start` checks the input and the client's limit and returns a `Delivery` without touching accounts; answer the client first, then send, so the answer and its timing never depend on the address:
+
+```rust,ignore
+let email = auth.email().expect("email enabled");
+let delivery = email.start(&address, &client)?; // Validation or RateLimited only
+tokio::spawn(delivery.send()); // looks the address up, stores the challenge, calls the Mailer
+// answer 202 { "data": { "expiresInSecs": ... } } (delivery.lifetime(), read before spawning)
+
+let signed_in = email.verify_code(&address, &code, &client).await?; // or verify_token(&token, &client)
+```
+
+`auth.service().purge()` also deletes old challenges.
+
+### Test Without a Mail Server
+
+With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.ports()` wires it, `fakes.mailer.last("jane@example.com")` returns the last mail to an address (with its `code()` and `link()`), and `FakeMailer::token(&mail)` reads the token out of the link. Against a real database, pass it to `RsAuth::builder().pool(pool).mailer(...)`.
+
+## 14. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -832,6 +960,7 @@ Against a real database, pass a verifier of your own to `RsAuth::builder().pool(
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
+- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.

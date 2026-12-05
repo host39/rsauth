@@ -8,9 +8,10 @@ Reusable authentication and authorization for Rust applications on sqlx and Post
 
 ## What It Covers
 
-- Sign-in methods chosen at startup (`AUTH_METHODS`: any of `password`, `microsoft`, and `oidc`). A method that is off has no routes, no service, and no token checks, so its code cannot be reached.
+- Sign-in methods chosen at startup (`AUTH_METHODS`: any of `password`, `microsoft`, `oidc`, and `email`). A method that is off has no routes, no service, and no token checks, so its code cannot be reached.
 - Microsoft Entra ID sign-in: the access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys, issuer, tenant, audience, scope, lifetime). The first sign-in of a person creates a pending account that the application or an administrator approves.
 - OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the web app runs the code flow with PKCE and exchanges the ID token once for an RsAuth session. Accounts are linked by issuer and subject, pending until approved like Microsoft ones.
+- Passwordless email sign-in: one mail holds a one-time code and a link, either of which signs in once. The application sends the mail through its own `Mailer`; RsAuth sends none itself.
 - Username and password sign-in, with Argon2id password hashes.
 - Opaque bearer session tokens, stored only as SHA-256 hashes, so they are revocable immediately and need no signing keys.
 - First-run setup: the first account becomes an administrator and needs a setup token.
