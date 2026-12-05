@@ -277,7 +277,10 @@ export const microsoftSetupRequestSchema = z.object({
 
 /** `POST /auth/oidc/session`: the ID token from the provider and the nonce the client sent. */
 export const oidcSessionRequestSchema = z.object({
-  idToken: z.string().min(1).max(16 * 1024),
+  idToken: z
+    .string()
+    .min(1)
+    .max(16 * 1024),
   nonce: z.string().min(1).max(512),
 }) satisfies z.ZodType<OidcSessionRequest>;
 

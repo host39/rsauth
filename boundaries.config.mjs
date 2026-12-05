@@ -69,7 +69,15 @@ export default {
       comment:
         "rsauth-microsoft implements the core identity verifier only: no database, HTTP framework, or other adapter crates",
       from: "rsauth-microsoft",
-      to: ["rsauth-axum", "rsauth-crypto", "rsauth-oidc", "rsauth-postgres", "axum", "sqlx", "argon2"],
+      to: [
+        "rsauth-axum",
+        "rsauth-crypto",
+        "rsauth-oidc",
+        "rsauth-postgres",
+        "axum",
+        "sqlx",
+        "argon2",
+      ],
     },
     {
       name: "oidc-no-infrastructure",
