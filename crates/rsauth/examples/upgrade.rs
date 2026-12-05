@@ -7,7 +7,8 @@
 //!   unknown username, accounts linked to Microsoft identities (pending and approved), and
 //!   application rows. It records what it wrote in a manifest.
 //! - `upgrade check` runs this version's migrate step on that database and checks, through the
-//!   facade, that everything the manifest lists still works.
+//!   facade, that everything the manifest lists still works, and that email sign-in works on the
+//!   upgraded schema (an administrator confirms an address and signs in with it).
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -393,6 +394,7 @@ async fn check(url: &str, manifest: &Path) -> Result {
         u64::try_from(accounts)?,
         "accounts after the upgrade"
     );
+    check_email(&pool, &admin).await?;
     let widgets = manifest["widgets"].as_i64().unwrap_or_default();
     check_widgets(&auth, &admin, &pool, widgets).await?;
 
@@ -463,6 +465,56 @@ async fn check_accounts(
         }
     }
     admin.ok_or_else(|| "upgrade.check.failed no active administrator".into())
+}
+
+/// Email sign-in on the upgraded schema: the administrator, just signed in, confirms an address
+/// by code and then signs in with it, and the challenges are counted by mailbox. Nothing an
+/// older seed wrote is needed, so this runs for every manifest format.
+async fn check_email(pool: &PgPool, admin: &Principal) -> Result {
+    let env: HashMap<&str, &str> = [
+        ("AUTH_METHODS", "password,email"),
+        ("AUTH_SETUP_TOKEN", SETUP_TOKEN),
+        ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+        ("AUTH_EMAIL_SECRET", "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa"),
+    ]
+    .into_iter()
+    .collect();
+    let mailer = Arc::new(rsauth::testing::FakeMailer::new());
+    let auth = RsAuth::builder()
+        .pool(pool.clone())
+        .config(AuthConfig::parse(&env)?)
+        .mailer(mailer.clone())
+        .build()
+        .await?;
+    let email = auth
+        .email()
+        .ok_or("upgrade.config.invalid email sign-in is off")?;
+    let address = "upgrade-admin+check@example.com";
+    let client = client();
+    email.change(admin, address, &client)?.send().await?;
+    let mail = mailer
+        .last(address)
+        .ok_or("upgrade.check.failed no change mail")?;
+    email.confirm(admin, mail.code(), &client).await?;
+    email.start(address, &client)?.send().await?;
+    let mail = mailer
+        .last(address)
+        .ok_or("upgrade.check.failed no sign-in mail")?;
+    let signed = email
+        .verify_code(address, mail.code(), &client)
+        .await
+        .map_err(|error| format!("upgrade.check.failed email sign-in: {error}"))?;
+    assert_eq!(signed.user.id, admin.user_id, "email sign-in account");
+    let mailboxes: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT mailbox FROM auth.email_challenges")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(
+        mailboxes,
+        ["upgrade-admin@example.com"],
+        "challenges count by mailbox"
+    );
+    Ok(())
 }
 
 /// The application's table still references `auth.users (id)`, keeps its rows, and loses an

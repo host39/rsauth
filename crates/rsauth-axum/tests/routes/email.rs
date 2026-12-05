@@ -10,9 +10,10 @@ use serde_json::json;
 use crate::support::{App, SETUP, get, post};
 
 const JANE: &str = "jane@example.com";
+const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 
 async fn app(methods: &[AuthMethod], new_accounts: EmailAccounts) -> App {
-    let email = EmailConfig::builder("https://app.example/auth/email")
+    let email = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .product("Example")
         .new_accounts(new_accounts)
         .build()
@@ -204,6 +205,40 @@ async fn adds_an_address_to_a_password_account() {
         .send(post("/auth/email/change").json(json!({ "email": JANE })))
         .await;
     reply.assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn an_address_change_needs_a_recent_sign_in() {
+    let app = app(
+        &[AuthMethod::Password, AuthMethod::Email],
+        EmailAccounts::Off,
+    )
+    .await;
+    let root = app.root().await;
+    app.fakes.clock.advance(chrono::TimeDelta::minutes(11));
+    let reply = app
+        .send(
+            post("/auth/email/change")
+                .token(&root)
+                .json(json!({ "email": JANE })),
+        )
+        .await;
+    reply.assert_error(StatusCode::UNAUTHORIZED, "REAUTH_REQUIRED");
+    settle().await;
+    assert!(app.fakes.mailer.sent().is_empty());
+    // The session itself still works; a fresh sign-in may change the address.
+    let reply = app.send(get("/auth/me").token(&root)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let fresh = app.login("root").await;
+    let reply = app
+        .send(
+            post("/auth/email/change")
+                .token(&fresh)
+                .json(json!({ "email": JANE })),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+    mailed(&app, 1).await;
 }
 
 #[tokio::test]

@@ -30,6 +30,9 @@ axum = "0.8.9"
 base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 getrandom = "0.4.3"
+# HMAC-SHA256 of email sign-in codes and link tokens (`rsauth-crypto`); already a dependency of
+# sqlx's Postgres driver.
+hmac = "0.13.0"
 http-body-util = "0.1.3"
 # hyper, hyper-util, hyper-rustls, rustls, ring, and the root certificates serve only the
 # provider key fetches (`rsauth-microsoft`, `rsauth-oidc`); every one is already a dependency of

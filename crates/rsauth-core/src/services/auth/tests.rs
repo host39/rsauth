@@ -13,8 +13,8 @@ use crate::entities::{
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    EmailRepository, IdentityRepository, IdentityVerifier, Mail, Mailer, PasswordHasher, Ports,
-    SessionRepository,
+    EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail, Mailer,
+    PasswordHasher, Ports, ReplayRepository, SessionRepository,
 };
 use crate::services::fixture::{PASSWORD, SETUP, client, registration};
 use crate::services::{AdminService, AuthService, NewAccount, SignedIn, UserChanges};
@@ -22,6 +22,7 @@ use crate::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
 use crate::values::{AuthMethod, Email, Password, Role, SessionId, TokenHash, UserId, Username};
 
 const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 
 /// Ports of a sign-in method that must stay untouched: every call panics.
 struct Sealed(&'static str);
@@ -127,7 +128,7 @@ impl EmailRepository for Sealed {
     async fn redeem(
         &self,
         _key: &ChallengeKey,
-        _code_hash: &TokenHash,
+        _code_hashes: &[TokenHash],
         _at: DateTime<Utc>,
         _max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
@@ -136,7 +137,7 @@ impl EmailRepository for Sealed {
 
     async fn redeem_token(
         &self,
-        _token_hash: &TokenHash,
+        _token_hashes: &[TokenHash],
         _at: DateTime<Utc>,
         _max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
@@ -172,6 +173,32 @@ impl Mailer for Sealed {
     }
 }
 
+impl KeyedHasher for Sealed {
+    fn hash(&self, _key: &[u8], _message: &str) -> TokenHash {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl ReplayRepository for Sealed {
+    async fn take(
+        &self,
+        _hash: &TokenHash,
+        _until: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        self.touched()
+    }
+
+    async fn release(&self, _hash: &TokenHash) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn purge(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
+        self.touched()
+    }
+}
+
 fn microsoft() -> MicrosoftConfig {
     MicrosoftConfig::builder(FAKE_TENANT, CLIENT)
         .build()
@@ -187,7 +214,7 @@ fn oidc() -> OidcConfig {
 const NONCE: &str = "nonce-for-tests";
 
 fn email() -> EmailConfig {
-    EmailConfig::builder("https://app.example/auth/email")
+    EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .new_accounts(EmailAccounts::Open)
         .build()
         .expect("valid")
@@ -213,8 +240,10 @@ fn microsoft_only(fakes: &Fakes) -> Ports {
         ..fakes.ports()
     }
     .oidc(Arc::new(Sealed("OpenID Connect verifier")))
+    .replays(Arc::new(Sealed("ID token record")))
     .emails(Arc::new(Sealed("email storage")))
     .mailer(Arc::new(Sealed("mailer")))
+    .keyed(Arc::new(Sealed("email hash")))
 }
 
 /// Fakes for password sign-in; the Microsoft and OpenID Connect ports are sealed.
@@ -224,8 +253,10 @@ fn password_only(fakes: &Fakes) -> Ports {
         .microsoft(Arc::new(Sealed("Microsoft verifier")))
         .oidc(Arc::new(Sealed("OpenID Connect verifier")))
         .identities(Arc::new(Sealed("identity")))
+        .replays(Arc::new(Sealed("ID token record")))
         .emails(Arc::new(Sealed("email storage")))
         .mailer(Arc::new(Sealed("mailer")))
+        .keyed(Arc::new(Sealed("email hash")))
 }
 
 /// Fakes for OpenID Connect sign-in; the password hasher and the Microsoft verifier are sealed.
@@ -237,6 +268,7 @@ fn oidc_only(fakes: &Fakes) -> Ports {
     .microsoft(Arc::new(Sealed("Microsoft verifier")))
     .emails(Arc::new(Sealed("email storage")))
     .mailer(Arc::new(Sealed("mailer")))
+    .keyed(Arc::new(Sealed("email hash")))
 }
 
 /// Fakes for email sign-in; the password hasher, both verifiers, and the identity storage are
@@ -249,6 +281,7 @@ fn email_only(fakes: &Fakes) -> Ports {
     .microsoft(Arc::new(Sealed("Microsoft verifier")))
     .oidc(Arc::new(Sealed("OpenID Connect verifier")))
     .identities(Arc::new(Sealed("identity")))
+    .replays(Arc::new(Sealed("ID token record")))
 }
 
 /// Signs in by email through `auth` with the mail the fake mailer kept.

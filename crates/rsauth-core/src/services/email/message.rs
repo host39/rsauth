@@ -141,13 +141,15 @@ fn escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
+
     fn email() -> Email {
         Email::new("jane@example.com").expect("valid")
     }
 
     #[test]
     fn sign_in_mail_has_the_code_and_the_link() {
-        let config = EmailConfig::builder("https://app.example/auth/email")
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid");
         let link = config.link("tok");
@@ -175,7 +177,7 @@ mod tests {
 
     #[test]
     fn names_the_product_and_escapes_it() {
-        let config = EmailConfig::builder("https://app.example/auth/email?a=1")
+        let config = EmailConfig::builder("https://app.example/auth/email?a=1", TEST_SECRET)
             .product("A <b> & \"c\"")
             .build()
             .expect("valid");
@@ -189,7 +191,7 @@ mod tests {
 
     #[test]
     fn change_mail_has_a_code_only() {
-        let config = EmailConfig::builder("https://app.example/auth/email")
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid");
         let mail = compose(&config, email(), Purpose::Change, "ABCDEFGH", None);
@@ -200,7 +202,7 @@ mod tests {
 
     #[test]
     fn change_notice_masks_the_new_address_and_has_no_secret() {
-        let config = EmailConfig::builder("https://app.example/auth/email")
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .product("Example")
             .build()
             .expect("valid");

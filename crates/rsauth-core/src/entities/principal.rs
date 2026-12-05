@@ -1,5 +1,7 @@
 //! `Principal`: the caller of a verified request.
 
+use chrono::{DateTime, Utc};
+
 use crate::error::{AuthError, AuthResult};
 use crate::values::{Assurance, AuthMethod, Role, SessionId, UserId, Username};
 
@@ -26,6 +28,11 @@ pub struct Principal {
     /// The account waits for approval ([`crate::User::is_pending`]). The guard refuses such
     /// callers except on routes that admit pending accounts.
     pub pending: bool,
+    /// When the caller signed in: the creation of the session the request used. `None` for a
+    /// caller without a session (Microsoft sign-in), whose sign-in time RsAuth does not know.
+    /// Operations that need a recent sign-in (`EmailService::change`) compare it with
+    /// `AUTH_RECENT_SIGNIN_MINUTES`.
+    pub signed_in_at: Option<DateTime<Utc>>,
 }
 
 impl Principal {
@@ -40,6 +47,7 @@ impl Principal {
             assurance: Assurance::Aal1,
             method: AuthMethod::Password,
             pending: false,
+            signed_in_at: None,
         }
     }
 
@@ -54,6 +62,7 @@ impl Principal {
             assurance: Assurance::Aal1,
             method,
             pending: false,
+            signed_in_at: None,
         }
     }
 
@@ -77,6 +86,20 @@ impl Principal {
     pub fn pending(mut self, pending: bool) -> Self {
         self.pending = pending;
         self
+    }
+
+    /// The same caller signed in at `at` (the creation of its session).
+    #[must_use]
+    pub fn signed_in(mut self, at: DateTime<Utc>) -> Self {
+        self.signed_in_at = Some(at);
+        self
+    }
+
+    /// Whether the caller signed in within `window` before `now`. A caller without a known
+    /// sign-in time never has.
+    pub fn signed_in_within(&self, window: chrono::TimeDelta, now: DateTime<Utc>) -> bool {
+        self.signed_in_at
+            .is_some_and(|at| at <= now + chrono::TimeDelta::minutes(1) && now - at <= window)
     }
 
     /// Whether the caller has `minimum` or a higher role.
@@ -129,6 +152,26 @@ mod tests {
         assert_eq!(caller.session_id, None);
         assert_eq!(caller.method, AuthMethod::Microsoft);
         assert!(caller.pending);
+    }
+
+    #[test]
+    fn recent_sign_ins_count_within_the_window() {
+        let now = DateTime::UNIX_EPOCH + chrono::TimeDelta::days(1);
+        let window = chrono::TimeDelta::minutes(10);
+        let caller = principal(Role::User);
+        assert_eq!(caller.signed_in_at, None);
+        assert!(!caller.signed_in_within(window, now));
+        let fresh = caller
+            .clone()
+            .signed_in(now - chrono::TimeDelta::minutes(10));
+        assert!(fresh.signed_in_within(window, now));
+        let stale = caller
+            .clone()
+            .signed_in(now - chrono::TimeDelta::minutes(11));
+        assert!(!stale.signed_in_within(window, now));
+        // A sign-in time far in the future (a clock jump) is not trusted.
+        let ahead = caller.signed_in(now + chrono::TimeDelta::hours(1));
+        assert!(!ahead.signed_in_within(window, now));
     }
 
     #[test]

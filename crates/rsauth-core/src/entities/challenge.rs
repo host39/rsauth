@@ -69,8 +69,8 @@ pub enum ChallengeKey {
 }
 
 impl ChallengeKey {
-    /// The text the code hash covers besides the code, so one precomputed table of code
-    /// hashes does not serve every challenge.
+    /// The text the code hash covers besides the code (and the server secret that keys it), so
+    /// one precomputed table of code hashes does not serve every challenge.
     pub fn salt(&self) -> String {
         match self {
             Self::SignIn(email) => format!("sign_in:{}", email.as_str()),
@@ -87,8 +87,9 @@ pub struct Challenge {
     pub purpose: Purpose,
     /// The account an address change belongs to; `None` for sign-in.
     pub user_id: Option<UserId>,
-    /// Hash of the code with [`ChallengeKey::salt`].
+    /// HMAC-SHA256 of the code with [`ChallengeKey::salt`], keyed by the server secret.
     pub code_hash: TokenHash,
+    /// HMAC-SHA256 of the link token, keyed by the server secret.
     pub token_hash: TokenHash,
     /// Wrong codes so far.
     pub attempts: u32,
@@ -115,13 +116,23 @@ impl Challenge {
         self.consumed_at.is_none() && now < self.expires_at && self.attempts < max_attempts
     }
 
-    /// The rule repositories apply inside their transaction when `code_hash` is presented at
-    /// `now`. The hashes are compared in constant time.
-    pub fn attempt(&self, code_hash: &TokenHash, now: DateTime<Utc>, max_attempts: u32) -> Attempt {
+    /// The rule repositories apply inside their transaction when a code is presented at `now`,
+    /// as its hashes under each accepted secret (`code_hashes`: the current secret's, then the
+    /// previous one's during a rotation). It matches when any does; every candidate is compared,
+    /// each in constant time.
+    pub fn attempt(
+        &self,
+        code_hashes: &[TokenHash],
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Attempt {
         if !self.is_open(now, max_attempts) {
             return Attempt::Spent;
         }
-        if self.code_hash.matches(code_hash) {
+        let matched = code_hashes.iter().fold(false, |matched, hash| {
+            self.code_hash.matches(hash) | matched
+        });
+        if matched {
             Attempt::Redeemed
         } else {
             Attempt::Failed
@@ -195,20 +206,24 @@ mod tests {
         let open = challenge(now);
         let right = TokenHash::new([1; 32]);
         let wrong = TokenHash::new([3; 32]);
-        assert_eq!(open.attempt(&right, now, 5), Attempt::Redeemed);
-        assert_eq!(open.attempt(&wrong, now, 5), Attempt::Failed);
+        assert_eq!(open.attempt(&[right], now, 5), Attempt::Redeemed);
+        assert_eq!(open.attempt(&[wrong], now, 5), Attempt::Failed);
+        assert_eq!(open.attempt(&[], now, 5), Attempt::Failed);
+        // Any accepted secret's hash redeems (a rotation in progress).
+        assert_eq!(open.attempt(&[wrong, right], now, 5), Attempt::Redeemed);
+        assert_eq!(open.attempt(&[right, wrong], now, 5), Attempt::Redeemed);
         let late = now + TimeDelta::minutes(15);
-        assert_eq!(open.attempt(&right, late, 5), Attempt::Spent);
+        assert_eq!(open.attempt(&[right], late, 5), Attempt::Spent);
         let used = Challenge {
             consumed_at: Some(now),
             ..open.clone()
         };
-        assert_eq!(used.attempt(&right, now, 5), Attempt::Spent);
+        assert_eq!(used.attempt(&[right], now, 5), Attempt::Spent);
         let guessed = Challenge {
             attempts: 5,
             ..open
         };
-        assert_eq!(guessed.attempt(&right, now, 5), Attempt::Spent);
+        assert_eq!(guessed.attempt(&[right], now, 5), Attempt::Spent);
     }
 
     #[test]

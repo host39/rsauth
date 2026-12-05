@@ -185,7 +185,7 @@ Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...]
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, and `AUTH_RATE_LIMIT_PER_MINUTE`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), the email settings while `email` is enabled (`AUTH_EMAIL_LINK_URL`, `AUTH_EMAIL_SECRET`, `AUTH_EMAIL_SECRET_PREVIOUS`, `AUTH_EMAIL_PRODUCT_NAME`, `AUTH_EMAIL_NEW_ACCOUNTS`, `AUTH_EMAIL_TTL_MINUTES`, `AUTH_EMAIL_PER_HOUR`, `AUTH_EMAIL_IP_PER_HOUR`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, `AUTH_RATE_LIMIT_PER_MINUTE`, and `AUTH_RECENT_SIGNIN_MINUTES`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
 
 ## Example Server
 
@@ -214,7 +214,7 @@ The example's tests (`cargo test -p example-server`) run the same application on
 | --- | --- |
 | `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `microsoft`, and `oidc` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
 | `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError`, request helpers (`bearer`, `client_ip`) |
-| `crates/rsauth-crypto` | Argon2id hasher and session token issuer |
+| `crates/rsauth-crypto` | Argon2id hasher, session token issuer, and HMAC-SHA256 keyed hasher |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier and the HTTPS fetch of the tenant's signing keys |
 | `crates/rsauth-oidc` | OpenID Connect ID token verifier and the HTTPS fetch of the provider's discovery document and keys |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |

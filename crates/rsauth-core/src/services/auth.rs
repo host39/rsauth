@@ -34,8 +34,9 @@ pub struct AuthService {
 impl AuthService {
     /// Starts the services of the enabled sign-in methods ([`AuthConfig::methods`]) and only
     /// those: password sign-in computes its dummy hash here, Microsoft sign-in needs
-    /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`]
-    /// and [`Ports::identities`], and email sign-in [`Ports::emails`] and [`Ports::mailer`].
+    /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`],
+    /// [`Ports::identities`], and [`Ports::replays`], and email sign-in [`Ports::emails`],
+    /// [`Ports::mailer`], and [`Ports::keyed`].
     /// Sessions are served while password, OpenID Connect, or email sign-in is enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
@@ -229,8 +230,9 @@ impl AuthService {
     }
 
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no
-    /// longer count, and expired email challenges; returns how many rows in all (none while no method that issues sessions
-    /// is enabled). Applications call it periodically (hourly is plenty).
+    /// longer count, expired email challenges, and the records of exchanged OpenID Connect ID
+    /// tokens that no longer count; returns how many rows in all (none while no method that
+    /// issues sessions is enabled). Applications call it periodically (hourly is plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
         let purged = match (&self.password, &self.sessions) {
             (Some(password), _) => password.purge().await?,
@@ -241,7 +243,11 @@ impl AuthService {
             Some(email) => email.purge().await?,
             None => 0,
         };
-        Ok(purged + challenges)
+        let exchanges = match &self.oidc {
+            Some(oidc) => oidc.purge().await?,
+            None => 0,
+        };
+        Ok(purged + challenges + exchanges)
     }
 
     fn password_method(&self) -> AuthResult<&PasswordService> {

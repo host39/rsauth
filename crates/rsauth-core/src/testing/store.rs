@@ -15,7 +15,9 @@ use crate::entities::{
     PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{EmailRepository, IdentityRepository, SessionRepository, UserRepository};
+use crate::ports::{
+    EmailRepository, IdentityRepository, ReplayRepository, SessionRepository, UserRepository,
+};
 use crate::values::{ChallengeId, Email, Page, Role, SessionId, TokenHash, UserId, Username};
 
 #[derive(Debug, Default)]
@@ -29,6 +31,8 @@ struct State {
     identities: HashMap<IdentityKey, UserId>,
     /// Email challenges.
     challenges: HashMap<ChallengeId, Challenge>,
+    /// Exchanged OpenID Connect ID tokens, by hash, with the end of their record.
+    replays: HashMap<TokenHash, DateTime<Utc>>,
 }
 
 impl State {
@@ -499,13 +503,24 @@ impl EmailRepository for MemoryStore {
         limit: u32,
     ) -> AuthResult<bool> {
         let mut state = self.open()?;
+        let mailbox = challenge.email.mailbox();
         let recent = state
             .challenges
             .values()
-            .filter(|stored| stored.email == challenge.email && stored.created_at > since)
+            .filter(|stored| stored.email.mailbox() == mailbox && stored.created_at > since)
             .count();
         if recent >= limit as usize {
             return Ok(false);
+        }
+        if let Some(user) = challenge.user_id {
+            let changes = state
+                .challenges
+                .values()
+                .filter(|stored| stored.user_id == Some(user) && stored.created_at > since)
+                .count();
+            if changes >= limit as usize {
+                return Ok(false);
+            }
         }
         let key = match challenge.user_id {
             Some(user) if challenge.purpose == Purpose::Change => ChallengeKey::Change(user),
@@ -523,7 +538,7 @@ impl EmailRepository for MemoryStore {
     async fn redeem(
         &self,
         key: &ChallengeKey,
-        code_hash: &TokenHash,
+        code_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
@@ -531,7 +546,7 @@ impl EmailRepository for MemoryStore {
         let Some(challenge) = state.open_challenge(key) else {
             return Ok(None);
         };
-        match challenge.attempt(code_hash, at, max_attempts) {
+        match challenge.attempt(code_hashes, at, max_attempts) {
             Attempt::Redeemed => {
                 challenge.consumed_at = Some(at);
                 Ok(Some(challenge.clone()))
@@ -546,13 +561,13 @@ impl EmailRepository for MemoryStore {
 
     async fn redeem_token(
         &self,
-        token_hash: &TokenHash,
+        token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         let mut state = self.open()?;
         let Some(challenge) = state.challenges.values_mut().find(|challenge| {
-            challenge.purpose == Purpose::SignIn && challenge.token_hash == *token_hash
+            challenge.purpose == Purpose::SignIn && token_hashes.contains(&challenge.token_hash)
         }) else {
             return Ok(None);
         };
@@ -605,6 +620,37 @@ impl EmailRepository for MemoryStore {
             .challenges
             .retain(|_, challenge| challenge.expires_at >= before);
         Ok((count - state.challenges.len()) as u64)
+    }
+}
+
+#[async_trait]
+impl ReplayRepository for MemoryStore {
+    async fn take(
+        &self,
+        hash: &TokenHash,
+        until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.replays.get(hash) {
+            Some(held) if *held > now => Ok(false),
+            _ => {
+                state.replays.insert(*hash, until);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn release(&self, hash: &TokenHash) -> AuthResult<()> {
+        self.open()?.replays.remove(hash);
+        Ok(())
+    }
+
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let count = state.replays.len();
+        state.replays.retain(|_, until| *until >= before);
+        Ok((count - state.replays.len()) as u64)
     }
 }
 

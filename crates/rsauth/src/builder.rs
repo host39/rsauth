@@ -33,8 +33,9 @@ pub enum BuildError {
     SchemaChanged { changed: Vec<i64> },
 
     /// The configuration enables a sign-in method this build cannot serve: `microsoft` or
-    /// `oidc` without its feature, custom ports without the identity storage it needs, or
-    /// `email` without a mailer.
+    /// `oidc` without its feature, custom ports without the storage it needs (identities, the
+    /// record of exchanged ID tokens, email challenges), or `email` without a mailer (or, without
+    /// the `crypto` feature, without a keyed hasher).
     #[error("The {method} sign-in method is enabled but {missing}")]
     MethodUnavailable {
         method: &'static str,
@@ -309,6 +310,13 @@ impl RsAuthBuilder {
             Some(mailer) if config.enabled(AuthMethod::Email) => ports.mailer(mailer),
             _ => ports,
         };
+        // Codes and link tokens are hashed with HMAC-SHA256 unless the ports bring their own.
+        #[cfg(feature = "crypto")]
+        let ports = if config.enabled(AuthMethod::Email) && ports.keyed.is_none() {
+            ports.keyed(Arc::new(rsauth_crypto::HmacHasher))
+        } else {
+            ports
+        };
         #[cfg(feature = "microsoft")]
         let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
         #[cfg(feature = "oidc")]
@@ -326,6 +334,12 @@ impl RsAuthBuilder {
                     missing: "the ports have no identity storage (Ports::identities)",
                 });
             }
+            if ports.replays.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Oidc.as_str(),
+                    missing: "the ports have no record of exchanged ID tokens (Ports::replays)",
+                });
+            }
         }
         if config.enabled(AuthMethod::Email) {
             if ports.mailer.is_none() {
@@ -338,6 +352,12 @@ impl RsAuthBuilder {
                 return Err(BuildError::MethodUnavailable {
                     method: AuthMethod::Email.as_str(),
                     missing: "the ports have no email storage (Ports::emails)",
+                });
+            }
+            if ports.keyed.is_none() {
+                return Err(BuildError::MethodUnavailable {
+                    method: AuthMethod::Email.as_str(),
+                    missing: "the ports have no keyed hasher (Ports::keyed)",
                 });
             }
         }
@@ -410,7 +430,8 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 }
 
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
-/// Microsoft or OpenID Connect sign-in is enabled, and email storage while email sign-in is.
+/// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
+/// OpenID Connect sign-in is, and email storage while email sign-in is.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -422,6 +443,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     );
     let ports = if config.enabled(AuthMethod::Email) {
         ports.emails(Arc::new(rsauth_postgres::SqlxEmailRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if config.enabled(AuthMethod::Oidc) {
+        ports.replays(Arc::new(rsauth_postgres::SqlxReplayRepository::new(
             pool.clone(),
         )))
     } else {

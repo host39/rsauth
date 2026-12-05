@@ -87,6 +87,12 @@ pub enum AuthError {
     #[error("Another account already uses this email address.")]
     EmailTaken,
 
+    /// The operation needs a recent sign-in (within `AUTH_RECENT_SIGNIN_MINUTES`), and the
+    /// caller's session is older, or the caller has no session whose sign-in time RsAuth knows
+    /// (Microsoft sign-in). Sign in again, then retry. Maps to 401.
+    #[error("Sign in again to continue.")]
+    ReauthRequired,
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -157,6 +163,7 @@ impl AuthError {
             Self::MethodDisabled { .. } => "METHOD_DISABLED",
             Self::InvalidCode => "INVALID_CODE",
             Self::EmailTaken => "EMAIL_TAKEN",
+            Self::ReauthRequired => "REAUTH_REQUIRED",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -175,7 +182,10 @@ impl AuthError {
     /// and `429` answers `Retry-After` ([`AuthError::retry_after_secs`]).
     pub fn status(&self) -> u16 {
         match self {
-            Self::InvalidCredentials | Self::Unauthorized | Self::InvalidCode => 401,
+            Self::InvalidCredentials
+            | Self::Unauthorized
+            | Self::InvalidCode
+            | Self::ReauthRequired => 401,
             Self::Forbidden { .. }
             | Self::SetupRequired
             | Self::RegistrationClosed
@@ -241,6 +251,7 @@ mod tests {
             (AuthError::UserInUse, "USER_IN_USE"),
             (AuthError::InvalidCode, "INVALID_CODE"),
             (AuthError::EmailTaken, "EMAIL_TAKEN"),
+            (AuthError::ReauthRequired, "REAUTH_REQUIRED"),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,
@@ -347,6 +358,7 @@ mod tests {
             (AuthError::UserInUse, 409),
             (AuthError::InvalidCode, 401),
             (AuthError::EmailTaken, 409),
+            (AuthError::ReauthRequired, 401),
             (AuthError::LastAdministrator, 422),
             (
                 AuthError::RateLimited {

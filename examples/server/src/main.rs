@@ -11,8 +11,9 @@
 //!    variables, the web app exchanges the ID token it got from the provider at
 //!    `POST /api/auth/oidc/session` and then uses the session token like any other.
 //!    With `AUTH_METHODS=email` and `AUTH_EMAIL_LINK_URL`, people sign in with a code or link
-//!    mailed to them; this example's mailer (`LogMailer`, development only) writes the mail to
-//!    the log instead of sending it.
+//!    mailed to them; this example's mailer (`LogMailer`, development only) logs the mail instead
+//!    of sending it. It writes codes and links to the log only with `EXAMPLE_DEV_MAIL_LOG=true`,
+//!    an explicit development flag; otherwise only the masked recipient and the subject.
 //! 5. Serves with `ConnectInfo`, so per-IP limits see the client address.
 //!
 //! `EXAMPLE_ADDR` sets the listen address (default `127.0.0.1:3100`).
@@ -28,7 +29,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use rsauth::{AuthConfig, AuthUser, RsAuth};
 
-use crate::mailer::LogMailer;
+use crate::mailer::{LogMailer, REVEAL_VARIABLE};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -53,6 +54,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(DEFAULT_ADDR, String::as_str)
         .parse()?;
 
+    let mailer = LogMailer::parse(env.get(REVEAL_VARIABLE).map(String::as_str));
+
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(database_url)
@@ -63,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .pool(pool.clone())
         .config(config)
         // Development only: replace with a mailer that sends (SMTP, a mail provider's API).
-        .mailer(Arc::new(LogMailer))
+        .mailer(Arc::new(mailer))
         .build()
         .await?;
 
@@ -185,6 +188,8 @@ mod tests {
     use rsauth::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
     use rsauth::{AuthMethod, MicrosoftConfig, OidcConfig};
     use serde_json::{Value, json};
+
+    const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
     use tower::ServiceExt;
 
     const SETUP: &str = "a-long-enough-setup-token";
@@ -355,7 +360,7 @@ mod tests {
         let config = AuthConfig::builder()
             .methods(vec![AuthMethod::Email])
             .email(
-                EmailConfig::builder("http://localhost:4000/auth/email")
+                EmailConfig::builder("http://localhost:4000/auth/email", TEST_SECRET)
                     .new_accounts(EmailAccounts::Open)
                     .build()
                     .expect("valid"),

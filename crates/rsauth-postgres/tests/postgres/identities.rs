@@ -9,7 +9,9 @@ use rsauth_core::{
     AuthConfig, AuthError, AuthMethod, AuthService, IdentityKey, IdentityRepository,
     MicrosoftConfig, Ports, Provider, RegisterPolicy, Role, UserPatch, UserRepository,
 };
-use rsauth_postgres::{SqlxIdentityRepository, SqlxSessionRepository, SqlxUserRepository};
+use rsauth_postgres::{
+    SqlxIdentityRepository, SqlxReplayRepository, SqlxSessionRepository, SqlxUserRepository,
+};
 use sqlx::PgPool;
 use tokio::task::JoinSet;
 
@@ -341,7 +343,8 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         fakes.clock.clone(),
     )
     .identities(Arc::new(SqlxIdentityRepository::new(pool.clone())))
-    .oidc(fakes.oidc.clone());
+    .oidc(fakes.oidc.clone())
+    .replays(Arc::new(SqlxReplayRepository::new(pool.clone())));
     let config = AuthConfig::builder()
         .methods(vec![AuthMethod::Oidc])
         .oidc(
@@ -352,7 +355,11 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         .setup_token("a-long-enough-setup-token")
         .build()
         .expect("valid");
-    let auth = AuthService::new(ports, config).await.expect("starts");
+    let auth = AuthService::new(ports.clone(), config.clone())
+        .await
+        .expect("starts");
+    // A second instance on the same database shares the record of exchanged tokens.
+    let other_instance = AuthService::new(ports, config).await.expect("starts");
     let oidc = auth.oidc().expect("enabled");
     let client = ClientInfo::new(None, "example-agent/1.0");
     let jane = oidc
@@ -371,6 +378,15 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
     assert!(
         oidc.sign_in("id.jane", NONCE, &client).await.is_err(),
         "used"
+    );
+    assert!(
+        other_instance
+            .oidc()
+            .expect("enabled")
+            .sign_in("id.jane", NONCE, &client)
+            .await
+            .is_err(),
+        "used on another instance"
     );
     let again = oidc
         .sign_in("id.jane.2", NONCE, &client)

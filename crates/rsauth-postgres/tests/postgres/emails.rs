@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use crate::support::{at, create, new_user};
 
 const JANE: &str = "jane@example.com";
+const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 
 fn email(value: &str) -> Email {
     Email::new(value).expect("valid")
@@ -64,12 +65,12 @@ async fn redeems_the_newest_challenge_once(pool: PgPool) {
     );
     // The first was superseded.
     let none = emails
-        .redeem(&key(JANE), &code(1), at(2), 5)
+        .redeem(&key(JANE), &[code(1)], at(2), 5)
         .await
         .expect("read");
     assert!(none.is_none());
     let redeemed = emails
-        .redeem(&key(JANE), &code(2), at(2), 5)
+        .redeem(&key(JANE), &[code(2)], at(2), 5)
         .await
         .expect("read")
         .expect("redeemed");
@@ -77,7 +78,7 @@ async fn redeems_the_newest_challenge_once(pool: PgPool) {
     assert_eq!(redeemed.email, email(JANE));
     assert!(
         emails
-            .redeem(&key(JANE), &code(2), at(2), 5)
+            .redeem(&key(JANE), &[code(2)], at(2), 5)
             .await
             .expect("read")
             .is_none()
@@ -86,7 +87,7 @@ async fn redeems_the_newest_challenge_once(pool: PgPool) {
     let token = TokenHash::new([102; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&token, at(2), 5)
+            .redeem_token(&[token], at(2), 5)
             .await
             .expect("read")
             .is_none()
@@ -110,7 +111,7 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
     for _ in 0..3 {
         assert!(
             emails
-                .redeem(&key(JANE), &code(9), at(1), 3)
+                .redeem(&key(JANE), &[code(9)], at(1), 3)
                 .await
                 .expect("read")
                 .is_none()
@@ -123,7 +124,7 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
     assert_eq!(attempts, 3);
     assert!(
         emails
-            .redeem(&key(JANE), &code(1), at(1), 3)
+            .redeem(&key(JANE), &[code(1)], at(1), 3)
             .await
             .expect("read")
             .is_none()
@@ -131,7 +132,7 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
     let token = TokenHash::new([101; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&token, at(1), 3)
+            .redeem_token(&[token], at(1), 3)
             .await
             .expect("read")
             .is_none()
@@ -143,7 +144,7 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
         .expect("issued");
     assert!(
         emails
-            .redeem(&key(JANE), &code(3), at(17), 3)
+            .redeem(&key(JANE), &[code(3)], at(17), 3)
             .await
             .expect("read")
             .is_none()
@@ -151,14 +152,14 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
     let token = TokenHash::new([103; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&token, at(17), 3)
+            .redeem_token(&[token], at(17), 3)
             .await
             .expect("read")
             .is_none()
     );
     assert!(
         emails
-            .redeem_token(&token, at(16), 3)
+            .redeem_token(&[token], at(16), 3)
             .await
             .expect("read")
             .is_some()
@@ -202,6 +203,134 @@ async fn limits_challenges_per_address(pool: PgPool) {
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
+async fn plus_addressed_variants_share_the_limit(pool: PgPool) {
+    let emails = SqlxEmailRepository::new(pool.clone());
+    // A row from before the `mailbox` column counts by its address.
+    sqlx::query(concat!(
+        "INSERT INTO auth.email_challenges (created_at, expires_at, attempts, id, code_hash, ",
+        "token_hash, purpose, email) VALUES ($1, $2, 0, gen_random_uuid(), $3, $4, 'sign_in', $5)"
+    ))
+    .bind(at(0))
+    .bind(at(15))
+    .bind(vec![50u8; TokenHash::LEN])
+    .bind(vec![150u8; TokenHash::LEN])
+    .bind(JANE)
+    .execute(&pool)
+    .await
+    .expect("legacy row");
+    for (seed, address) in [(1, "jane+one@example.com"), (2, "jane+two@example.com")] {
+        assert!(
+            emails
+                .issue(&challenge(address, seed, 1), at(-59), 3)
+                .await
+                .expect("issued")
+        );
+    }
+    assert!(
+        !emails
+            .issue(&challenge("jane+three@example.com", 3, 2), at(-58), 3)
+            .await
+            .expect("read")
+    );
+    assert!(
+        !emails
+            .issue(&challenge(JANE, 4, 2), at(-58), 3)
+            .await
+            .expect("read")
+    );
+    assert!(
+        emails
+            .issue(&challenge("john+one@example.com", 5, 2), at(-58), 3)
+            .await
+            .expect("another mailbox")
+    );
+    // Each variant is still redeemed by its own address only.
+    assert!(
+        emails
+            .redeem(&key("jane+two@example.com"), &[code(1)], at(3), 5)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        emails
+            .redeem(&key("jane+two@example.com"), &[code(2)], at(3), 5)
+            .await
+            .expect("read")
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn limits_address_changes_per_account(pool: PgPool) {
+    let users = SqlxUserRepository::new(pool.clone());
+    let emails = SqlxEmailRepository::new(pool.clone());
+    let alice = create(&users, "alice", Role::User).await;
+    let change = |address: &str, seed: u8| Challenge {
+        purpose: Purpose::Change,
+        user_id: Some(alice.id),
+        ..challenge(address, seed, 1)
+    };
+    for seed in 0..2 {
+        let address = format!("someone{seed}@example.com");
+        assert!(
+            emails
+                .issue(&change(&address, seed), at(-59), 2)
+                .await
+                .expect("issued")
+        );
+    }
+    assert!(
+        !emails
+            .issue(&change("someone9@example.com", 9), at(-59), 2)
+            .await
+            .expect("read")
+    );
+    // Sign-in challenges of that address are not held back by the account's changes.
+    assert!(
+        emails
+            .issue(&challenge("someone9@example.com", 10, 1), at(-59), 2)
+            .await
+            .expect("issued")
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn redeems_a_token_by_any_accepted_hash(pool: PgPool) {
+    let emails = SqlxEmailRepository::new(pool.clone());
+    emails
+        .issue(&challenge(JANE, 1, 0), at(-60), 5)
+        .await
+        .expect("issued");
+    let stored = TokenHash::new([101; TokenHash::LEN]);
+    let other = TokenHash::new([77; TokenHash::LEN]);
+    assert!(
+        emails
+            .redeem_token(&[other], at(1), 5)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        emails
+            .redeem_token(&[other, stored], at(1), 5)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    assert!(
+        emails
+            .redeem_token(&[], at(1), 5)
+            .await
+            .expect("read")
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
 async fn concurrent_redemptions_succeed_once(pool: PgPool) {
     let emails = Arc::new(SqlxEmailRepository::new(pool.clone()));
     emails
@@ -213,10 +342,10 @@ async fn concurrent_redemptions_succeed_once(pool: PgPool) {
         let emails = emails.clone();
         tasks.spawn(async move {
             if index % 2 == 0 {
-                emails.redeem(&key(JANE), &code(1), at(1), 5).await
+                emails.redeem(&key(JANE), &[code(1)], at(1), 5).await
             } else {
                 let token = TokenHash::new([101; TokenHash::LEN]);
-                emails.redeem_token(&token, at(1), 5).await
+                emails.redeem_token(&[token], at(1), 5).await
             }
         });
     }
@@ -329,7 +458,7 @@ async fn change_challenges_belong_to_their_account(pool: PgPool) {
     // Not a sign-in challenge, by code or by link.
     assert!(
         emails
-            .redeem(&key(JANE), &code(1), at(1), 5)
+            .redeem(&key(JANE), &[code(1)], at(1), 5)
             .await
             .expect("read")
             .is_none()
@@ -337,7 +466,7 @@ async fn change_challenges_belong_to_their_account(pool: PgPool) {
     let token = TokenHash::new([101; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&token, at(1), 5)
+            .redeem_token(&[token], at(1), 5)
             .await
             .expect("read")
             .is_none()
@@ -345,13 +474,13 @@ async fn change_challenges_belong_to_their_account(pool: PgPool) {
     let other = ChallengeKey::Change(UserId::generate());
     assert!(
         emails
-            .redeem(&other, &code(1), at(1), 5)
+            .redeem(&other, &[code(1)], at(1), 5)
             .await
             .expect("read")
             .is_none()
     );
     let redeemed = emails
-        .redeem(&ChallengeKey::Change(alice.id), &code(1), at(1), 5)
+        .redeem(&ChallengeKey::Change(alice.id), &[code(1)], at(1), 5)
         .await
         .expect("read")
         .expect("redeemed");
@@ -378,8 +507,9 @@ async fn signs_in_and_sets_up_by_email_end_to_end(pool: PgPool) {
         fakes.clock.clone(),
     )
     .emails(emails)
-    .mailer(fakes.mailer.clone());
-    let settings = EmailConfig::builder("https://app.example/auth/email")
+    .mailer(fakes.mailer.clone())
+    .keyed(fakes.tokens.clone());
+    let settings = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .new_accounts(EmailAccounts::Pending)
         .ttl(TimeDelta::minutes(10))
         .build()

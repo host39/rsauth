@@ -29,7 +29,7 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 
 - **Signature first.** The header's `alg` must be one of `AUTH_OIDC_ALGORITHMS` (default `RS256` and `ES256`; allowed are the RSA, RSA-PSS, ECDSA P-256 and P-384, and Ed25519 algorithms). `none` and every HMAC algorithm are refused by the configuration and again by the parser, so a public key can never be used as an HMAC secret. The key is the one the header's `kid` names, and its type, curve, and pinned `alg` must fit the algorithm. Claims are read only after the signature checks out.
 - **Claims.** `iss` equals the configured issuer exactly; `aud` contains the client id; with several audiences `azp` must be present, and a present `azp` must be the client id; `exp`, `nbf`, and `iat` hold with `AUTH_OIDC_CLOCK_SKEW_SECS` (default 60); `iat` is no older than ten minutes (builder setting `max_age`), since the client exchanges the token right after the sign-in; `sub` is 1 to 255 characters.
-- **Nonce.** The token's `nonce` claim must equal the nonce the client sends with it (compared in constant time). A token without a nonce is refused. This binds the exchange to a sign-in the client started; it does not protect against someone who holds both the token and the nonce (both live in the client), which the ten-minute age limit bounds. Each ID token is exchanged once: `OidcService` remembers the hashes of exchanged tokens in memory for as long as the verifier could still accept them, so a copy that leaks after the exchange mints no further session on that instance (several instances do not share the record; a shared store would need its own table). A client that wants more can keep a random secret and send its hash as the nonce (the pattern of OpenID Connect Core 15.5.2) in a later release.
+- **Nonce.** The token's `nonce` claim must equal the nonce the client sends with it (compared in constant time). A token without a nonce is refused. This binds the exchange to a sign-in the client started; it does not protect against someone who holds both the token and the nonce (both live in the client), which the ten-minute age limit bounds. Each ID token is exchanged once in the whole deployment: `OidcService` records the SHA-256 hash of the token in `auth.oidc_exchanges` (the `ReplayRepository` port) for as long as the verifier could still accept it (`max_age` plus twice the clock skew), so a copy that leaks after the exchange mints no further session on any instance. The record is one atomic insert-if-absent (an expired record is taken over) before the session is created, so of concurrent exchanges of one token, on any instances, exactly one proceeds; an exchange that fails afterwards (a disabled account, a storage error) deletes the record again, so the token may be retried. If the record cannot be written, the exchange fails (`500`) instead of skipping the check. The purge (`AuthService::purge`) deletes ended records. (Amended after the security review: the first version kept the record in memory per instance.) A client that wants more can keep a random secret and send its hash as the nonce (the pattern of OpenID Connect Core 15.5.2) in a later release.
 
 ### Provider Metadata and Keys
 
@@ -66,7 +66,7 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 
 ### Neutral
 
-- One migration widens the `provider` check of `auth.identities` to allow `oidc` (expand only).
+- One migration widens the `provider` check of `auth.identities` to allow `oidc` (expand only), and another adds `auth.oidc_exchanges` for the record of exchanged tokens (expand only).
 - The upgrade harness does not seed OpenID Connect accounts yet.
 
 ## Alternatives Considered
@@ -80,6 +80,8 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 | Trust any `jwks_uri` the discovery document names | A wrong or tampered document could point key fetches at any host |
 | Link accounts by email or `preferred_username` | Both can change or be reassigned at the provider; only (issuer, `sub`) is stable |
 | Forward-auth headers now | Needs a separate threat model; noted under Later |
+| Remember exchanged tokens in memory per instance | Behind a load balancer each instance would accept a leaked token once more; the shared table costs one insert per sign-in |
+| Key the record by (issuer, `jti` or nonce, `sub`) | `jti` is optional in ID tokens and the nonce is chosen by the client; the hash of the whole token is always present and unique |
 
 ## References
 

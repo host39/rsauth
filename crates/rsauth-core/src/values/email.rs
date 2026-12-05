@@ -49,6 +49,21 @@ impl Email {
         self.0.rsplit_once('@').map_or(&self.0, |(local, _)| local)
     }
 
+    /// The key the per-address sending limit counts by: the address without a `+tag` in its
+    /// local part (`jane+news@example.com` counts as `jane@example.com`), so plus-addressed
+    /// variants of one mailbox share one limit. For rate limiting only: accounts, challenges,
+    /// and verified addresses always use the address as given.
+    pub fn mailbox(&self) -> String {
+        match self.0.rsplit_once('@') {
+            Some((local, domain)) => {
+                let base = local.split_once('+').map_or(local, |(base, _)| base);
+                let base = if base.is_empty() { local } else { base };
+                format!("{base}@{domain}")
+            }
+            None => self.0.clone(),
+        }
+    }
+
     /// The first character of the local part, then `***@` and the domain:
     /// `j***@example.com`. For logs.
     pub fn masked(&self) -> String {
@@ -122,6 +137,22 @@ mod tests {
         assert_eq!(
             email,
             Email::new("jane.doe+tag@example.com").expect("valid")
+        );
+    }
+
+    #[test]
+    fn mailboxes_drop_plus_tags() {
+        let mailbox = |value: &str| Email::new(value).expect("valid").mailbox();
+        assert_eq!(mailbox("jane@example.com"), "jane@example.com");
+        assert_eq!(mailbox("Jane+News@Example.com"), "jane@example.com");
+        assert_eq!(mailbox("jane+a+b@example.com"), "jane@example.com");
+        assert_eq!(mailbox("jane+@example.com"), "jane@example.com");
+        // A local part that is only a tag keeps it: there is no base to share.
+        assert_eq!(mailbox("+tag@example.com"), "+tag@example.com");
+        // Identity is untouched.
+        assert_ne!(
+            Email::new("jane+news@example.com").expect("valid"),
+            Email::new("jane@example.com").expect("valid")
         );
     }
 

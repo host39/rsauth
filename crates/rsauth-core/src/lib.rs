@@ -41,8 +41,9 @@ pub use crate::entities::{
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
-    Clock, EmailRepository, IdentityRepository, IdentityVerifier, Mail, Mailer, PasswordHasher,
-    Ports, SessionRepository, SystemClock, TokenIssuer, UserRepository,
+    Clock, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail, Mailer,
+    PasswordHasher, Ports, ReplayRepository, SessionRepository, SystemClock, TokenIssuer,
+    UserRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{

@@ -7,6 +7,7 @@
 
 mod emails;
 mod identities;
+mod replays;
 mod rows;
 mod sessions;
 mod shared;
@@ -14,5 +15,6 @@ mod users;
 
 pub use crate::repositories::emails::SqlxEmailRepository;
 pub use crate::repositories::identities::SqlxIdentityRepository;
+pub use crate::repositories::replays::SqlxReplayRepository;
 pub use crate::repositories::sessions::SqlxSessionRepository;
 pub use crate::repositories::users::SqlxUserRepository;

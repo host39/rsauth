@@ -17,6 +17,7 @@ use crate::values::{
 };
 
 const JANE: &str = "jane@example.com";
+const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 
 async fn start_with(fakes: &Fakes, methods: &[AuthMethod], email: EmailConfig) -> AuthService {
     let config = AuthConfig::builder()
@@ -31,7 +32,7 @@ async fn start_with(fakes: &Fakes, methods: &[AuthMethod], email: EmailConfig) -
 }
 
 async fn start(fakes: &Fakes, new_accounts: EmailAccounts) -> AuthService {
-    let email = EmailConfig::builder("https://app.example/auth/email")
+    let email = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .new_accounts(new_accounts)
         .build()
         .expect("valid");
@@ -237,7 +238,7 @@ async fn starts_answer_alike_and_mail_only_known_addresses_while_off() {
     let auth = start_with(
         &fakes,
         &[AuthMethod::Password, AuthMethod::Email],
-        EmailConfig::builder("https://app.example/auth/email")
+        EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid"),
     )
@@ -380,7 +381,7 @@ async fn limits_challenges_per_address_silently() {
 #[tokio::test]
 async fn limits_starts_and_failures_per_client_ip() {
     let fakes = Fakes::new();
-    let settings = EmailConfig::builder("https://app.example/auth/email")
+    let settings = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .ip_per_hour(2)
         .build()
         .expect("valid");
@@ -416,7 +417,7 @@ async fn changes_and_confirms_an_address_by_code() {
     let auth = start_with(
         &fakes,
         &[AuthMethod::Password, AuthMethod::Email],
-        EmailConfig::builder("https://app.example/auth/email")
+        EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid"),
     )
@@ -476,7 +477,8 @@ async fn changes_and_confirms_an_address_by_code() {
         other.username.clone(),
         other.role,
         SessionId::generate(),
-    );
+    )
+    .signed_in(crate::ports::Clock::now(fakes.clock.as_ref()));
     email
         .change(&other_principal, JANE, &client())
         .expect("started")
@@ -608,7 +610,7 @@ async fn a_first_address_sends_no_notice() {
     let auth = start_with(
         &fakes,
         &[AuthMethod::Password, AuthMethod::Email],
-        EmailConfig::builder("https://app.example/auth/email")
+        EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .build()
             .expect("valid"),
     )
@@ -645,7 +647,7 @@ async fn deliveries_in_flight_are_bounded() {
     let auth = start_with(
         &fakes,
         &[AuthMethod::Email],
-        EmailConfig::builder("https://app.example/auth/email")
+        EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .ip_per_hour(100_000)
             .build()
             .expect("valid"),
@@ -671,4 +673,217 @@ async fn deliveries_in_flight_are_bounded() {
     held.push(email.start("late@example.com", &client()).expect("a slot"));
     held.push(email.start("later@example.com", &client()).expect("a slot"));
     assert!(email.start("last@example.com", &client()).is_err());
+}
+
+/// A password account `name` and its caller, signed in through its session.
+async fn signed_in(auth: &AuthService, name: &str) -> Principal {
+    let password = auth.password().expect("enabled").clone();
+    let setup = (name == "root").then_some(SETUP);
+    let signed = password
+        .register(registration(name), setup, &client())
+        .await
+        .expect("registered");
+    auth.verify(signed.token.expose()).await.expect("session")
+}
+
+/// Password and email sign-in, with open registration.
+async fn with_password(fakes: &Fakes, settings: EmailConfig) -> AuthService {
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Password, AuthMethod::Email])
+        .email(settings)
+        .registration_open(true)
+        .setup_token(SETUP)
+        .build()
+        .expect("valid");
+    AuthService::new(fakes.ports(), config)
+        .await
+        .expect("starts")
+}
+
+fn settings() -> EmailConfig {
+    EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+        .build()
+        .expect("valid")
+}
+
+#[tokio::test]
+async fn an_address_change_needs_a_recent_sign_in() {
+    let fakes = Fakes::new();
+    let auth = with_password(&fakes, settings()).await;
+    let email = auth.email().expect("enabled").clone();
+    let principal = signed_in(&auth, "root").await;
+    assert!(principal.signed_in_at.is_some());
+    // Ten minutes after the sign-in, the session still counts as recent.
+    fakes.clock.advance(TimeDelta::minutes(10));
+    let _ = email
+        .change(&principal, JANE, &client())
+        .expect("recent enough");
+    fakes.clock.advance(TimeDelta::minutes(1));
+    let error = email
+        .change(&principal, "other@example.com", &client())
+        .err()
+        .expect("too old");
+    assert!(matches!(error, AuthError::ReauthRequired), "{error:?}");
+    assert_eq!(error.code(), "REAUTH_REQUIRED");
+    assert_eq!(error.status(), 401);
+    // A fresh sign-in is recent again.
+    let fresh = auth
+        .password()
+        .expect("enabled")
+        .login("root", PASSWORD.to_owned(), &client())
+        .await
+        .expect("signed in");
+    let fresh = auth.verify(fresh.token.expose()).await.expect("session");
+    let _ = email
+        .change(&fresh, "other@example.com", &client())
+        .expect("recent");
+    // A caller whose sign-in time is unknown (a provider token checked on every request).
+    let external = Principal::external(
+        fresh.user_id,
+        fresh.username.clone(),
+        fresh.role,
+        AuthMethod::Microsoft,
+    );
+    let error = email
+        .change(&external, JANE, &client())
+        .err()
+        .expect("no known sign-in time");
+    assert!(matches!(error, AuthError::ReauthRequired), "{error:?}");
+    // Pending accounts cannot mail addresses at all.
+    let pending = fresh.clone().pending(true);
+    let error = email
+        .change(&pending, JANE, &client())
+        .err()
+        .expect("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+}
+
+#[tokio::test]
+async fn address_changes_are_limited_per_account() {
+    let fakes = Fakes::new();
+    let auth = with_password(&fakes, settings()).await;
+    let email = auth.email().expect("enabled").clone();
+    let principal = signed_in(&auth, "root").await;
+    // Each change goes to a new address, so only the per-account limit (5 an hour) holds.
+    for number in 0..7 {
+        email
+            .change(
+                &principal,
+                &format!("someone{number}@example.com"),
+                &client(),
+            )
+            .expect("started")
+            .send()
+            .await
+            .expect("delivered or held back alike");
+    }
+    assert_eq!(fakes.mailer.sent().len(), 5);
+    // Another account has its own budget.
+    let other = signed_in(&auth, "other").await;
+    email
+        .change(&other, "someone9@example.com", &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("delivered");
+    assert_eq!(fakes.mailer.sent().len(), 6);
+}
+
+#[tokio::test]
+async fn plus_addressed_variants_share_one_sending_limit() {
+    let fakes = Fakes::new();
+    let auth = start(&fakes, EmailAccounts::Open).await;
+    let email = auth.email().expect("enabled").clone();
+    for number in 0..7 {
+        send(&email, &format!("jane+{number}@example.com")).await;
+    }
+    send(&email, JANE).await;
+    assert_eq!(fakes.mailer.sent().len(), 5);
+    // Only the limit is shared: each variant is its own address and account.
+    let mail = last(&fakes, "jane+0@example.com");
+    let signed = email
+        .verify_code("jane+0@example.com", &code(&mail), &client())
+        .await
+        .expect("signed in");
+    assert_eq!(
+        signed.user.verified_email().map(Email::as_str),
+        Some("jane+0@example.com")
+    );
+    // Other mailboxes are not affected.
+    send(&email, "john@example.com").await;
+    assert_eq!(fakes.mailer.sent().len(), 6);
+}
+
+#[tokio::test]
+async fn codes_and_tokens_are_stored_as_keyed_hashes() {
+    let fakes = Fakes::new();
+    let auth = start(&fakes, EmailAccounts::Open).await;
+    let email = auth.email().expect("enabled").clone();
+    send(&email, JANE).await;
+    let mail = last(&fakes, JANE);
+    let stored = fakes.store.all_challenges().pop().expect("stored");
+    // Neither the plain token hash nor any unkeyed hash of the code is stored.
+    let plain = crate::ports::TokenIssuer::hash(fakes.tokens.as_ref(), &token(&mail));
+    assert_ne!(stored.token_hash, plain);
+    let code = read_code(mail.code()).expect("a code");
+    let salt = crate::entities::ChallengeKey::SignIn(Email::new(JANE).expect("valid")).salt();
+    let unkeyed = crate::ports::TokenIssuer::hash(fakes.tokens.as_ref(), &format!("{salt}:{code}"));
+    assert_ne!(stored.code_hash, unkeyed);
+}
+
+const ROTATED: &str = "u8Rk2Lx7Pq1Wv5Nt9Yb3Hc6Gm0Df4Js2A";
+
+#[tokio::test]
+async fn a_rotated_secret_still_verifies_as_the_previous_one() {
+    let fakes = Fakes::new();
+    let before = start(&fakes, EmailAccounts::Open).await;
+    let email = before.email().expect("enabled").clone();
+    send(&email, JANE).await;
+    let first = last(&fakes, JANE);
+    send(&email, "john@example.com").await;
+    let second = last(&fakes, "john@example.com");
+    // The same store with a new secret and the old one as the previous: old challenges verify.
+    let rotated = EmailConfig::builder("https://app.example/auth/email", ROTATED)
+        .previous_secret(TEST_SECRET)
+        .new_accounts(EmailAccounts::Open)
+        .build()
+        .expect("valid");
+    let after = start_with(&fakes, &[AuthMethod::Email], rotated).await;
+    let email = after.email().expect("enabled").clone();
+    email
+        .verify_code(JANE, &code(&first), &client())
+        .await
+        .expect("code under the previous secret");
+    email
+        .verify_token(&token(&second), &client())
+        .await
+        .expect("link under the previous secret");
+    // New challenges use the new secret, and work once the previous one is dropped.
+    send(&email, JANE).await;
+    let fresh = last(&fakes, JANE);
+    send(&email, "john@example.com").await;
+    let stale = last(&fakes, "john@example.com");
+    let only_new = EmailConfig::builder("https://app.example/auth/email", ROTATED)
+        .new_accounts(EmailAccounts::Open)
+        .build()
+        .expect("valid");
+    let later = start_with(&fakes, &[AuthMethod::Email], only_new).await;
+    let email = later.email().expect("enabled").clone();
+    email
+        .verify_code(JANE, &code(&fresh), &client())
+        .await
+        .expect("code under the new secret");
+    // A challenge issued under the new secret does not verify under another one.
+    let other = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+        .new_accounts(EmailAccounts::Open)
+        .build()
+        .expect("valid");
+    let elsewhere = start_with(&fakes, &[AuthMethod::Email], other).await;
+    let error = elsewhere
+        .email()
+        .expect("enabled")
+        .verify_token(&token(&stale), &client())
+        .await
+        .expect_err("another secret");
+    assert!(matches!(error, AuthError::InvalidCode), "{error:?}");
 }

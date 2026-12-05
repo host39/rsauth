@@ -3,7 +3,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ports::TokenIssuer;
+use crate::ports::{KeyedHasher, TokenIssuer};
 use crate::values::{SessionToken, TokenHash};
 
 #[derive(Debug, Default)]
@@ -24,7 +24,7 @@ impl TokenIssuer for FakeTokens {
     fn issue(&self) -> (SessionToken, TokenHash) {
         let number = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
         let token = format!("token-{number}");
-        let hash = self.hash(&token);
+        let hash = TokenIssuer::hash(self, &token);
         (SessionToken::new(token), hash)
     }
 
@@ -41,6 +41,15 @@ impl TokenIssuer for FakeTokens {
     }
 }
 
+/// Not a MAC: the key and the message, hashed like a token. Distinct keys give distinct hashes,
+/// which is all the tests of secret rotation need.
+impl KeyedHasher for FakeTokens {
+    fn hash(&self, key: &[u8], message: &str) -> TokenHash {
+        let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        TokenIssuer::hash(self, &format!("{key}|{message}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,8 +61,17 @@ mod tests {
         let (second, second_hash) = tokens.issue();
         assert_eq!(first.expose(), "token-1");
         assert_eq!(second.expose(), "token-2");
-        assert_eq!(tokens.hash("token-1"), first_hash);
+        assert_eq!(TokenIssuer::hash(&tokens, "token-1"), first_hash);
         assert_ne!(first_hash, second_hash);
         assert_eq!(tokens.issued(), 2);
+    }
+
+    #[test]
+    fn keyed_hashes_depend_on_the_key() {
+        let tokens = FakeTokens::default();
+        let one = KeyedHasher::hash(&tokens, b"one", "message");
+        assert_eq!(one, KeyedHasher::hash(&tokens, b"one", "message"));
+        assert_ne!(one, KeyedHasher::hash(&tokens, b"two", "message"));
+        assert_ne!(one, TokenIssuer::hash(&tokens, "message"));
     }
 }
