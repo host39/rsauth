@@ -24,6 +24,7 @@ pub(crate) fn to_user(user: &User) -> UserResponse {
         disabled: user.is_disabled(),
         pending: user.is_pending(),
         locked_until: user.lockout.locked_until,
+        email: user.verified_email().map(|email| email.as_str().to_owned()),
         created_at: user.created_at,
         updated_at: user.updated_at,
     }
@@ -86,13 +87,15 @@ mod tests {
             AuthMethod::Password,
             AuthMethod::Microsoft,
             AuthMethod::Oidc,
+            AuthMethod::Email,
         ];
         assert_eq!(
             to_methods(&methods),
             [
                 SignInMethod::Password,
                 SignInMethod::Microsoft,
-                SignInMethod::Oidc
+                SignInMethod::Oidc,
+                SignInMethod::Email
             ]
         );
     }

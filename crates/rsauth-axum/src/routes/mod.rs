@@ -14,6 +14,7 @@
 mod admin;
 mod auth;
 mod convert;
+mod email;
 mod microsoft;
 mod oidc;
 mod password;
@@ -50,13 +51,16 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
 ///   `POST /auth/password`, and for administrators `POST /admin/users` (temporary password) and
 ///   `POST /admin/users/{id}/unlock`.
-/// - Password or OpenID Connect sign-in (the methods that issue sessions): `POST /auth/logout`
+/// - Password, OpenID Connect, or email sign-in (the methods that issue sessions): `POST /auth/logout`
 ///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
 ///   `POST /auth/sessions/revoke-others`.
 /// - Microsoft sign-in: `POST /auth/microsoft/setup` (signed in, pending accounts too, rate
 ///   limited).
 /// - OpenID Connect sign-in: `POST /auth/oidc/session` (public, rate limited) and
 ///   `POST /auth/oidc/setup` (signed in, pending accounts too, rate limited).
+/// - Email sign-in: `POST /auth/email/start` and `POST /auth/email/verify` (public, rate
+///   limited), `POST /auth/email/change` and `POST /auth/email/confirm` (signed in), and
+///   `POST /auth/email/setup` (signed in, pending accounts too, rate limited).
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -64,8 +68,8 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let password = state.auth().password().is_some();
-    let microsoft = state.auth().microsoft().is_some();
     let oidc = state.auth().oidc().is_some();
+    let email = state.auth().email().is_some();
     let sessions = state.auth().session_service().is_some();
     let limited = || middleware::from_fn_with_state(state.clone(), limit);
 
@@ -76,7 +80,7 @@ where
         .routes(routes!(admin::list))
         .routes(routes!(admin::get, admin::update, admin::delete))
         .routes(routes!(admin::approve));
-    let mut router = OpenApiRouter::default();
+    let router = setups(&state);
     if password {
         public = public
             .routes(routes!(password::register))
@@ -95,21 +99,11 @@ where
     }
     if oidc {
         public = public.routes(routes!(oidc::session));
-        router = router.merge(
-            OpenApiRouter::default()
-                .routes(routes!(oidc::setup))
-                .route_layer(state.guard().admit_pending())
-                .route_layer(limited()),
-        );
     }
-    if microsoft {
-        // The rate limit runs before the guard, so a flood never reaches token checks.
-        router = router.merge(
-            OpenApiRouter::default()
-                .routes(routes!(microsoft::setup))
-                .route_layer(state.guard().admit_pending())
-                .route_layer(limited()),
-        );
+    if email {
+        let (start, account) = email_routes();
+        public = public.merge(start);
+        signed_in = signed_in.merge(account);
     }
     let mut router = router
         .merge(public.route_layer(limited()))
@@ -119,6 +113,41 @@ where
         .layer(middleware::from_fn(request_scope));
     document(router.get_openapi_mut());
     router.with_state(state)
+}
+
+/// The routes of email sign-in besides setup: the public ones and the signed-in ones.
+fn email_routes() -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
+    let public = OpenApiRouter::default()
+        .routes(routes!(email::start))
+        .routes(routes!(email::verify));
+    let signed_in = OpenApiRouter::default()
+        .routes(routes!(email::change))
+        .routes(routes!(email::confirm));
+    (public, signed_in)
+}
+
+/// The first-run setup routes of the enabled methods without a password (Microsoft, OpenID
+/// Connect, email): signed in (pending accounts too) and rate limited. The rate limit runs
+/// before the guard, so a flood never reaches token checks.
+fn setups(state: &AuthState) -> OpenApiRouter<AuthState> {
+    let auth = state.auth();
+    let mut routes = OpenApiRouter::default();
+    if auth.microsoft().is_some() {
+        routes = routes.routes(routes!(microsoft::setup));
+    }
+    if auth.oidc().is_some() {
+        routes = routes.routes(routes!(oidc::setup));
+    }
+    if auth.email().is_some() {
+        routes = routes.routes(routes!(email::setup));
+    }
+    // A route layer needs a route to apply to.
+    if auth.microsoft().is_none() && auth.oidc().is_none() && auth.email().is_none() {
+        return routes;
+    }
+    routes
+        .route_layer(state.guard().admit_pending())
+        .route_layer(middleware::from_fn_with_state(state.clone(), limit))
 }
 
 /// Request rate limit of the public routes, per client IP.
@@ -148,9 +177,10 @@ fn document(openapi: &mut OpenApi) {
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "Session token from `POST /auth/login`, `POST /auth/register`, or \
-                         `POST /auth/oidc/session`, or a Microsoft Entra ID access token, \
-                         depending on the enabled sign-in methods.",
+                        "Session token from `POST /auth/login`, `POST /auth/register`, \
+                         `POST /auth/oidc/session`, or `POST /auth/email/verify`, or a \
+                         Microsoft Entra ID access token, depending on the enabled sign-in \
+                         methods.",
                     ))
                     .build(),
             ),

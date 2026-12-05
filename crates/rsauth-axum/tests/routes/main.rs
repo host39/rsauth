@@ -3,6 +3,7 @@
 
 mod admin;
 mod auth;
+mod email;
 mod limits;
 mod merge;
 mod methods;

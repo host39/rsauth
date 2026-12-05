@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rsauth_core::{
-    AdminService, AuthError, AuthMethod, AuthResult, AuthService, IpRange, MicrosoftService,
-    OidcService, PasswordService, RateLimiter, SessionService,
+    AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
+    MicrosoftService, OidcService, PasswordService, RateLimiter, SessionService,
 };
 
 use crate::guard::Guard;
@@ -74,7 +74,14 @@ impl AuthState {
             })
     }
 
-    /// The sessions of password and OpenID Connect sign-in; `MethodDisabled` while neither is on
+    /// Email sign-in; `MethodDisabled` while it is off (its routes are not mounted then).
+    pub fn email(&self) -> AuthResult<&Arc<EmailService>> {
+        self.auth.email().ok_or(AuthError::MethodDisabled {
+            method: AuthMethod::Email.as_str(),
+        })
+    }
+
+    /// The sessions of password, OpenID Connect, and email sign-in; `MethodDisabled` while neither is on
     /// (their routes are not mounted then).
     pub fn sessions(&self) -> AuthResult<&SessionService> {
         self.auth

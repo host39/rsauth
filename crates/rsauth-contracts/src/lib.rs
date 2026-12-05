@@ -13,6 +13,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod email;
 pub mod envelopes;
 pub mod error;
 pub mod user;
@@ -22,6 +23,10 @@ pub use crate::auth::{
     ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
     OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
     SignInMethod, SignInResponse, UpdateProfileRequest,
+};
+pub use crate::email::{
+    EmailConfirmRequest, EmailSetupRequest, EmailStartRequest, EmailStartResponse,
+    EmailVerifyRequest,
 };
 pub use crate::envelopes::{DetailsResponse, ListResponse};
 pub use crate::error::ErrorResponse;

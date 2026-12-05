@@ -1,5 +1,6 @@
 //! DTOs for the `/auth/*` routes: setup status, register, login, profile, password, sessions,
-//! the Microsoft setup route, and OpenID Connect sign-in and setup.
+//! the Microsoft setup route, and OpenID Connect sign-in and setup. Email sign-in has its own
+//! module (`email`).
 //!
 //! Types that carry a password or a token print `***` in `Debug`, so they cannot leak into logs.
 
@@ -29,22 +30,26 @@ pub enum SignInMethod {
     Microsoft,
     /// An OpenID Connect ID token exchanged for a session (`POST /auth/oidc/session`).
     Oidc,
+    /// A code or link mailed to the address, redeemed for a session (`POST /auth/email/verify`).
+    Email,
 }
 
 impl SignInMethod {
     /// Every method.
-    pub const ALL: [SignInMethod; 3] = [
+    pub const ALL: [SignInMethod; 4] = [
         SignInMethod::Password,
         SignInMethod::Microsoft,
         SignInMethod::Oidc,
+        SignInMethod::Email,
     ];
 
-    /// The wire value: `password`, `microsoft`, or `oidc`.
+    /// The wire value: `password`, `microsoft`, `oidc`, or `email`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Password => "password",
             Self::Microsoft => "microsoft",
             Self::Oidc => "oidc",
+            Self::Email => "email",
         }
     }
 
@@ -347,6 +352,7 @@ mod tests {
                 disabled: false,
                 pending: false,
                 locked_until: None,
+                email: None,
                 created_at: at,
                 updated_at: at,
             },

@@ -59,6 +59,10 @@ pub struct UserResponse {
     /// while this lies in the future.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_until: Option<DateTime<Utc>>,
+    /// The account's verified email address (lowercase), which email sign-in accepts. Absent
+    /// while the account has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -101,6 +105,7 @@ mod tests {
             disabled: false,
             pending: true,
             locked_until: None,
+            email: None,
             created_at: at,
             updated_at: at,
         };
