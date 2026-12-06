@@ -143,10 +143,10 @@ mod sha1 {
             message.push(0);
         }
         message.extend_from_slice(&bits.to_be_bytes());
-        for block in message.chunks_exact(64) {
+        for block in message.as_chunks::<64>().0 {
             let mut words = [0u32; 80];
-            for (index, word) in block.chunks_exact(4).enumerate() {
-                words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
+                words[index] = u32::from_be_bytes(*word);
             }
             for index in 16..80 {
                 words[index] =
@@ -178,7 +178,7 @@ mod sha1 {
             }
         }
         let mut out = [0u8; 20];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
