@@ -17,6 +17,7 @@ pub mod email;
 pub mod envelopes;
 pub mod error;
 pub mod user;
+pub mod vault;
 
 pub use crate::admin::{CreateUserRequest, ListUsersQuery, UpdateUserRequest};
 pub use crate::auth::{
@@ -31,3 +32,7 @@ pub use crate::email::{
 pub use crate::envelopes::{DetailsResponse, ListResponse};
 pub use crate::error::ErrorResponse;
 pub use crate::user::{UserResponse, UserRole};
+pub use crate::vault::{
+    ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
+    VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+};

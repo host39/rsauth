@@ -20,6 +20,7 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 - Microsoft Entra ID sign-in: access tokens checked on every request against the tenant's signing keys; accounts linked by tenant and object id; the first sign-in creates a pending account that the application or an administrator approves.
 - OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the client runs the code flow with PKCE and exchanges the ID token once for an RsAuth session; accounts linked by issuer and subject, with the same pending accounts.
 - Passwordless email sign-in ([ADR-006](../adr/006-email-sign-in.md)): one mailed challenge redeemed by an 8-character code or a link, through a `Mailer` port the application implements; accounts selected only by a verified address.
+- An optional end-to-end encryption key vault ([ADR-007](../adr/007-e2ee-vault.md)), chosen at startup with `AUTH_VAULT` (off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records with the data key. See [Key Vault](#key-vault).
 - Username and password sign-in.
 - Opaque bearer session tokens stored as SHA-256 hashes (immediately revocable, no signing keys to manage).
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -56,10 +57,11 @@ rsauth/
     rsauth-crypto/            Argon2id hasher, token issuer, HMAC keyed hasher (implements core ports)
     rsauth-microsoft/         opt-in: Microsoft access token verifier + HTTPS fetch of the tenant's keys
     rsauth-oidc/              opt-in: OpenID Connect ID token verifier + HTTPS fetch of discovery and keys
+    rsauth-vault/             opt-in client crate of the key vault: data key, slots, seal, proof, recovery keys, record encryption (pure, no IO, builds for wasm32)
     rsauth-postgres/          sqlx repositories + migrations in schema `auth`
     rsauth-contracts/         DTOs (serde + utoipa; optional ts-rs under the `ts` feature)
     rsauth-axum/              opt-in: router, guard layer, extractors, HTTP error responses
-    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `oidc`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
+    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `oidc`, `vault`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
   packages/contracts/         npm package `@rsauth/contracts`: generated TS types + Zod schemas
   examples/server/            minimal axum app using the facade (docs and smoke tests)
   docs/                       design, ADRs, integration guide
@@ -74,6 +76,7 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
 | `rsauth-oidc` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
 | `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft`, `rsauth-oidc` |
+| `rsauth-vault` | every other rsauth crate, `axum`, `http`, `hyper`, `reqwest`, `ring`, `rustls`, `sqlx`, `tokio`, `utoipa` (the pure client of the vault; it builds for `wasm32-unknown-unknown`) |
 | `rsauth-contracts` | `sqlx`, `axum`, `rsauth-postgres` |
 | `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc` (it talks to core services only) |
 | every library crate but `rsauth-microsoft` and `rsauth-oidc` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
@@ -99,6 +102,7 @@ Versions match the RustInit template so applications get one copy of each crate:
 | `Provider` | Identity provider of a linked identity: `microsoft`, `oidc` |
 | `IdentityKey` | (provider, tenant, subject): for Microsoft the tenant id (`tid`) and object id (`oid`); for OpenID Connect the issuer URL and `sub`; never the email |
 | `Assurance` | `aal1` now; `aal2` once a second factor exists |
+| Vault values (`Kid`, `SlotId`, `Label`, `Scheme`, `Wrap`, `Seal`, `Verifier`, `Proof`, `Salt`, `PrfSalt`, `CredentialId`, `KdfParams`) | Binary values are base64url without padding and checked for size: `Kid` 16 bytes, `Verifier` and `Proof` 32, `Wrap` a 24-byte nonce then 16 to 256 bytes, `Seal` 16 to 64, salts 16 to 64, `CredentialId` 1 to 1023. `SlotId` is a lowercase hyphenated UUID chosen by the client; `Label` at most 64 characters, trimmed, no control characters (refused, never trimmed, since the seal covers it); `Scheme` 1 to 64 characters of `a-z 0-9 . _ / -`. `KdfParams`: `argon2id`, m 19456 to 131072 KiB, t 1 to 16, p 1 to 4 |
 
 ### Entities
 
@@ -122,6 +126,16 @@ struct Challenge {   // a mailed email sign-in or address confirmation
     code_hash: TokenHash, token_hash: TokenHash, attempts: u32,
     created_at, expires_at, consumed_at: Option<DateTime<Utc>>,
 }
+```
+
+```rust
+struct Vault { user_id: UserId, kid: Kid, epoch: i64, verifier: Verifier, seal: Seal, slots: Vec<KeySlot>, created_at, updated_at } // one per account; all opaque
+struct KeySlot {
+    id: SlotId, kind: SlotKind /* passphrase, recovery_key, security_key */, scheme: Scheme, label: Label,
+    kdf: Option<KdfParams>, prf_salt: Option<PrfSalt>, credential_id: Option<CredentialId>, wrap: Wrap,
+    last_used_at: Option<DateTime<Utc>>, created_at, updated_at,
+}
+struct VaultStatus { kid: Kid, epoch: i64 }
 ```
 
 `Challenge::attempt(code_hashes, now, max_attempts)` is the redemption rule every repository applies inside its transaction: an open challenge (not consumed, not expired, fewer than `max_attempts` wrong codes) whose code hash matches one of the presented hashes (one per accepted secret, each compared in constant time) is redeemed; otherwise the wrong code counts once.
@@ -229,6 +243,16 @@ trait EmailRepository {
     async fn promote(&self, user: UserId, at) -> Result<User>;                        // first-run setup, as `IdentityRepository::claim`
     async fn purge(&self, before) -> Result<u64>;
 }
+// Key vault only (optional fields `vaults` and `digest` of `Ports`, both required while `AUTH_VAULT` is on; the facade fills `digest` with `ShaDigest` under its `crypto` feature).
+trait VaultRepository {
+    async fn find(&self, user: UserId) -> Result<Option<Vault>>;                       // slots sorted by id
+    async fn status(&self, user: UserId) -> Result<Option<VaultStatus>>;               // key id and epoch, no slots
+    async fn insert(&self, vault: &Vault) -> Result<bool>;                            // one transaction; false when the user has a vault
+    async fn save(&self, vault: &Vault, epoch: i64) -> Result<bool>;                  // header and whole slot set, only while the stored epoch is `epoch`
+    async fn delete(&self, user: UserId, epoch: i64) -> Result<bool>;                 // only while the stored epoch is `epoch`
+    async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> Result<bool>; // last_used_at; the epoch stays
+}
+trait Digest { fn sha256(&self, data: &[u8]) -> [u8; 32]; }                           // SHA-256 in rsauth-crypto (`ShaDigest`); the core compares the proof's hash with the verifier in constant time
 ```
 
 `RegisterPolicy` holds what the service decided before the lock (`registration_open`, the setup token check result); the repository repeats the count of active administrators inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed. `UserPatch::approve` clears `pending_since`. `administrators()` has a default (any account counts as one) so implementations written for 0.1 keep compiling.
@@ -245,6 +269,7 @@ The rules the repositories apply inside their transactions are defined in core s
 | `MicrosoftService` | Built only while `microsoft` is enabled: `verify(token)` (the verifier checks the token; the linked account is loaded, or created on the first sign-in; a disabled account is refused), `setup(principal, setup_token)` (first administrator) |
 | `OidcService` | Built only while `oidc` is enabled: `sign_in(id_token, nonce, client)` (the verifier checks the ID token; its `nonce` must equal the one given; the token's hash is recorded in `ReplayRepository`, refused if already there; the linked account is loaded, or created on the first sign-in; a disabled account is refused; then a session with `methods` `{oidc}`; a failed exchange releases the record), `setup(principal, setup_token)` (first administrator, for callers signed in with `oidc`), `purge` (records of exchanged tokens past their lifetime), `config()` |
 | `EmailService` | Built only while `email` is enabled: `start(email, client)` and `change(principal, email, client)` (validate and check the per-IP start limit, then return a `Delivery` whose `send()` stores the challenge and calls the `Mailer` after the client got its answer; `change` also needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise, and an approved account), `verify_code(email, code, client)` and `verify_token(token, client)` (redeem a sign-in challenge; the account with the verified address, or a new one by `AUTH_EMAIL_NEW_ACCOUNTS`; then a session with `methods` `{email}`), `confirm(principal, code, client)` (the address becomes the caller's verified email), `setup(principal, setup_token)` (first administrator), `purge` |
+| `VaultService` | Built only while `AUTH_VAULT` is on ([Key Vault](#key-vault)): `status(user)` (key id and epoch, for application servers), `get(principal)`, `create(principal, input)` (needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise), `change(principal, change)` (adds, replaces, removes slots), `rotate(principal, rotation)`, `disable(principal, epoch, proof)`, `used(principal, id)`; every write but `used` checks the proof, then the epoch; pending accounts are refused |
 | `AdminService` | `list`, `get`, `update` (role, disabled, display name, password reset; every change revokes that user's sessions while `password` or `oidc` is on), `approve`, `delete`, and while password sign-in is on `create` (temporary password, role) and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
 | `LoginGuard` | Brute-force protection; see [Brute-Force Protection](#brute-force-protection) |
 | `RateLimiter` | In-memory token buckets per client IP for the public routes |
@@ -307,6 +332,11 @@ Tradeoff: lockout lets an attacker who knows a username lock that person out tem
 | `EmailTaken` (another account verified the address) | 409 | `EMAIL_TAKEN` |
 | `ReauthRequired` (the operation needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`) | 401 | `REAUTH_REQUIRED` |
 | `MethodDisabled { method }` (Rust calls into a method that is off) | 403 | `METHOD_DISABLED` |
+| `VaultExists` (the account already has a vault) | 409 | `VAULT_EXISTS` |
+| `VaultMissing` (the account has no vault) | 404 | `VAULT_MISSING` |
+| `VaultConflict` (the vault's epoch moved on since the client read it) | 409 | `VAULT_CONFLICT` |
+| `ProofInvalid` (the proof of key possession does not match) | 403 | `PROOF_INVALID` |
+| `LastSlot` (the change would remove the last key slot) | 422 | `LAST_SLOT` |
 | `Internal { key, source }` | 500 | `INTERNAL_ERROR` |
 
 Applications that have their own error type map `AuthError` with a `From` impl in their adapter layer. `401` answers also carry `WWW-Authenticate: Bearer`, and `429` answers `Retry-After` (`AuthError::retry_after_secs`).
@@ -424,6 +454,43 @@ The OpenID Connect ID tokens already exchanged for a session, shared by every in
 | `user_agent` | `text` | not null, default `''` |
 | `methods` | `text[]` | not null; for example `{password}`, `{oidc}`, or `{email}` |
 
+### `auth.vaults`
+
+One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); binary values are stored as the base64url text clients send, and the server never reads them.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `updated_at` | `timestamptz` | not null |
+| `epoch` | `bigint` | not null, `CHECK (epoch >= 1)`; guards every change |
+| `user_id` | `uuid` | primary key, references `auth.users` on delete cascade |
+| `kid` | `text` | not null; key id of the data key |
+| `verifier` | `text` | not null; SHA-256 of the proof of key possession |
+| `seal` | `text` | not null; the client's MAC over the header and slots |
+
+### `auth.vault_slots`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `updated_at` | `timestamptz` | not null |
+| `last_used_at` | `timestamptz` | null; not sealed |
+| `kdf_memory` | `integer` | null; KiB, passphrase slots only |
+| `kdf_passes` | `integer` | null; passphrase slots only |
+| `kdf_lanes` | `integer` | null; passphrase slots only |
+| `id` | `uuid` | not null; chosen by the client, so unique per vault only (primary key with `user_id`) |
+| `user_id` | `uuid` | not null, references `auth.vaults (user_id)` on delete cascade |
+| `kind` | `text` | not null, `CHECK (kind IN ('passphrase','recovery_key','security_key'))` |
+| `scheme` | `text` | not null |
+| `label` | `text` | not null, default `''` |
+| `kdf_alg` | `text` | null; with the other `kdf_*` columns, all set for a passphrase slot and all null otherwise (`CHECK`) |
+| `kdf_salt` | `text` | null |
+| `prf_salt` | `text` | null; with `credential_id`, both set for a security key slot and both null otherwise (`CHECK`) |
+| `credential_id` | `text` | null; unique per vault where set |
+| `wrap` | `text` | not null; `nonce.ciphertext` |
+
+A partial unique index allows one `passphrase` slot per account (`vault_slots_passphrase_key`), and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on.
+
 ## HTTP (`rsauth-axum`)
 
 The axum adapter is the opt-in `axum` feature of the facade. It turns the services and the request helpers into routes, a guard layer, and extractors; applications on another framework build the same on the [request helpers](#request-helpers).
@@ -458,7 +525,7 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 
 Relative to where the application mounts the router (for example `/api`):
 
-Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted).
+Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`).
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -487,6 +554,12 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/email/change` | email | user | `email`; `202` `{ expiresInSecs }`, then mails a code to confirm the address |
 | `POST /auth/email/confirm` | email | user | `code`; the address becomes the caller's verified email; returns the user |
 | `POST /auth/email/setup` | email | email session, pending too; rate limited | `setupToken`; the caller becomes the first administrator |
+| `GET /auth/vault` | vault | user | the vault: `{ kid, epoch, verifier, seal, slots, createdAt, updatedAt }`; `404 VAULT_MISSING` |
+| `POST /auth/vault` | vault | user, recent sign-in | `kid`, `verifier`, `seal` (for epoch 1), `slots`; `201` with the vault; `REAUTH_REQUIRED`, `VAULT_EXISTS` |
+| `PATCH /auth/vault` | vault | user, proof | `epoch`, `proof`, `seal`, `add`, `replace`, `remove`; returns the vault; `PROOF_INVALID`, `VAULT_CONFLICT`, `LAST_SLOT` |
+| `POST /auth/vault/rotate` | vault | user, proof | `epoch`, `proof`, new `kid`, `verifier`, `seal`, `slots`; returns the vault under the new key |
+| `POST /auth/vault/disable` | vault | user, proof | `epoch`, `proof`; deletes the vault; `204` |
+| `POST /auth/vault/slots/{id}/used` | vault | user | sets the slot's `last_used_at`; `204`; no proof |
 
 Bodies use the same envelopes as the RustInit template so applications parse one shape: `{ "data": ... }` for single results (`201` for register and admin create), `{ "items": [...], "total": n }` for lists, an empty `204` for revocations, unlock, and delete. Error bodies: `{ "error": "<message>", "code": "<CODE>", "field": "<name>", "details": {...}, "requestId": "<id>" }`, where `field` names the invalid input on `400`, `details.retryAfterSecs` repeats `Retry-After` on `429` (browsers cannot read that header across origins unless it is exposed), `details.entityName` names what was not found on `404`, and `401` responses carry `WWW-Authenticate: Bearer`. `requestId` comes from the `X-Request-Id` request header when present, in the auth routes, the guard, and the handlers behind the guard (and behind `rsauth::request_scope`); an application middleware that generates ids writes them into that header. Tags are `rsauth.auth` and `rsauth.admin`, so they never merge with an application's own tags. Malformed JSON answers `400 VALIDATION_ERROR` (field `body`), an oversized body `413 PAYLOAD_TOO_LARGE`, and a missing JSON content type `415 UNSUPPORTED_MEDIA_TYPE`.
 
@@ -519,6 +592,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_EMAIL_TTL_MINUTES` | `15` | Lifetime of a code and its link, 1 to 60 |
 | `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per mailbox (plus-addressed variants together) per hour, and address changes per account per hour, 1 to 100 |
 | `AUTH_EMAIL_IP_PER_HOUR` | `30` | Starts per client IP per hour |
+| `AUTH_VAULT` | `false` | Turns on the end-to-end encryption key vault ([Key Vault](#key-vault)): `VaultService`, the `/auth/vault` routes, and storage access. Off means none of them exist |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -529,9 +603,21 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_LOCKOUT_MAX_MINUTES` | `1440` | Longest lockout |
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
-| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for an address change (`POST /auth/email/change`), 1 to 1440 |
+| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for an address change (`POST /auth/email/change`) or to create a vault (`POST /auth/vault`), 1 to 1440 |
 
 Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled, the `AUTH_OIDC_*` variables only while `oidc` is, and the `AUTH_EMAIL_*` variables only while `email` is (`max_attempts`, five wrong codes per challenge, exists only on `EmailConfig::builder`); `max_age` (ten minutes, how old an ID token may be at the exchange) exists only on `OidcConfig::builder`. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
+
+## Key Vault
+
+Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAULT=true` turns it on (default off).
+
+- **Isolation.** While it is off, `RsAuth::vault()` is `None`, the router has no vault routes, and the vault ports are never called (a sealed-port test keeps it so). Turning it on needs `Ports::vaults` and `Ports::digest` (`build()` fails with `BuildError::VaultUnavailable` otherwise; the facade supplies both with its `postgres` and `crypto` features). The tables exist either way.
+- **Keys.** A client makes a 32-byte data key and a 16-byte key id (`kid`), wraps the key into one slot per secret (`passphrase` through Argon2id, `recovery_key`, `security_key` from a WebAuthn PRF output) with XChaCha20-Poly1305, and seals the header (`kid`, `epoch`, `verifier`, slots) with an HMAC under the data key. The server stores the opaque result and never sees a key or a secret.
+- **Proof.** Writes after creation carry `proof`, an HKDF output of the data key; the server hashes it with `Digest` and compares it with the stored `verifier` in constant time (`PROOF_INVALID`). A stolen session token cannot remove slots, add its own, rotate, or disable.
+- **Epoch.** Every change carries the epoch it read and the server stores `epoch + 1` only while that still holds (`VAULT_CONFLICT`). Clients also remember the highest epoch they saw and refuse an older header (`Keys::current`), since the server cannot be trusted with epochs.
+- **Limits.** One to 24 slots; at most one `passphrase`, 10 `recovery_key`, and 10 `security_key` slots, one slot per security key credential. Removing a slot does not revoke a wrap someone already copied; only rotation does.
+- **Client crate.** `rsauth-vault` (facade feature `vault`, `rsauth::vault`) holds everything a client does, on plain types with randomness passed in. The byte formats, seal layout, and trust limits are in the ADR.
+- Logs: `rsauth.vault.created`, `rsauth.vault.changed`, `rsauth.vault.rotated`, `rsauth.vault.disabled`, `rsauth.vault.reauth-required`, `rsauth.vault.proof-invalid`; infrastructure keys `rsauth.vault.ports-missing`, `rsauth.vault.epoch-overflow`, `rsauth.vault.kind-unknown`, and `rsauth.vaults.*` in storage. Proofs, wraps, and keys are never logged.
 
 ## Contracts
 

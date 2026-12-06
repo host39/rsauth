@@ -93,6 +93,28 @@ pub enum AuthError {
     #[error("Sign in again to continue.")]
     ReauthRequired,
 
+    /// The user already has an end-to-end encryption vault. Maps to 409.
+    #[error("End-to-end encryption is already set up for this account.")]
+    VaultExists,
+
+    /// The user has no end-to-end encryption vault. Maps to 404.
+    #[error("End-to-end encryption is not set up for this account.")]
+    VaultMissing,
+
+    /// The vault changed since the client read it (its `epoch` moved on). Read the vault again,
+    /// then retry. Maps to 409.
+    #[error("The encryption keys changed on another device. Reload them and try again.")]
+    VaultConflict,
+
+    /// The proof of key possession does not match the vault: the caller does not hold the data
+    /// key. Maps to 403.
+    #[error("Unlock end-to-end encryption on this device to change it.")]
+    ProofInvalid,
+
+    /// The change would remove the vault's last key slot. Maps to 422.
+    #[error("At least one way to unlock the encryption key must remain.")]
+    LastSlot,
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -164,6 +186,11 @@ impl AuthError {
             Self::InvalidCode => "INVALID_CODE",
             Self::EmailTaken => "EMAIL_TAKEN",
             Self::ReauthRequired => "REAUTH_REQUIRED",
+            Self::VaultExists => "VAULT_EXISTS",
+            Self::VaultMissing => "VAULT_MISSING",
+            Self::VaultConflict => "VAULT_CONFLICT",
+            Self::ProofInvalid => "PROOF_INVALID",
+            Self::LastSlot => "LAST_SLOT",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -190,11 +217,16 @@ impl AuthError {
             | Self::SetupRequired
             | Self::RegistrationClosed
             | Self::AccountPending
-            | Self::MethodDisabled { .. } => 403,
+            | Self::MethodDisabled { .. }
+            | Self::ProofInvalid => 403,
             Self::Validation { .. } => 400,
-            Self::NotFound { .. } => 404,
-            Self::UsernameTaken | Self::UserInUse | Self::EmailTaken => 409,
-            Self::LastAdministrator => 422,
+            Self::NotFound { .. } | Self::VaultMissing => 404,
+            Self::UsernameTaken
+            | Self::UserInUse
+            | Self::EmailTaken
+            | Self::VaultExists
+            | Self::VaultConflict => 409,
+            Self::LastAdministrator | Self::LastSlot => 422,
             Self::RateLimited { .. } | Self::AccountLocked { .. } => 429,
             Self::Internal { .. } => 500,
         }
@@ -252,6 +284,11 @@ mod tests {
             (AuthError::InvalidCode, "INVALID_CODE"),
             (AuthError::EmailTaken, "EMAIL_TAKEN"),
             (AuthError::ReauthRequired, "REAUTH_REQUIRED"),
+            (AuthError::VaultExists, "VAULT_EXISTS"),
+            (AuthError::VaultMissing, "VAULT_MISSING"),
+            (AuthError::VaultConflict, "VAULT_CONFLICT"),
+            (AuthError::ProofInvalid, "PROOF_INVALID"),
+            (AuthError::LastSlot, "LAST_SLOT"),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,
@@ -359,6 +396,11 @@ mod tests {
             (AuthError::InvalidCode, 401),
             (AuthError::EmailTaken, 409),
             (AuthError::ReauthRequired, 401),
+            (AuthError::VaultExists, 409),
+            (AuthError::VaultMissing, 404),
+            (AuthError::VaultConflict, 409),
+            (AuthError::ProofInvalid, 403),
+            (AuthError::LastSlot, 422),
             (AuthError::LastAdministrator, 422),
             (
                 AuthError::RateLimited {

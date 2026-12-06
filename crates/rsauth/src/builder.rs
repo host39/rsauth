@@ -8,6 +8,7 @@ use std::sync::Arc;
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer,
     MicrosoftService, OidcService, PasswordService, Ports, RateLimiter, SessionService,
+    VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -41,6 +42,11 @@ pub enum BuildError {
         method: &'static str,
         missing: &'static str,
     },
+
+    /// The vault is on (`AUTH_VAULT`) but custom ports have no vault storage, or (without the
+    /// `crypto` feature) no digest.
+    #[error("The vault is enabled but {missing}")]
+    VaultUnavailable { missing: &'static str },
 
     /// The services could not start (for example the database is unreachable).
     #[error(transparent)]
@@ -106,6 +112,11 @@ impl RsAuth {
         self.auth.email()
     }
 
+    /// The end-to-end encryption vault (ADR-007), while `AUTH_VAULT` is on.
+    pub fn vault(&self) -> Option<&Arc<VaultService>> {
+        self.auth.vault()
+    }
+
     /// The sessions of password, OpenID Connect, and email sign-in (the caller's list, sign-out,
     /// revocation), while any of them is enabled.
     pub fn sessions(&self) -> Option<&Arc<SessionService>> {
@@ -167,7 +178,8 @@ enum Storage {
     Missing,
     #[cfg(feature = "postgres")]
     Pool(sqlx::PgPool),
-    Ports(Ports),
+    /// Boxed: `Ports` is much larger than a pool handle.
+    Ports(Box<Ports>),
 }
 
 /// Builds a [`RsAuth`]. Call [`RsAuthBuilder::pool`] (or [`RsAuthBuilder::ports`]), then
@@ -205,7 +217,7 @@ impl RsAuthBuilder {
     /// `Ports::microsoft` is set.
     #[must_use]
     pub fn ports(mut self, ports: Ports) -> Self {
-        self.storage = Storage::Ports(ports);
+        self.storage = Storage::Ports(Box::new(ports));
         self
     }
 
@@ -294,7 +306,7 @@ impl RsAuthBuilder {
                 check_schema(&pool, self.allow_newer_schema).await?;
                 postgres_ports(pool, &config)
             }
-            Storage::Ports(ports) => ports,
+            Storage::Ports(ports) => *ports,
         };
         #[cfg(feature = "testing")]
         let ports = match self.verifier {
@@ -314,6 +326,13 @@ impl RsAuthBuilder {
         #[cfg(feature = "crypto")]
         let ports = if config.enabled(AuthMethod::Email) && ports.keyed.is_none() {
             ports.keyed(Arc::new(rsauth_crypto::HmacHasher))
+        } else {
+            ports
+        };
+        // Proofs of key possession are hashed with SHA-256 unless the ports bring their own.
+        #[cfg(feature = "crypto")]
+        let ports = if config.vault() && ports.digest.is_none() {
+            ports.digest(Arc::new(rsauth_crypto::ShaDigest))
         } else {
             ports
         };
@@ -375,6 +394,18 @@ impl RsAuthBuilder {
                 });
             }
         }
+        if config.vault() {
+            if ports.vaults.is_none() {
+                return Err(BuildError::VaultUnavailable {
+                    missing: "the ports have no vault storage (Ports::vaults)",
+                });
+            }
+            if ports.digest.is_none() {
+                return Err(BuildError::VaultUnavailable {
+                    missing: "the ports have no digest (Ports::digest)",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(ports.clone(), &config);
         let auth = AuthService::new(ports, config).await?;
@@ -431,7 +462,8 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
-/// OpenID Connect sign-in is, and email storage while email sign-in is.
+/// OpenID Connect sign-in is, email storage while email sign-in is, and vault storage while the
+/// vault is on.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -443,6 +475,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     );
     let ports = if config.enabled(AuthMethod::Email) {
         ports.emails(Arc::new(rsauth_postgres::SqlxEmailRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if config.vault() {
+        ports.vaults(Arc::new(rsauth_postgres::SqlxVaultRepository::new(
             pool.clone(),
         )))
     } else {

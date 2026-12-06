@@ -1,0 +1,48 @@
+{
+  "comment": "rsauth-vault test vectors (ADR-007). Random bytes come from a counter stream; the passphrase slot uses m=19456, t=1, p=1.",
+  "dataKey": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "envelope": {
+    "ciphertext": "fDW8xf68NSI1CIX-b7mn9ZN98qdZwrB9AsX3iQ",
+    "fields": [
+      "widgets",
+      "42"
+    ],
+    "label": "my-app/record/v1",
+    "nonce": "yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f",
+    "plaintext": "{\"name\":\"a\"}"
+  },
+  "header": {
+    "epoch": 1,
+    "kid": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "seal": "c1-m8ChI76eX_Len1obunOjwt7In3aiiTw1MXVthcew",
+    "slots": [
+      {
+        "id": "0195a2b4-7c1d-7e3f-8a9b-000000000001",
+        "kdf": {
+          "alg": "argon2id",
+          "m": 19456,
+          "p": 1,
+          "salt": "AwMDAwMDAwMDAwMDAwMDAw",
+          "t": 1
+        },
+        "kind": "passphrase",
+        "label": "Passphrase",
+        "scheme": "rsauth/v1",
+        "wrap": "GRobHB0eHyAhIiMkJSYnKCkqKywtLi8w.idL0b8UW6xZSnfwHiV-ddwCqPYAWRKeucuGE1ykw-uowjE4nKgTdQYjL7kKNbzIs"
+      },
+      {
+        "id": "0195a2b4-7c1d-7e3f-8a9b-000000000002",
+        "kind": "recovery_key",
+        "label": "Recovery key",
+        "scheme": "rsauth/v1",
+        "wrap": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcY.u7X2s8ZEZa1gBvasAKmKYhzF1IWvf7Klt6EwKZxymqc1lLnVWtYRWseJdGpYVxt3"
+      }
+    ],
+    "verifier": "bycj3T73fnVGFKW38Ng5svbERjI5fp38SMYC7ofSai8"
+  },
+  "kid": "CQkJCQkJCQkJCQkJCQkJCQ",
+  "passphrase": "correct horse battery staple",
+  "proof": "Xfo2Cl9AJFtPBBfZCVF5IraBE0MySduzP9LmOHFtKI4",
+  "recoveryKey": "0M2GA-1850M-2GA18-50M2G-A1850-M2GA1-850M2-GA185-0M2GA-1850M-2ZGJ8",
+  "verifier": "bycj3T73fnVGFKW38Ng5svbERjI5fp38SMYC7ofSai8"
+}

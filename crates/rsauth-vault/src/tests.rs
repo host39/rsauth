@@ -1,0 +1,627 @@
+use serde_json::{Value, json};
+
+use crate::encoding::{decode, encode};
+use crate::kdf::{KdfParams, MIN_MEMORY};
+use crate::slot::SCHEME;
+use crate::{
+    DataKey, Header, Keys, Kid, Legacy, RecoveryKey, Secret, Slot, SlotKind, VaultError, new_id,
+    unlock,
+};
+
+/// A deterministic byte stream: 0, 1, 2, ... from `start`.
+fn stream(start: u8) -> impl FnMut(&mut [u8]) {
+    let mut next = start;
+    move |bytes: &mut [u8]| {
+        for byte in bytes {
+            *byte = next;
+            next = next.wrapping_add(1);
+        }
+    }
+}
+
+const PASSPHRASE: &str = "correct horse battery staple";
+const PASSPHRASE_ID: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
+const RECOVERY_ID: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000002";
+const KEY_ID: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000003";
+
+fn keys() -> Keys {
+    Keys::new(DataKey::new([7; 32]), Kid::new([9; 16]))
+}
+
+/// The cheapest parameters the bounds allow, so tests stay fast.
+fn cheap() -> KdfParams {
+    KdfParams {
+        alg: "argon2id".to_owned(),
+        m: MIN_MEMORY,
+        t: 1,
+        p: 1,
+        salt: encode(&[3; 16]),
+    }
+}
+
+fn passphrase_slot(keys: &Keys, random: &mut dyn crate::Random) -> Slot {
+    Slot {
+        id: PASSPHRASE_ID.to_owned(),
+        kind: SlotKind::Passphrase,
+        scheme: SCHEME.to_owned(),
+        label: " Passphrase ".to_owned(),
+        wrap: String::new(),
+        kdf: Some(cheap()),
+        prf_salt: None,
+        credential_id: None,
+    }
+    .seal(
+        random,
+        keys.key(),
+        keys.kid(),
+        &Secret::Passphrase(PASSPHRASE),
+    )
+    .expect("sealed")
+}
+
+struct Vault {
+    keys: Keys,
+    recovery: RecoveryKey,
+    header: Header,
+}
+
+fn vault() -> Vault {
+    let mut random = stream(1);
+    let keys = keys();
+    let recovery = RecoveryKey::new([5; 32]);
+    let slots = vec![
+        keys.recovery(&mut random, RECOVERY_ID, "Recovery key", &recovery)
+            .expect("recovery slot"),
+        passphrase_slot(&keys, &mut random),
+    ];
+    let header = keys.create(slots).expect("request").header();
+    Vault {
+        keys,
+        recovery,
+        header,
+    }
+}
+
+#[test]
+fn every_slot_unlocks_and_checks_the_seal() {
+    let vault = vault();
+    assert_eq!(vault.header.slots[0].id, PASSPHRASE_ID, "sorted by id");
+    assert_eq!(
+        vault.header.slots[0].label, "Passphrase",
+        "trimmed like the server"
+    );
+    let opened = unlock(
+        &vault.header,
+        PASSPHRASE_ID,
+        &Secret::Passphrase(PASSPHRASE),
+        &[],
+    )
+    .expect("passphrase");
+    assert_eq!(opened.key(), vault.keys.key());
+    let opened = unlock(
+        &vault.header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&vault.recovery),
+        &[],
+    )
+    .expect("recovery key");
+    assert_eq!(opened.kid(), vault.keys.kid());
+}
+
+#[test]
+fn a_composed_passphrase_unlocks_like_a_decomposed_one() {
+    let mut random = stream(1);
+    let keys = keys();
+    let slot = Slot {
+        id: PASSPHRASE_ID.to_owned(),
+        kind: SlotKind::Passphrase,
+        scheme: SCHEME.to_owned(),
+        label: String::new(),
+        wrap: String::new(),
+        kdf: Some(cheap()),
+        prf_salt: None,
+        credential_id: None,
+    }
+    .seal(
+        &mut random,
+        keys.key(),
+        keys.kid(),
+        &Secret::Passphrase("caf\u{e9} au lait!"),
+    )
+    .expect("sealed");
+    let opened = slot
+        .open(keys.kid(), &Secret::Passphrase("cafe\u{301} au lait!"))
+        .expect("NFC");
+    assert_eq!(opened, *keys.key());
+}
+
+#[test]
+fn wrong_secrets_fail() {
+    let vault = vault();
+    let error = unlock(
+        &vault.header,
+        PASSPHRASE_ID,
+        &Secret::Passphrase("not the passphrase"),
+        &[],
+    )
+    .expect_err("wrong");
+    assert_eq!(error, VaultError::WrongSecret);
+    let other = RecoveryKey::new([6; 32]);
+    let error = unlock(
+        &vault.header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&other),
+        &[],
+    )
+    .expect_err("wrong");
+    assert_eq!(error, VaultError::WrongSecret);
+    let error = unlock(
+        &vault.header,
+        RECOVERY_ID,
+        &Secret::Passphrase(PASSPHRASE),
+        &[],
+    )
+    .expect_err("kind");
+    assert_eq!(error, VaultError::WrongSecret);
+    let error =
+        unlock(&vault.header, KEY_ID, &Secret::Passphrase(PASSPHRASE), &[]).expect_err("missing");
+    assert_eq!(error, VaultError::MissingSlot);
+}
+
+#[test]
+fn a_wrap_moved_to_another_slot_or_key_fails() {
+    let vault = vault();
+    let mut moved = vault.header.slots[1].clone();
+    moved.id = KEY_ID.to_owned();
+    assert_eq!(
+        moved
+            .open(vault.keys.kid(), &Secret::RecoveryKey(&vault.recovery))
+            .expect_err("moved"),
+        VaultError::WrongSecret
+    );
+    let other = Kid::new([1; 16]);
+    assert_eq!(
+        vault.header.slots[1]
+            .open(&other, &Secret::RecoveryKey(&vault.recovery))
+            .expect_err("other key id"),
+        VaultError::WrongSecret
+    );
+    // Weaker parameters than the slot was made with do not open it either.
+    let mut weaker = vault.header.slots[0].clone();
+    if let Some(kdf) = weaker.kdf.as_mut() {
+        kdf.salt = encode(&[4; 16]);
+    }
+    assert_eq!(
+        weaker
+            .open(vault.keys.kid(), &Secret::Passphrase(PASSPHRASE))
+            .expect_err("changed parameters"),
+        VaultError::WrongSecret
+    );
+}
+
+#[test]
+fn the_seal_catches_a_changed_header() {
+    let vault = vault();
+    vault.keys.check(&vault.header).expect("genuine");
+    let mut changes: Vec<(&str, Header)> = Vec::new();
+    let mut dropped = vault.header.clone();
+    dropped.slots.remove(1);
+    changes.push(("dropped slot", dropped));
+    let mut relabeled = vault.header.clone();
+    relabeled.slots[0].label = "Old".to_owned();
+    changes.push(("relabeled", relabeled));
+    let mut rolled = vault.header.clone();
+    rolled.epoch = 2;
+    changes.push(("other epoch", rolled));
+    let mut swapped = vault.header.clone();
+    swapped.slots[1]
+        .wrap
+        .clone_from(&vault.header.slots[0].wrap);
+    changes.push(("swapped wrap", swapped));
+    let mut downgraded = vault.header.clone();
+    downgraded.slots[0].scheme = "my-app/keyring/v1".to_owned();
+    changes.push(("other scheme", downgraded));
+    let mut verifier = vault.header.clone();
+    verifier.verifier = encode(&[0; 32]);
+    changes.push(("other verifier", verifier));
+    let mut kid = vault.header.clone();
+    kid.kid = encode(&[1; 16]);
+    changes.push(("other key id", kid));
+    let mut added = vault.header.clone();
+    let mut extra = vault.header.slots[1].clone();
+    extra.id = KEY_ID.to_owned();
+    added.slots.push(extra);
+    changes.push(("added slot", added));
+    for (name, header) in changes {
+        assert_eq!(vault.keys.check(&header), Err(VaultError::Seal), "{name}");
+    }
+    // A header the server changed never unlocks.
+    let mut relabeled = vault.header.clone();
+    relabeled.slots[1].label = "Mine".to_owned();
+    let error = unlock(
+        &relabeled,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&vault.recovery),
+        &[],
+    )
+    .expect_err("changed");
+    assert_eq!(error, VaultError::Seal);
+}
+
+#[test]
+fn an_older_header_is_a_rollback() {
+    let vault = vault();
+    vault.keys.current(&vault.header, 1).expect("current");
+    assert_eq!(
+        vault.keys.current(&vault.header, 2),
+        Err(VaultError::Rollback)
+    );
+}
+
+#[test]
+fn the_verifier_is_the_hash_of_the_proof() {
+    use sha2::{Digest, Sha256};
+    let keys = keys();
+    let proof = decode(&keys.proof(), "proof").expect("proof");
+    assert_eq!(proof.len(), 32);
+    assert_eq!(keys.verifier(), encode(&Sha256::digest(&proof)));
+    let other = Keys::new(DataKey::new([7; 32]), Kid::new([8; 16]));
+    assert_ne!(
+        other.proof(),
+        keys.proof(),
+        "the key id is part of the proof"
+    );
+}
+
+#[test]
+fn changes_seal_the_next_epoch() {
+    let vault = vault();
+    let mut random = stream(50);
+    let key = vault
+        .keys
+        .security_key(
+            &mut random,
+            KEY_ID,
+            "Blue key",
+            &[1; 64],
+            &[2; 32],
+            &[3; 32],
+        )
+        .expect("security key slot");
+    let (change, next) = vault
+        .keys
+        .change(&vault.header)
+        .remove(RECOVERY_ID)
+        .insert(key)
+        .finish()
+        .expect("change");
+    assert_eq!(change.epoch, 1);
+    assert_eq!(change.proof, vault.keys.proof());
+    assert_eq!(next.epoch, 2);
+    vault
+        .keys
+        .check(&next)
+        .expect("the server's next header checks");
+    let opened = unlock(&next, KEY_ID, &Secret::SecurityKey(&[3; 32]), &[]).expect("key");
+    assert_eq!(opened.key(), vault.keys.key());
+    let error = unlock(&next, KEY_ID, &Secret::SecurityKey(&[4; 32]), &[]).expect_err("other");
+    assert_eq!(error, VaultError::WrongSecret);
+    let error = vault
+        .keys
+        .change(&next)
+        .remove(PASSPHRASE_ID)
+        .remove(KEY_ID)
+        .finish()
+        .expect_err("last slot");
+    assert!(matches!(error, VaultError::Invalid(_)));
+    // The server's other rules, so a client never sends a change the server refuses.
+    let again = next.slots[1].clone();
+    for (name, changes) in [
+        ("empty", vault.keys.change(&next)),
+        (
+            "same id twice",
+            vault
+                .keys
+                .change(&next)
+                .remove(KEY_ID)
+                .insert(again.clone()),
+        ),
+        ("second passphrase", {
+            let mut second = next.slots[0].clone();
+            second.id = RECOVERY_ID.to_owned();
+            vault.keys.change(&next).insert(second)
+        }),
+        ("same credential", {
+            let mut copy = again.clone();
+            copy.id = RECOVERY_ID.to_owned();
+            vault.keys.change(&next).insert(copy)
+        }),
+        ("other kind", {
+            let mut changed = again.clone();
+            changed.kind = SlotKind::RecoveryKey;
+            vault.keys.change(&next).replace(changed)
+        }),
+    ] {
+        assert!(changes.finish().is_err(), "{name}");
+    }
+    // A change of a header the server altered is refused before anything is signed.
+    let mut altered = next.clone();
+    altered.slots.remove(0);
+    let error = vault
+        .keys
+        .change(&altered)
+        .remove(KEY_ID)
+        .finish()
+        .expect_err("altered");
+    assert_eq!(error, VaultError::Seal);
+    // Relabels are trimmed before sealing, as the server stores them.
+    let mut relabeled = next.slots[1].clone();
+    relabeled.label = "  Red key  ".to_owned();
+    let (_, after) = vault
+        .keys
+        .change(&next)
+        .replace(relabeled)
+        .finish()
+        .expect("relabel");
+    assert_eq!(after.slots[1].label, "Red key");
+    vault
+        .keys
+        .check(&after)
+        .expect("seal over the trimmed label");
+    let body = serde_json::to_value(&change).expect("json");
+    assert_eq!(body["remove"], json!([RECOVERY_ID]));
+    assert_eq!(body["add"][0]["kind"], "security_key");
+    assert!(body["add"][0]["prfSalt"].is_string());
+}
+
+#[test]
+fn rotation_moves_to_a_new_key() {
+    let vault = vault();
+    let mut random = stream(90);
+    let fresh = Keys::generate(&mut random);
+    let slot = fresh
+        .recovery(&mut random, RECOVERY_ID, "", &vault.recovery)
+        .expect("slot");
+    let rotation = fresh
+        .rotate(&vault.keys, &vault.header, vec![slot.clone()])
+        .expect("rotation");
+    assert_eq!(
+        rotation.proof,
+        vault.keys.proof(),
+        "proven with the old key"
+    );
+    let header = Header {
+        kid: rotation.kid.clone(),
+        epoch: 2,
+        verifier: rotation.verifier.clone(),
+        seal: rotation.seal.clone(),
+        slots: rotation.slots.clone(),
+    };
+    let opened = unlock(
+        &header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&vault.recovery),
+        &[],
+    )
+    .expect("new");
+    assert_eq!(opened.key(), fresh.key());
+    assert!(
+        vault
+            .keys
+            .rotate(&vault.keys, &vault.header, vec![slot])
+            .is_err(),
+        "same key id"
+    );
+}
+
+/// A legacy scheme as an application registers it: the key wrapped under the raw recovery key
+/// with associated data of its own.
+struct Older;
+
+impl Legacy for Older {
+    fn scheme(&self) -> &str {
+        "my-app/keyring/v1"
+    }
+
+    fn open(&self, kid: &Kid, slot: &Slot, secret: &Secret<'_>) -> Result<DataKey, VaultError> {
+        let Secret::RecoveryKey(key) = secret else {
+            return Err(VaultError::WrongSecret);
+        };
+        let (nonce, sealed) = slot.parts()?;
+        let aad = crate::frame::frame("my-app/wrap/recovery/v1", &[kid.to_string().as_bytes()]);
+        let plain = DataKey::new(*key.bytes())
+            .open(&nonce, &sealed, &aad)
+            .map_err(|_| VaultError::WrongSecret)?;
+        let bytes: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| VaultError::WrongSecret)?;
+        Ok(DataKey::new(bytes))
+    }
+}
+
+#[test]
+fn legacy_schemes_open_through_their_handler() {
+    let mut random = stream(7);
+    let keys = keys();
+    let recovery = RecoveryKey::new([5; 32]);
+    let aad = crate::frame::frame(
+        "my-app/wrap/recovery/v1",
+        &[keys.kid().to_string().as_bytes()],
+    );
+    let (nonce, sealed) =
+        DataKey::new(*recovery.bytes()).seal(&mut random, keys.key().bytes(), &aad);
+    let slot = Slot {
+        id: RECOVERY_ID.to_owned(),
+        kind: SlotKind::RecoveryKey,
+        scheme: "my-app/keyring/v1".to_owned(),
+        label: String::new(),
+        wrap: format!("{}.{}", encode(&nonce), encode(&sealed)),
+        kdf: None,
+        prf_salt: None,
+        credential_id: None,
+    };
+    let header = keys.create(vec![slot]).expect("request").header();
+    let error = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), &[])
+        .expect_err("unregistered");
+    assert_eq!(
+        error,
+        VaultError::UnknownScheme("my-app/keyring/v1".to_owned())
+    );
+    let opened = unlock(
+        &header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&recovery),
+        &[&Older],
+    )
+    .expect("registered");
+    assert_eq!(opened.key(), keys.key());
+}
+
+#[test]
+fn recovery_keys_read_back_leniently() {
+    let key = RecoveryKey::generate(&mut stream(11));
+    let text = key.format();
+    assert_eq!(text.split('-').count(), 11);
+    assert_eq!(RecoveryKey::parse(&text).expect("as written"), key);
+    let sloppy = text
+        .to_lowercase()
+        .replace('-', " ")
+        .replace('1', "l")
+        .replace('0', "o");
+    assert_eq!(RecoveryKey::parse(&sloppy).expect("lenient"), key);
+    let mut typo: Vec<char> = text.chars().collect();
+    typo[3] = if typo[3] == 'A' { 'B' } else { 'A' };
+    let typo: String = typo.into_iter().collect();
+    assert_eq!(RecoveryKey::parse(&typo), Err(VaultError::RecoveryTypo));
+    assert_eq!(RecoveryKey::parse("ABCDE"), Err(VaultError::RecoveryTypo));
+    assert_eq!(format!("{key:?}"), "RecoveryKey(..)");
+}
+
+#[test]
+fn passphrases_and_parameters_are_bounded() {
+    let mut random = stream(1);
+    let keys = keys();
+    let error = keys
+        .passphrase(&mut random, PASSPHRASE_ID, "", "short")
+        .expect_err("weak");
+    assert_eq!(error, VaultError::WeakPassphrase(12));
+    let mut huge = cheap();
+    huge.m = 1 << 30;
+    assert!(huge.derive(PASSPHRASE).is_err(), "too much memory");
+    let mut slow = cheap();
+    slow.t = 1000;
+    assert!(slow.check().is_err());
+    let mut other = cheap();
+    other.alg = "scrypt".to_owned();
+    assert!(other.check().is_err());
+    let defaults = KdfParams::generate(&mut random);
+    assert_eq!((defaults.m, defaults.t, defaults.p), (65536, 10, 1));
+}
+
+#[test]
+fn slot_ids_and_labels_follow_the_server_rules() {
+    let id = new_id(&mut stream(0));
+    assert_eq!(id, "00010203-0405-4607-8809-0a0b0c0d0e0f");
+    let keys = keys();
+    let recovery = RecoveryKey::new([5; 32]);
+    assert!(
+        keys.recovery(&mut stream(1), "NOT-A-UUID", "", &recovery)
+            .is_err()
+    );
+    assert!(
+        keys.recovery(&mut stream(1), RECOVERY_ID, &"x".repeat(65), &recovery)
+            .is_err()
+    );
+}
+
+#[test]
+fn application_data_is_bound_to_its_label_and_fields() {
+    let keys = keys();
+    let mut random = stream(3);
+    let (nonce, sealed) =
+        keys.encrypt(&mut random, "my-app/record/v1", &[b"widgets", b"42"], b"{}");
+    let plain = keys
+        .decrypt("my-app/record/v1", &[b"widgets", b"42"], &nonce, &sealed)
+        .expect("opens");
+    assert_eq!(plain.as_slice(), b"{}");
+    for (label, fields) in [
+        (
+            "my-app/record/v1",
+            [b"widgets".as_slice(), b"43".as_slice()],
+        ),
+        ("my-app/other/v1", [b"widgets".as_slice(), b"42".as_slice()]),
+    ] {
+        assert_eq!(
+            keys.decrypt(label, &fields, &nonce, &sealed),
+            Err(VaultError::Damaged)
+        );
+    }
+}
+
+#[test]
+fn keys_export_and_import() {
+    let keys = keys();
+    let text = keys.export();
+    let back = Keys::import(&text).expect("import");
+    assert_eq!(back.key(), keys.key());
+    assert_eq!(back.kid(), keys.kid());
+    assert!(!format!("{keys:?}").contains(&encode(keys.key().bytes())));
+    assert!(Keys::import("nope").is_err());
+}
+
+#[test]
+fn headers_read_the_server_response() {
+    let vault = vault();
+    let mut body = serde_json::to_value(&vault.header).expect("json");
+    body["createdAt"] = json!("2026-12-06T00:00:00Z");
+    body["slots"][0]["lastUsedAt"] = json!("2026-12-06T00:00:00Z");
+    let header: Header = serde_json::from_value(body).expect("response");
+    vault.keys.check(&header).expect("same header");
+}
+
+/// The test vectors: fixed inputs and every format they produce. Other implementations (the
+/// TypeScript package, applications) check against `vectors.json`. Run with
+/// `RSAUTH_VAULT_VECTORS=write` to write the file after a deliberate format change.
+#[test]
+fn matches_the_test_vectors() {
+    let vault = vault();
+    let mut random = stream(200);
+    let (nonce, sealed) = vault.keys.encrypt(
+        &mut random,
+        "my-app/record/v1",
+        &[b"widgets", b"42"],
+        b"{\"name\":\"a\"}",
+    );
+    let actual = json!({
+        "comment": "rsauth-vault test vectors (ADR-007). Random bytes come from a counter stream; the passphrase slot uses m=19456, t=1, p=1.",
+        "dataKey": encode(vault.keys.key().bytes()),
+        "kid": vault.keys.kid().to_string(),
+        "passphrase": PASSPHRASE,
+        "recoveryKey": vault.recovery.format(),
+        "proof": vault.keys.proof(),
+        "verifier": vault.keys.verifier(),
+        "header": serde_json::to_value(&vault.header).expect("json"),
+        "envelope": {
+            "label": "my-app/record/v1",
+            "fields": ["widgets", "42"],
+            "plaintext": "{\"name\":\"a\"}",
+            "nonce": encode(&nonce),
+            "ciphertext": encode(&sealed),
+        },
+    });
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vectors.json");
+    if std::env::var("RSAUTH_VAULT_VECTORS").as_deref() == Ok("write") {
+        let text = serde_json::to_string_pretty(&actual).expect("json") + "\n";
+        std::fs::write(path, text).expect("written");
+    }
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("vectors.json")).expect("json");
+    assert_eq!(actual, expected);
+    // The vectors open as documented.
+    let header: Header = serde_json::from_value(expected["header"].clone()).expect("header");
+    let recovery =
+        RecoveryKey::parse(expected["recoveryKey"].as_str().expect("text")).expect("key");
+    let opened = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), &[]).expect("open");
+    assert_eq!(encode(opened.key().bytes()), expected["dataKey"]);
+}

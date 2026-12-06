@@ -19,6 +19,7 @@ mod microsoft;
 mod oidc;
 mod password;
 mod sessions;
+mod vault;
 
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -61,6 +62,9 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Email sign-in: `POST /auth/email/start` and `POST /auth/email/verify` (public, rate
 ///   limited), `POST /auth/email/change` and `POST /auth/email/confirm` (signed in), and
 ///   `POST /auth/email/setup` (signed in, pending accounts too, rate limited).
+/// - The vault, while `AUTH_VAULT` is on (signed in): `GET`, `POST`, and `PATCH /auth/vault`,
+///   `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and
+///   `POST /auth/vault/slots/{id}/used`.
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -100,6 +104,9 @@ where
     if oidc {
         public = public.routes(routes!(oidc::session));
     }
+    if state.auth().vault().is_some() {
+        signed_in = signed_in.merge(vault_routes());
+    }
     if email {
         let (start, account) = email_routes();
         public = public.merge(start);
@@ -124,6 +131,15 @@ fn email_routes() -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
         .routes(routes!(email::change))
         .routes(routes!(email::confirm));
     (public, signed_in)
+}
+
+/// The routes of the end-to-end encryption vault, all signed in.
+fn vault_routes() -> OpenApiRouter<AuthState> {
+    OpenApiRouter::default()
+        .routes(routes!(vault::get, vault::create, vault::change))
+        .routes(routes!(vault::rotate))
+        .routes(routes!(vault::disable))
+        .routes(routes!(vault::used))
 }
 
 /// The first-run setup routes of the enabled methods without a password (Microsoft, OpenID

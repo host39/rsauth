@@ -10,7 +10,8 @@
 //! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`, [`EmailService`] at `auth.email()`),
 //! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
 //! `auth.sessions()`), and [`AdminService`]
-//! (`auth.admin()`) hold every operation, and
+//! (`auth.admin()`) hold every operation, along with the end-to-end encryption vault
+//! ([`VaultService`] at `auth.vault()`, while `AUTH_VAULT` is on), and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
 //! adapter (routes, guard layer, extractors), the Microsoft verifier, and the OpenID Connect
@@ -85,6 +86,9 @@
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
+//! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
+//!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
+//!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
 //!
 //! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
 //! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
@@ -105,6 +109,12 @@ pub use rsauth_core::{
     OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
     Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+};
+/// The end-to-end encryption vault (ADR-007): [`VaultService`] at `auth.vault()` while
+/// `AUTH_VAULT` is on, its inputs, and what it returns.
+pub use rsauth_core::{
+    KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange, VaultService,
+    VaultStatus,
 };
 
 #[cfg(feature = "axum")]
@@ -131,6 +141,10 @@ pub mod contracts {
         SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
         UpdateUserRequest, UserResponse, UserRole,
     };
+    pub use rsauth_contracts::{
+        ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
+        VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+    };
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes
@@ -143,8 +157,12 @@ pub mod ports {
         Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
         UserRepository,
     };
+    pub use rsauth_core::{
+        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, Salt, Scheme, Seal, SlotId,
+        VaultRepository, Verifier, Wrap,
+    };
     #[cfg(feature = "crypto")]
-    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens};
+    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens, ShaDigest};
 }
 
 /// In-memory fakes of every port, for tests without Postgres:
@@ -172,6 +190,17 @@ pub mod microsoft {
 #[cfg(feature = "oidc")]
 pub mod oidc {
     pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
+}
+
+/// The client side of the end-to-end encryption vault (ADR-007), for applications' clients
+/// (native, Tauri, WebAssembly): see `docs/integration.md`, "Encrypting Application Data".
+#[cfg(feature = "vault")]
+pub mod vault {
+    pub use rsauth_vault::{
+        Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, Legacy, NewVault, Random,
+        RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, encoding, frame, new_id,
+        new_prf_salt, unlock,
+    };
 }
 
 #[cfg(test)]

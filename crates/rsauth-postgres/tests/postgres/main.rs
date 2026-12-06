@@ -13,3 +13,4 @@ mod services;
 mod sessions;
 mod support;
 mod users;
+mod vaults;

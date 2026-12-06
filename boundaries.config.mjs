@@ -16,6 +16,7 @@ const LIBRARY_CRATES = [
   "rsauth-microsoft",
   "rsauth-oidc",
   "rsauth-postgres",
+  "rsauth-vault",
 ];
 
 /** The adapters that fetch an identity provider's signing keys, the only outbound requests. */
@@ -54,6 +55,32 @@ export default {
         "ts-rs",
         "utoipa",
         "utoipa-axum",
+      ],
+    },
+    {
+      name: "vault-is-pure",
+      severity: "error",
+      comment:
+        "rsauth-vault is the client side of the vault: pure cryptography for native and WebAssembly clients, no HTTP, database, OpenAPI, or other rsauth crates",
+      from: "rsauth-vault",
+      to: [
+        "rsauth",
+        "rsauth-axum",
+        "rsauth-contracts",
+        "rsauth-core",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-oidc",
+        "rsauth-postgres",
+        "axum",
+        "http",
+        "hyper",
+        "reqwest",
+        "ring",
+        "rustls",
+        "sqlx",
+        "tokio",
+        "utoipa",
       ],
     },
     {

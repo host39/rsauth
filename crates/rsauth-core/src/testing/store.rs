@@ -13,12 +13,16 @@ use chrono::{DateTime, Utc};
 use crate::entities::{
     Attempt, Challenge, ChallengeKey, IdentityKey, Lockout, NewPassword, NewUser,
     PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
+    Vault, VaultStatus,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
     EmailRepository, IdentityRepository, ReplayRepository, SessionRepository, UserRepository,
+    VaultRepository,
 };
-use crate::values::{ChallengeId, Email, Page, Role, SessionId, TokenHash, UserId, Username};
+use crate::values::{
+    ChallengeId, Email, Page, Role, SessionId, SlotId, TokenHash, UserId, Username,
+};
 
 #[derive(Debug, Default)]
 struct State {
@@ -33,6 +37,8 @@ struct State {
     challenges: HashMap<ChallengeId, Challenge>,
     /// Exchanged OpenID Connect ID tokens, by hash, with the end of their record.
     replays: HashMap<TokenHash, DateTime<Utc>>,
+    /// End-to-end encryption vaults, by account.
+    vaults: HashMap<UserId, Vault>,
 }
 
 impl State {
@@ -258,6 +264,7 @@ impl UserRepository for MemoryStore {
         state.credentials.remove(&id);
         state.sessions.retain(|_, session| session.user_id != id);
         state.identities.retain(|_, user| *user != id);
+        state.vaults.remove(&id);
         Ok(true)
     }
 
@@ -651,6 +658,68 @@ impl ReplayRepository for MemoryStore {
         let count = state.replays.len();
         state.replays.retain(|_, until| *until >= before);
         Ok((count - state.replays.len()) as u64)
+    }
+}
+
+#[async_trait]
+impl VaultRepository for MemoryStore {
+    async fn find(&self, user: UserId) -> AuthResult<Option<Vault>> {
+        Ok(self.open()?.vaults.get(&user).cloned())
+    }
+
+    async fn status(&self, user: UserId) -> AuthResult<Option<VaultStatus>> {
+        Ok(self.open()?.vaults.get(&user).map(Vault::status))
+    }
+
+    async fn insert(&self, vault: &Vault) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        state.user(vault.user_id)?;
+        if state.vaults.contains_key(&vault.user_id) {
+            return Ok(false);
+        }
+        state.vaults.insert(vault.user_id, vault.clone());
+        Ok(true)
+    }
+
+    async fn save(&self, vault: &Vault, epoch: i64) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.vaults.get_mut(&vault.user_id) {
+            Some(stored) if stored.epoch == epoch => {
+                *stored = vault.clone();
+                stored.slots.sort_by_key(|slot| slot.id);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn delete(&self, user: UserId, epoch: i64) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        if state
+            .vaults
+            .get(&user)
+            .is_some_and(|stored| stored.epoch == epoch)
+        {
+            state.vaults.remove(&user);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        let found = state
+            .vaults
+            .get_mut(&user)
+            .and_then(|vault| vault.slots.iter_mut().find(|stored| stored.id == slot));
+        match found {
+            Some(stored) => {
+                stored.last_used_at = Some(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 

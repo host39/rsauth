@@ -18,6 +18,7 @@ use crate::services::oidc::OidcService;
 use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::vault::VaultService;
 use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
 
 pub struct AuthService {
@@ -29,6 +30,7 @@ pub struct AuthService {
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
+    vault: Option<Arc<VaultService>>,
 }
 
 impl AuthService {
@@ -36,7 +38,8 @@ impl AuthService {
     /// those: password sign-in computes its dummy hash here, Microsoft sign-in needs
     /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`],
     /// [`Ports::identities`], and [`Ports::replays`], and email sign-in [`Ports::emails`],
-    /// [`Ports::mailer`], and [`Ports::keyed`].
+    /// [`Ports::mailer`], and [`Ports::keyed`]. The vault (`AUTH_VAULT`) needs [`Ports::vaults`] and
+    /// [`Ports::digest`].
     /// Sessions are served while password, OpenID Connect, or email sign-in is enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
@@ -71,6 +74,11 @@ impl AuthService {
             )?)),
             _ => None,
         };
+        let vault = if config.vault() {
+            Some(Arc::new(VaultService::new(&ports, &config)?))
+        } else {
+            None
+        };
         let password = match &sessions {
             Some(sessions) if config.enabled(AuthMethod::Password) => {
                 let service =
@@ -89,6 +97,7 @@ impl AuthService {
             microsoft,
             oidc,
             email,
+            vault,
         })
     }
 
@@ -114,6 +123,11 @@ impl AuthService {
     /// Email sign-in (a code and a link mailed to the address), while `email` is enabled.
     pub fn email(&self) -> Option<&Arc<EmailService>> {
         self.email.as_ref()
+    }
+
+    /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
+    pub fn vault(&self) -> Option<&Arc<VaultService>> {
+        self.vault.as_ref()
     }
 
     /// The sessions of password, OpenID Connect, and email sign-in (verification, the caller's list,

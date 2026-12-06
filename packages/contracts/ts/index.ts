@@ -15,7 +15,10 @@
 
 import { z } from "zod";
 import type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
+import type { ChangeVaultRequest } from "#generated/ChangeVaultRequest";
 import type { CreateUserRequest } from "#generated/CreateUserRequest";
+import type { CreateVaultRequest } from "#generated/CreateVaultRequest";
+import type { DisableVaultRequest } from "#generated/DisableVaultRequest";
 import type { EmailConfirmRequest } from "#generated/EmailConfirmRequest";
 import type { EmailSetupRequest } from "#generated/EmailSetupRequest";
 import type { EmailStartRequest } from "#generated/EmailStartRequest";
@@ -29,6 +32,7 @@ import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
 import type { RegisterRequest } from "#generated/RegisterRequest";
+import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 import type { SignInMethod } from "#generated/SignInMethod";
@@ -37,10 +41,18 @@ import type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 import type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 import type { UserResponse } from "#generated/UserResponse";
 import type { UserRole } from "#generated/UserRole";
+import type { VaultKdf } from "#generated/VaultKdf";
+import type { VaultResponse } from "#generated/VaultResponse";
+import type { VaultSlotKind } from "#generated/VaultSlotKind";
+import type { VaultSlotRequest } from "#generated/VaultSlotRequest";
+import type { VaultSlotResponse } from "#generated/VaultSlotResponse";
 
 export type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
+export type { ChangeVaultRequest } from "#generated/ChangeVaultRequest";
 export type { CreateUserRequest } from "#generated/CreateUserRequest";
+export type { CreateVaultRequest } from "#generated/CreateVaultRequest";
 export type { DetailsResponse } from "#generated/DetailsResponse";
+export type { DisableVaultRequest } from "#generated/DisableVaultRequest";
 export type { EmailConfirmRequest } from "#generated/EmailConfirmRequest";
 export type { EmailSetupRequest } from "#generated/EmailSetupRequest";
 export type { EmailStartRequest } from "#generated/EmailStartRequest";
@@ -55,6 +67,7 @@ export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
 export type { RegisterRequest } from "#generated/RegisterRequest";
+export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 export type { SignInMethod } from "#generated/SignInMethod";
@@ -63,6 +76,11 @@ export type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 export type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 export type { UserResponse } from "#generated/UserResponse";
 export type { UserRole } from "#generated/UserRole";
+export type { VaultKdf } from "#generated/VaultKdf";
+export type { VaultResponse } from "#generated/VaultResponse";
+export type { VaultSlotKind } from "#generated/VaultSlotKind";
+export type { VaultSlotRequest } from "#generated/VaultSlotRequest";
+export type { VaultSlotResponse } from "#generated/VaultSlotResponse";
 
 /** Request header whose value error bodies echo as `requestId`. */
 export const REQUEST_ID_HEADER = "X-Request-Id";
@@ -93,6 +111,10 @@ export const authRoutes = {
   emailChange: "/auth/email/change",
   emailConfirm: "/auth/email/confirm",
   emailSetup: "/auth/email/setup",
+  vault: "/auth/vault",
+  rotateVault: "/auth/vault/rotate",
+  disableVault: "/auth/vault/disable",
+  vaultSlotUsed: (id: string) => `/auth/vault/slots/${encodeURIComponent(id)}/used`,
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -114,6 +136,11 @@ export const AUTH_ERROR_CODES = [
   "INVALID_CODE",
   "EMAIL_TAKEN",
   "REAUTH_REQUIRED",
+  "VAULT_EXISTS",
+  "VAULT_MISSING",
+  "VAULT_CONFLICT",
+  "PROOF_INVALID",
+  "LAST_SLOT",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -391,6 +418,102 @@ export const updateUserRequestSchema = z.object({
   password: newPassword.optional(),
 }) satisfies z.ZodType<UpdateUserRequest>;
 
+/** Every kind of vault slot. */
+export const VAULT_SLOT_KINDS = [
+  "passphrase",
+  "recovery_key",
+  "security_key",
+] as const satisfies readonly VaultSlotKind[];
+
+/** base64url without padding. */
+const base64url = z.string().regex(/^[A-Za-z0-9_-]*$/, "Must be base64url without padding.");
+
+export const vaultSlotKindSchema = z.enum(VAULT_SLOT_KINDS) satisfies z.ZodType<VaultSlotKind>;
+
+export const vaultKdfSchema = z.object({
+  alg: z.literal("argon2id"),
+  m: z.number().int().min(19456).max(131072),
+  t: z.number().int().min(1).max(16),
+  p: z.number().int().min(1).max(4),
+  salt: base64url,
+}) satisfies z.ZodType<VaultKdf>;
+
+/** A slot as the client sends it. Unknown fields fail, as on the server. */
+export const vaultSlotRequestSchema = z.strictObject({
+  id: z.uuid(),
+  kind: vaultSlotKindSchema,
+  scheme: z.string().regex(/^[a-z0-9._/-]{1,64}$/),
+  label: z
+    .string()
+    .max(64)
+    .refine((value) => value.trim() === value, "Must not start or end with whitespace.")
+    .optional(),
+  wrap: z.string().regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
+  kdf: vaultKdfSchema.optional(),
+  prfSalt: base64url.optional(),
+  credentialId: base64url.optional(),
+}) satisfies z.ZodType<VaultSlotRequest>;
+
+export const vaultSlotResponseSchema = z.object({
+  id: z.uuid(),
+  kind: vaultSlotKindSchema,
+  scheme: z.string(),
+  label: z.string(),
+  wrap: z.string(),
+  kdf: z
+    .object({ alg: z.string(), m: z.number(), t: z.number(), p: z.number(), salt: z.string() })
+    .optional(),
+  prfSalt: z.string().optional(),
+  credentialId: z.string().optional(),
+  lastUsedAt: timestamp.optional(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+}) satisfies z.ZodType<VaultSlotResponse>;
+
+export const vaultResponseSchema = z.object({
+  kid: z.string(),
+  epoch: z.number().int(),
+  verifier: z.string(),
+  seal: z.string(),
+  slots: z.array(vaultSlotResponseSchema),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+}) satisfies z.ZodType<VaultResponse>;
+
+/** `POST /auth/vault` */
+export const createVaultRequestSchema = z.strictObject({
+  kid: base64url,
+  verifier: base64url,
+  seal: base64url,
+  slots: z.array(vaultSlotRequestSchema).min(1).max(24),
+}) satisfies z.ZodType<CreateVaultRequest>;
+
+/** `PATCH /auth/vault` */
+export const changeVaultRequestSchema = z.strictObject({
+  epoch: z.number().int().min(1),
+  proof: base64url,
+  seal: base64url,
+  add: z.array(vaultSlotRequestSchema).optional(),
+  replace: z.array(vaultSlotRequestSchema).optional(),
+  remove: z.array(z.uuid()).optional(),
+}) satisfies z.ZodType<ChangeVaultRequest>;
+
+/** `POST /auth/vault/rotate` */
+export const rotateVaultRequestSchema = z.strictObject({
+  epoch: z.number().int().min(1),
+  proof: base64url,
+  kid: base64url,
+  verifier: base64url,
+  seal: base64url,
+  slots: z.array(vaultSlotRequestSchema).min(1).max(24),
+}) satisfies z.ZodType<RotateVaultRequest>;
+
+/** `POST /auth/vault/disable` */
+export const disableVaultRequestSchema = z.strictObject({
+  epoch: z.number().int().min(1),
+  proof: base64url,
+}) satisfies z.ZodType<DisableVaultRequest>;
+
 /** `GET /auth/setup` */
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
 /** `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, and `POST /auth/email/verify` */
@@ -407,3 +530,5 @@ export const emailStartBodySchema = detailsResponseSchema(emailStartResponseSche
 export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
 /** `GET /admin/users` */
 export const userListBodySchema = listResponseSchema(userResponseSchema);
+/** `GET`, `POST`, and `PATCH /auth/vault`, and `POST /auth/vault/rotate` */
+export const vaultBodySchema = detailsResponseSchema(vaultResponseSchema);

@@ -6,7 +6,8 @@
 //! and OpenID Connect sign-in issue. `AuthService` holds the enabled ones and serves what they
 //! share (token dispatch, setup status, the caller's account, approval); `AdminService` administers accounts with the last-administrator guard;
 //! `LoginGuard` is the account lockout and per-IP failure limit of password sign-in; and
-//! `RateLimiter` limits the public routes.
+//! `RateLimiter` limits the public routes. `VaultService` keeps end-to-end encryption keys while
+//! `AUTH_VAULT` is on.
 
 mod admin;
 mod auth;
@@ -22,6 +23,7 @@ mod password;
 mod sessions;
 mod setup;
 mod shared;
+mod vault;
 
 pub use crate::services::admin::AdminService;
 pub use crate::services::auth::AuthService;
@@ -35,3 +37,6 @@ pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
 pub use crate::services::password::PasswordService;
 pub use crate::services::sessions::SessionService;
+pub use crate::services::vault::{
+    KdfInput, NewVault, Rotation, SlotInput, VaultChange, VaultService,
+};

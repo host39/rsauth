@@ -7,7 +7,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!**/ts/generated", "!**/target"]
+    "includes": ["**", "!**/ts/generated", "!**/target", "!crates/rsauth-vault/vectors.json"]
   },
   "formatter": {
     "enabled": true,

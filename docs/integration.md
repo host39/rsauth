@@ -36,6 +36,7 @@ Each member enables only the features it needs. The default is `postgres` alone:
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
 | `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
 | `crypto` | `rsauth::ports::{Argon2Hasher, HmacHasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
+| `vault` (opt-in) | `rsauth::vault`, the client side of the end-to-end encryption vault; pure Rust, builds for `wasm32-unknown-unknown` with `default-features = false` | a client crate (native, Tauri, WebAssembly) |
 | `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
 | `ts` | `ts_rs::TS` on `rsauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
 
@@ -121,7 +122,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_LOCKOUT_MAX_MINUTES` | `1440` | Longest lockout (at least the first) |
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
-| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for sensitive changes (an email address change, `REAUTH_REQUIRED` otherwise), 1 to 1440 |
+| `AUTH_VAULT` | `false` | Turns on the end-to-end encryption key vault: `auth.vault()`, the `/auth/vault` routes, and storage access ([Encrypting Application Data](#14-encrypting-application-data)) |
+| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for sensitive changes (an email address change or creating a vault, `REAUTH_REQUIRED` otherwise), 1 to 1440 |
 
 - The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`, and the `AUTH_OIDC_*` variables of [OpenID Connect sign-in](#12-openid-connect-sign-in) only while `oidc` is.
 - While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft or OpenID Connect setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
@@ -952,7 +954,148 @@ let signed_in = email.verify_code(&address, &code, &client).await?; // or verify
 
 With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.ports()` wires it, `fakes.mailer.last("jane@example.com")` returns the last mail to an address (with its `code()` and `link()`), and `FakeMailer::token(&mail)` reads the token out of the link. Against a real database, pass it to `RsAuth::builder().pool(pool).mailer(...)`.
 
-## 14. Upgrade
+## 14. Encrypting Application Data
+
+With `AUTH_VAULT=true`, RsAuth stores a per-account key vault so the application's clients can encrypt records before upload and the server keeps only ciphertext it cannot read. RsAuth stores keys, never records: the application keeps its encrypted records in its own tables (here `widgets`, referencing `auth.users (id)`) and asks RsAuth which key is current. The design, byte formats, and limits are in [ADR-007](./adr/007-e2ee-vault.md).
+
+### Turn It On
+
+1. Set `AUTH_VAULT=true` on every instance (default `false`: no service, no routes, no table access). The migration `20261208120000_create_vaults` runs with the rest of `rsauth::migrate`, whether or not the vault is on.
+2. With the default `postgres` feature nothing else is needed: `RsAuth::builder().pool(pool)` wires the vault storage and the SHA-256 digest. With custom ports, set `Ports::vaults` and `Ports::digest`, or `build()` fails with `BuildError::VaultUnavailable`.
+3. With the `axum` feature, `auth.router()` mounts the vault routes (relative to the mount point, behind the auth guard): `GET`, `POST`, and `PATCH /auth/vault`, `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and `POST /auth/vault/slots/{id}/used`. Without axum, call `auth.vault()` (an `Option<&Arc<VaultService>>`, `None` while the vault is off): `get`, `create`, `change`, `rotate`, `disable`, `used`, and `status`.
+4. In clients, depend on the facade with the `vault` feature:
+
+```toml
+# crates/client/Cargo.toml: a native, Tauri, or WebAssembly client. No HTTP, database, or async crates.
+rsauth = { workspace = true, default-features = false, features = ["vault"] }
+getrandom = "0.4.3" # or any source of secure randomness
+```
+
+Creating a vault needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED` otherwise; Microsoft callers, whose sign-in time RsAuth does not know, cannot create one). Every later write needs the proof of key possession, so a stolen session token cannot remove slots, add its own, rotate, or turn encryption off. A slot unlocked by the sign-in password is not offered: people pick an encryption passphrase (at least 12 characters), a recovery key, or a security key.
+
+### Create a Vault
+
+`rsauth::vault` does everything on the client. Randomness is passed in as a closure or any `Random`; the library does no IO. Slot ids are UUIDs that the client chooses with `new_id`, so it can seal the header before sending it.
+
+```rust
+use rsauth::vault::{Keys, NewVault, RecoveryKey, new_id};
+
+let mut random = |bytes: &mut [u8]| getrandom::fill(bytes).expect("secure randomness");
+
+// A new data key (32 bytes) and key id (16 bytes), made on this device.
+let keys = Keys::generate(&mut random);
+
+// One slot per secret. Labels are sent trimmed (the server refuses surrounding whitespace).
+let recovery = RecoveryKey::generate(&mut random);
+let id = new_id(&mut random);
+let passphrase_slot = keys.passphrase(&mut random, &id, "Passphrase", &passphrase)?;
+let id = new_id(&mut random);
+let recovery_slot = keys.recovery(&mut random, &id, "Recovery key", &recovery)?;
+
+// Show `recovery.format()` once, and ask the person to store it. It cannot be shown again.
+// The body of POST /auth/vault (JSON, camelCase), sealed for epoch 1:
+let request: NewVault = keys.create(vec![passphrase_slot, recovery_slot])?;
+let body = serde_json::to_string(&request)?;
+
+// Keep the keys on this device if it should stay unlocked: `kid.key` in base64url, for the secret store.
+let exported = keys.export(); // Keys::import(&text) reads it back
+```
+
+A passphrase slot uses Argon2id with the library's defaults (64 MiB, 10 passes, one lane, about a second in a laptop browser) and a fresh salt. Encourage at least two slots of different kinds: losing every secret makes the data unreadable for everyone, and RsAuth cannot recover it. Security keys add a slot with the credential's WebAuthn PRF output: `keys.security_key(&mut random, &id, "Blue key", &credential_id, &prf_salt, &output)`, with `prf_salt` from `rsauth::vault::new_prf_salt`.
+
+### Unlock It
+
+```rust
+use rsauth::vault::{Header, RecoveryKey, Secret, SlotKind, unlock};
+
+#[derive(serde::Deserialize)]
+struct Envelope {
+    data: Header, // GET /auth/vault answers { "data": { kid, epoch, verifier, seal, slots, ... } }
+}
+let header = serde_json::from_str::<Envelope>(&response_text)?.data;
+
+// Pick the slot the person chose (or the only one of its kind), then open it.
+let slot = header.slots.iter().find(|slot| slot.kind == SlotKind::Passphrase).ok_or("no passphrase slot")?;
+let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), &[])?;
+
+// With a recovery key (`RecoveryKey::parse` reports a typo before any decryption):
+//   let key = RecoveryKey::parse(&typed)?;
+//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), &[])?;
+
+// Refuse a server that serves an older, genuinely sealed copy. `seen` is the highest epoch this
+// device stored for the account; store `header.epoch` after each successful check.
+keys.current(&header, seen)?; // VaultError::Rollback when header.epoch < seen
+```
+
+`unlock` checks the seal with the key it opened, so a vault whose slots the server changed, dropped, or relabeled never unlocks (`VaultError::Seal`). The seal cannot tell an old copy from the current one: the server cannot be trusted with epochs, so each client must remember the highest epoch it has seen. A device with no memory (new, or wiped) cannot detect a rollback. Afterwards, `POST /auth/vault/slots/{id}/used` records that the slot was used, so a settings page can show stale keys; it needs no proof.
+
+### Add, Replace, or Remove a Slot
+
+```rust
+let recovery = RecoveryKey::generate(&mut random);
+let id = new_id(&mut random);
+let spare = keys.recovery(&mut random, &id, "Spare recovery key", &recovery)?;
+
+// `change` checks the header first. `finish` returns the PATCH body and the header the server
+// will store when it accepts it.
+let (change, next) = keys.change(&header).insert(spare).remove(old_slot_id).finish()?;
+let body = serde_json::to_string(&change)?;
+// After 200, remember `next.epoch`. On 409 VAULT_CONFLICT (another device changed it), read the vault again.
+```
+
+`Changes::replace` rewraps or relabels a slot (a slot keeps its kind), and the whole change is atomic under one new seal. The last slot cannot be removed (`422 LAST_SLOT`). Removing a slot does not revoke a copy of its wrap that someone already holds: with the old secret, that copy still opens the same data key. To revoke, rotate.
+
+### Rotate the Key
+
+Rotation makes a new data key and key id, and wraps it into a full new slot set, with the old proof:
+
+```rust
+let fresh = Keys::generate(&mut random);
+let id = new_id(&mut random);
+let slot = fresh.passphrase(&mut random, &id, "Passphrase", &passphrase)?;
+let rotation = fresh.rotate(&keys, &header, vec![slot])?; // body of POST /auth/vault/rotate
+```
+
+Then the application re-encrypts its records under `fresh` and drops the old key. To turn encryption off, `keys.disable(&header)?` builds the body of `POST /auth/vault/disable`; usually the client rewrites its records in plaintext first.
+
+### Encrypt Records
+
+`Keys::encrypt` seals a record with XChaCha20-Poly1305 under the data key. The associated data is a label of the application's choosing framed with fields, so a ciphertext never opens under another label, key, or record:
+
+```rust
+use rsauth::vault::encoding::encode;
+
+let fields: [&[u8]; 2] = [keys.kid().bytes().as_slice(), widget_id.as_bytes()];
+let (nonce, sealed) = keys.encrypt(&mut random, "my-app/widget/v1", &fields, widget_json.as_bytes());
+// Store encode(&nonce), encode(&sealed), and the key id (keys.kid().to_string()) in the widgets row.
+
+let plain = keys.decrypt("my-app/widget/v1", &fields, &nonce, &sealed)?; // VaultError::Damaged if anything differs
+```
+
+On the application's server, ask RsAuth which key is current and refuse everything else while a vault exists:
+
+```rust
+if let Some(vault) = auth.vault() {
+    if let Some(status) = vault.status(principal.user_id).await? {
+        // The account is encrypted: reject plaintext widgets and envelopes whose key id is not
+        // status.kid.as_str(), and read status.epoch if the application wants it.
+    }
+}
+```
+
+Rollback of records, deletion, and metadata are outside the vault's protection: put a version and the record id into the associated data fields, and keep them in the application's format.
+
+### Web Clients
+
+`@rsauth/contracts` has the vault types and Zod schemas (`vaultBodySchema`, `createVaultRequestSchema`, `changeVaultRequestSchema`, `rotateVaultRequestSchema`, `disableVaultRequestSchema`), the routes (`authRoutes.vault`, `rotateVault`, `disableVault`, `vaultSlotUsed`), and the error codes `VAULT_EXISTS`, `VAULT_MISSING`, `VAULT_CONFLICT`, `PROOF_INVALID`, and `LAST_SLOT`. The cryptography itself is `rsauth-vault`, which builds for `wasm32-unknown-unknown`: wrap it in the application's own WebAssembly module and use the browser's `crypto.getRandomValues` as the randomness. Request bodies refuse unknown fields, so a body that carries a passphrase or recovery key fails validation instead of reaching storage.
+
+Handle `VAULT_CONFLICT` (read the vault again and retry), `PROOF_INVALID` (the client's key does not match: unlock again), and `REAUTH_REQUIRED` on creation (ask the person to sign in again).
+
+### Legacy Wraps
+
+An application that already wraps a data key in its own format can move those wraps into the vault unchanged: give each slot its own `scheme` (free text of at most 64 characters of `a-z 0-9 . _ / -`) and pass a `Legacy` handler to `unlock` (`&[&handler]`). A handler is a way in for a hostile server, because the seal is checked with whatever key it returns. It must open only formats that are authenticated encryption and bind the key id, must bound the KDF parameters it reads, and should be replaced by `rsauth/v1` slots as soon as a device can.
+
+## 15. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -968,6 +1111,7 @@ With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.port
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
+- [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.
