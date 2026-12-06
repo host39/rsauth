@@ -13,6 +13,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
 use crate::services::email::EmailService;
 use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
+use crate::services::mfa::MfaService;
 use crate::services::microsoft::MicrosoftService;
 use crate::services::oidc::OidcService;
 use crate::services::password::PasswordService;
@@ -31,6 +32,7 @@ pub struct AuthService {
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
     vault: Option<Arc<VaultService>>,
+    mfa: Option<Arc<MfaService>>,
 }
 
 impl AuthService {
@@ -39,7 +41,8 @@ impl AuthService {
     /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`],
     /// [`Ports::identities`], and [`Ports::replays`], and email sign-in [`Ports::emails`],
     /// [`Ports::mailer`], and [`Ports::keyed`]. The vault (`AUTH_VAULT`) needs [`Ports::vaults`] and
-    /// [`Ports::digest`].
+    /// [`Ports::digest`], and two-factor authentication (`AUTH_MFA`) [`Ports::mfa`] and
+    /// [`Ports::mfa_crypto`].
     /// Sessions are served while password, OpenID Connect, or email sign-in is enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
@@ -55,6 +58,15 @@ impl AuthService {
         let sessions = config
             .sessions()
             .then(|| Arc::new(SessionService::new(&ports, config.clone())));
+        let mfa = match (config.mfa(), &sessions) {
+            (Some(settings), Some(sessions)) => Some(Arc::new(MfaService::new(
+                &ports,
+                &config,
+                settings,
+                sessions.clone(),
+            )?)),
+            _ => None,
+        };
         let oidc = match (config.oidc(), &sessions) {
             (Some(settings), Some(sessions)) => Some(Arc::new(OidcService::new(
                 &ports,
@@ -71,6 +83,7 @@ impl AuthService {
                 settings,
                 sessions.clone(),
                 setup.clone(),
+                mfa.clone(),
             )?)),
             _ => None,
         };
@@ -81,9 +94,14 @@ impl AuthService {
         };
         let password = match &sessions {
             Some(sessions) if config.enabled(AuthMethod::Password) => {
-                let service =
-                    PasswordService::new(ports.clone(), config.clone(), setup, sessions.clone())
-                        .await?;
+                let service = PasswordService::new(
+                    ports.clone(),
+                    config.clone(),
+                    setup,
+                    sessions.clone(),
+                    mfa.clone(),
+                )
+                .await?;
                 Some(Arc::new(service))
             }
             _ => None,
@@ -98,6 +116,7 @@ impl AuthService {
             oidc,
             email,
             vault,
+            mfa,
         })
     }
 
@@ -128,6 +147,12 @@ impl AuthService {
     /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.vault.as_ref()
+    }
+
+    /// Two-factor authentication, while it is on (`AUTH_MFA`, ADR-008) and a method that issues
+    /// sessions is enabled.
+    pub fn mfa(&self) -> Option<&Arc<MfaService>> {
+        self.mfa.as_ref()
     }
 
     /// The sessions of password, OpenID Connect, and email sign-in (verification, the caller's list,
@@ -245,7 +270,7 @@ impl AuthService {
 
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no
     /// longer count, expired email challenges, and the records of exchanged OpenID Connect ID
-    /// tokens that no longer count; returns how many rows in all (none while no method that
+    /// tokens that no longer count, and spent second-step challenges; returns how many rows in all (none while no method that
     /// issues sessions is enabled). Applications call it periodically (hourly is plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
         let purged = match (&self.password, &self.sessions) {
@@ -261,7 +286,11 @@ impl AuthService {
             Some(oidc) => oidc.purge().await?,
             None => 0,
         };
-        Ok(purged + challenges + exchanges)
+        let second = match &self.mfa {
+            Some(mfa) => mfa.purge().await?,
+            None => 0,
+        };
+        Ok(purged + challenges + exchanges + second)
     }
 
     fn password_method(&self) -> AuthResult<&PasswordService> {

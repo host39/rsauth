@@ -706,7 +706,7 @@ async fn check_email(pool: &PgPool, admin: &Principal) -> Result {
         .ok_or("upgrade.config.invalid email sign-in is off")?;
     let address = "upgrade-admin+check@example.com";
     let client = client();
-    email.change(admin, address, &client)?.send().await?;
+    email.change(admin, address, &client).await?.send().await?;
     let mail = mailer
         .last(address)
         .ok_or("upgrade.check.failed no change mail")?;

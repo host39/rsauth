@@ -182,6 +182,7 @@ impl TryFrom<SessionRow> for Session {
             expires_at: row.expires_at,
             user_agent: row.user_agent,
             ip,
+            stepped_up_at: None,
         })
     }
 }

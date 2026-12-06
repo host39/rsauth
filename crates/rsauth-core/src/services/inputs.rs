@@ -1,8 +1,12 @@
 //! Service inputs (validated by their constructors) and outputs.
 
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+
 use crate::entities::{Session, User, UserPatch};
 use crate::error::AuthResult;
-use crate::values::{AuthMethod, DisplayName, Password, Role, SessionToken, Username};
+use crate::values::{AuthMethod, DisplayName, FactorKind, Password, Role, SessionToken, Username};
 
 /// What `GET /auth/setup` reports, for first-run and sign-in screens.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +43,72 @@ pub struct SignedIn {
     pub token: SessionToken,
     pub session: Session,
     pub user: User,
+}
+
+/// The outcome of a correct first factor while two-factor authentication may apply (ADR-008):
+/// a session, or a second step the client finishes with [`MfaStep::challenge`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum SignIn {
+    /// No second step: signed in.
+    Session(Box<SignedIn>),
+    /// The account has a second factor: finish with `MfaService::verify`.
+    MfaRequired(MfaStep),
+    /// The account's role requires a second factor and none is enrolled: enroll an
+    /// authenticator with `MfaService::enroll` and `MfaService::finish`.
+    EnrollmentRequired(MfaStep),
+}
+
+impl SignIn {
+    /// The session, when no second step is needed.
+    pub fn session(self) -> Option<SignedIn> {
+        match self {
+            Self::Session(signed) => Some(*signed),
+            _ => None,
+        }
+    }
+}
+
+/// A pending second step: the challenge token (shown to the client once; only its hash is
+/// stored), the factor kinds the account can use, and when the challenge expires.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct MfaStep {
+    pub challenge: SessionToken,
+    /// Empty for an enrollment challenge.
+    pub factors: Vec<FactorKind>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A new authenticator secret, shown once: the base32 secret to type in and the `otpauth://`
+/// URI to show as a QR code. `Debug` hides both.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct TotpSetup {
+    pub secret: String,
+    pub uri: String,
+}
+
+impl fmt::Debug for TotpSetup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TotpSetup")
+            .field("secret", &"***")
+            .field("uri", &"***")
+            .finish()
+    }
+}
+
+/// The caller's two-factor state, for account screens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct MfaSummary {
+    /// The kinds the account can verify with, primary ones first.
+    pub factors: Vec<FactorKind>,
+    /// Unused recovery codes.
+    pub recovery_codes: u32,
+    /// Whether the account's role requires a second factor (`AUTH_MFA_REQUIRED_ROLES`).
+    pub required: bool,
 }
 
 /// A self-registration request.

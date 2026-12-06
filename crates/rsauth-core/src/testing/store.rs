@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
-    Attempt, Challenge, ChallengeKey, IdentityKey, Lockout, NewPassword, NewUser,
-    PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject, User, UserPatch,
-    Vault, VaultStatus,
+    Attempt, Challenge, ChallengeKey, Factors, IdentityKey, Lockout, MfaChallenge, NewPassword,
+    NewUser, PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject,
+    TotpFactor, User, UserPatch, Vault, VaultStatus,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -21,7 +21,8 @@ use crate::ports::{
     VaultRepository,
 };
 use crate::values::{
-    ChallengeId, Email, Page, Role, SessionId, SlotId, TokenHash, UserId, Username,
+    Assurance, AuthMethod, ChallengeId, Email, Page, Role, SessionId, SlotId, TokenHash, UserId,
+    Username,
 };
 
 #[derive(Debug, Default)]
@@ -39,6 +40,14 @@ struct State {
     replays: HashMap<TokenHash, DateTime<Utc>>,
     /// End-to-end encryption vaults, by account.
     vaults: HashMap<UserId, Vault>,
+    /// Authenticators, by account.
+    totp: HashMap<UserId, TotpFactor>,
+    /// Recovery codes: account, hash, and when it was used.
+    codes: Vec<(UserId, TokenHash, Option<DateTime<Utc>>)>,
+    /// Second-step challenges, by hash.
+    mfa_challenges: HashMap<TokenHash, MfaChallenge>,
+    /// Second-step lockout state, by account.
+    mfa_failures: HashMap<UserId, Lockout>,
 }
 
 impl State {
@@ -162,6 +171,11 @@ impl MemoryStore {
         self.state().challenges.values().cloned().collect()
     }
 
+    /// Every stored second-step challenge, for assertions.
+    pub fn all_mfa_challenges(&self) -> Vec<MfaChallenge> {
+        self.state().mfa_challenges.values().cloned().collect()
+    }
+
     /// Every stored account, for assertions.
     pub fn all_users(&self) -> Vec<User> {
         self.state().users.values().cloned().collect()
@@ -265,6 +279,12 @@ impl UserRepository for MemoryStore {
         state.sessions.retain(|_, session| session.user_id != id);
         state.identities.retain(|_, user| *user != id);
         state.vaults.remove(&id);
+        state.totp.remove(&id);
+        state.codes.retain(|(user, _, _)| *user != id);
+        state
+            .mfa_challenges
+            .retain(|_, challenge| challenge.user_id != id);
+        state.mfa_failures.remove(&id);
         Ok(true)
     }
 
@@ -720,6 +740,245 @@ impl VaultRepository for MemoryStore {
             }
             None => Ok(false),
         }
+    }
+}
+
+impl State {
+    fn confirmed(&self, user: UserId) -> bool {
+        self.totp
+            .get(&user)
+            .is_some_and(|factor| factor.confirmed_at.is_some())
+    }
+}
+
+#[async_trait]
+// Named by path, so the tests' `store.reserve` keeps meaning the user lockout.
+impl crate::ports::MfaRepository for MemoryStore {
+    async fn factors(&self, user: UserId) -> AuthResult<Factors> {
+        let state = self.open()?;
+        let recovery_codes = state
+            .codes
+            .iter()
+            .filter(|(owner, _, used)| *owner == user && used.is_none())
+            .count();
+        Ok(Factors {
+            totp: state.confirmed(user),
+            recovery_codes: u32::try_from(recovery_codes).unwrap_or(u32::MAX),
+        })
+    }
+
+    async fn totp(&self, user: UserId) -> AuthResult<Option<TotpFactor>> {
+        Ok(self.open()?.totp.get(&user).cloned())
+    }
+
+    async fn begin(&self, factor: &TotpFactor) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        state.user(factor.user_id)?;
+        if state.confirmed(factor.user_id) {
+            return Ok(false);
+        }
+        state.totp.insert(factor.user_id, factor.clone());
+        Ok(true)
+    }
+
+    async fn confirm(
+        &self,
+        seen: &TotpFactor,
+        step: i64,
+        secret: Option<&[u8]>,
+        at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.totp.get_mut(&seen.user_id) {
+            Some(factor)
+                if factor.confirmed_at.is_none()
+                    && factor.secret == seen.secret
+                    && factor.last_step < step =>
+            {
+                factor.last_step = step;
+                factor.confirmed_at = Some(at);
+                if let Some(secret) = secret {
+                    factor.secret = secret.to_vec();
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn advance(&self, user: UserId, step: i64, secret: Option<&[u8]>) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.totp.get_mut(&user) {
+            Some(factor) if factor.confirmed_at.is_some() && factor.last_step < step => {
+                factor.last_step = step;
+                if let Some(secret) = secret {
+                    factor.secret = secret.to_vec();
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn remove(&self, user: UserId) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        state.codes.retain(|(owner, _, _)| *owner != user);
+        Ok(state.totp.remove(&user).is_some())
+    }
+
+    async fn replace_codes(
+        &self,
+        user: UserId,
+        hashes: &[TokenHash],
+        _at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        if !state.confirmed(user) {
+            return Ok(false);
+        }
+        state.codes.retain(|(owner, _, _)| *owner != user);
+        state
+            .codes
+            .extend(hashes.iter().map(|hash| (user, *hash, None)));
+        Ok(true)
+    }
+
+    async fn redeem_code(
+        &self,
+        user: UserId,
+        hashes: &[TokenHash],
+        at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        if !state.confirmed(user) {
+            return Ok(false);
+        }
+        let found = state
+            .codes
+            .iter_mut()
+            .find(|(owner, hash, used)| *owner == user && used.is_none() && hashes.contains(hash));
+        match found {
+            Some(code) => {
+                code.2 = Some(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn delete_codes(&self, user: UserId) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let before = state.codes.len();
+        state.codes.retain(|(owner, _, _)| *owner != user);
+        Ok((before - state.codes.len()) as u64)
+    }
+
+    async fn issue(&self, challenge: &MfaChallenge) -> AuthResult<()> {
+        let mut state = self.open()?;
+        state.user(challenge.user_id)?;
+        state
+            .mfa_challenges
+            .insert(challenge.token_hash, challenge.clone());
+        Ok(())
+    }
+
+    async fn challenge(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<MfaChallenge>> {
+        Ok(self
+            .open()?
+            .mfa_challenges
+            .get(hash)
+            .filter(|challenge| challenge.is_open(at))
+            .cloned())
+    }
+
+    async fn consume(&self, hash: &TokenHash, at: DateTime<Utc>) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.mfa_challenges.get(hash) {
+            Some(challenge) if challenge.is_open(at) => {
+                state.mfa_challenges.remove(hash);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn reserve(
+        &self,
+        user: UserId,
+        at: DateTime<Utc>,
+        since: DateTime<Utc>,
+        threshold: u32,
+    ) -> AuthResult<Reservation> {
+        let mut state = self.open()?;
+        let lockout = state.mfa_failures.entry(user).or_default();
+        let reservation = lockout.reserve(at, since, threshold);
+        if let Reservation::Granted(next) = reservation {
+            *lockout = next;
+        }
+        Ok(reservation)
+    }
+
+    async fn lock(&self, user: UserId, seen: Lockout, until: DateTime<Utc>) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.mfa_failures.get_mut(&user) {
+            Some(lockout) if lockout.holds(&seen) => {
+                *lockout = lockout.lock(until);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn clear(&self, user: UserId, at: DateTime<Utc>) -> AuthResult<Option<Lockout>> {
+        let mut state = self.open()?;
+        match state.mfa_failures.get(&user) {
+            Some(lockout) if lockout.locked(at).is_some() => Ok(Some(*lockout)),
+            _ => {
+                state.mfa_failures.remove(&user);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn step_up(
+        &self,
+        user: UserId,
+        session: SessionId,
+        method: AuthMethod,
+        at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state.sessions.get_mut(&session) {
+            Some(stored) if stored.user_id == user => {
+                stored.assurance = Assurance::Aal2;
+                stored.stepped_up_at = Some(at);
+                if !stored.methods.contains(&method) {
+                    stored.methods.push(method);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn purge(&self, expired: DateTime<Utc>, stale: DateTime<Utc>) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let before = state.mfa_challenges.len() + state.totp.len() + state.mfa_failures.len();
+        state
+            .mfa_challenges
+            .retain(|_, challenge| challenge.expires_at > expired);
+        state
+            .totp
+            .retain(|_, factor| factor.confirmed_at.is_some() || factor.created_at > stale);
+        state
+            .mfa_failures
+            .retain(|_, lockout| lockout.locked(expired).is_some() || !lockout.is_stale(stale));
+        let after = state.mfa_challenges.len() + state.totp.len() + state.mfa_failures.len();
+        Ok((before - after) as u64)
     }
 }
 

@@ -137,7 +137,7 @@ pub(crate) async fn change(
     Client(client): Client,
     JsonBody(body): JsonBody<EmailStartRequest>,
 ) -> Result<(StatusCode, Json<DetailsResponse<EmailStartResponse>>), HttpError> {
-    let delivery = state.email()?.change(&user, &body.email, &client)?;
+    let delivery = state.email()?.change(&user, &body.email, &client).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(DetailsResponse {

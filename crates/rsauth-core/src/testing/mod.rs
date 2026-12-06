@@ -56,7 +56,8 @@ impl Fakes {
     /// Microsoft tokens and `oidc` OpenID Connect ID tokens (`store` records the exchanged
     /// ones), and `mailer` keeps the mail of email sign-in, whose codes `tokens` hashes (each
     /// used only while the configuration enables its method). `store` also keeps vaults, whose
-    /// proofs `tokens` hashes (used only while the vault is on).
+    /// proofs `tokens` hashes (used only while the vault is on), and second factors, whose
+    /// cipher and MACs `tokens` fakes (used only while `AUTH_MFA` is on).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -74,5 +75,7 @@ impl Fakes {
         .replays(self.store.clone())
         .vaults(self.store.clone())
         .digest(self.tokens.clone())
+        .mfa(self.store.clone())
+        .mfa_crypto(self.tokens.clone())
     }
 }

@@ -9,7 +9,11 @@ use crate::error::AuthError;
 /// password and then uses an opaque session token; `microsoft` presents a Microsoft Entra ID
 /// access token on every request; `oidc` exchanges an OpenID Connect ID token once for an opaque
 /// session token; `email` redeems a code or link mailed to a verified address for an opaque
-/// session token. `totp` and `passkey` come later, so match with a wildcard arm.
+/// session token. More come later, so match with a wildcard arm.
+///
+/// `totp` and `recovery_code` are second factors (ADR-008), not sign-in methods
+/// ([`AuthMethod::is_factor`]): they appear only in a session's `methods`, after the method it
+/// signed in with, and `AUTH_METHODS` never accepts them.
 ///
 /// The methods a server accepts are chosen at startup (`AUTH_METHODS`); see
 /// [`crate::AuthConfig::methods`].
@@ -20,13 +24,22 @@ pub enum AuthMethod {
     Microsoft,
     Oidc,
     Email,
+    /// A code from an authenticator app, as the second step of a sign-in or a step-up.
+    Totp,
+    /// A single-use recovery code, as the second step of a sign-in or a step-up.
+    RecoveryCode,
 }
 
 impl AuthMethod {
-    /// A method read back from storage; `None` for one this release does not know (added by a
-    /// newer one), which readers skip instead of failing the whole session.
+    /// A method read back from storage, second factors included; `None` for one this release
+    /// does not know (added by a newer one), which readers skip instead of failing the whole
+    /// session.
     pub fn stored(value: &str) -> Option<Self> {
-        value.parse().ok()
+        match value {
+            "totp" => Some(Self::Totp),
+            "recovery_code" => Some(Self::RecoveryCode),
+            other => other.parse().ok(),
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -35,7 +48,14 @@ impl AuthMethod {
             Self::Microsoft => "microsoft",
             Self::Oidc => "oidc",
             Self::Email => "email",
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
         }
+    }
+
+    /// Whether this is a second factor rather than a sign-in method.
+    pub fn is_factor(&self) -> bool {
+        matches!(self, Self::Totp | Self::RecoveryCode)
     }
 }
 
@@ -62,12 +82,14 @@ impl FromStr for AuthMethod {
     }
 }
 
-/// Authenticator assurance level of a session (NIST SP 800-63B). v0.1 has `aal1` (one factor);
-/// `aal2` arrives with two-factor sign-in. Ordered so a check for a minimum level works.
+/// Authenticator assurance level of a session (NIST SP 800-63B): `aal1` (one factor) or
+/// `aal2` (a second factor verified at sign-in or by a step-up, ADR-008). Ordered so a check for
+/// a minimum level works.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum Assurance {
     Aal1,
+    Aal2,
 }
 
 impl Assurance {
@@ -80,6 +102,7 @@ impl Assurance {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Aal1 => "aal1",
+            Self::Aal2 => "aal2",
         }
     }
 }
@@ -96,9 +119,10 @@ impl FromStr for Assurance {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "aal1" => Ok(Self::Aal1),
+            "aal2" => Ok(Self::Aal2),
             _ => Err(AuthError::validation(
                 "assurance",
-                "Assurance level must be aal1.",
+                "Assurance level must be aal1 or aal2.",
             )),
         }
     }
@@ -132,14 +156,29 @@ mod tests {
         assert_eq!(AuthMethod::Email.to_string(), "email");
         assert_eq!("aal1".parse::<Assurance>().expect("known"), Assurance::Aal1);
         assert_eq!(Assurance::Aal1.to_string(), "aal1");
+        assert_eq!("aal2".parse::<Assurance>().expect("known"), Assurance::Aal2);
+        assert_eq!(Assurance::Aal2.to_string(), "aal2");
+        assert!(Assurance::Aal2 > Assurance::Aal1);
+    }
+
+    #[test]
+    fn factors_are_stored_but_never_parsed_as_sign_in_methods() {
+        for factor in [AuthMethod::Totp, AuthMethod::RecoveryCode] {
+            assert!(factor.is_factor());
+            assert_eq!(AuthMethod::stored(factor.as_str()), Some(factor));
+            assert!(factor.as_str().parse::<AuthMethod>().is_err());
+        }
+        assert!(!AuthMethod::Password.is_factor());
+        assert!(!AuthMethod::Email.is_factor());
     }
 
     #[test]
     fn stored_unknown_values_read_as_the_lowest() {
         assert_eq!(AuthMethod::stored("password"), Some(AuthMethod::Password));
-        assert_eq!(AuthMethod::stored("totp"), None);
+        assert_eq!(AuthMethod::stored("passkey"), None);
         assert_eq!(Assurance::stored("aal1"), Assurance::Aal1);
-        assert_eq!(Assurance::stored("aal2"), Assurance::Aal1);
+        assert_eq!(Assurance::stored("aal2"), Assurance::Aal2);
+        assert_eq!(Assurance::stored("aal3"), Assurance::Aal1);
     }
 
     #[test]

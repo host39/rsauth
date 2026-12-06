@@ -41,19 +41,34 @@ impl SessionService {
         method: AuthMethod,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
+        self.establish(user, vec![method], Assurance::Aal1, client)
+            .await
+    }
+
+    /// Issues a session for `user`, established with `methods` (the first method first, then
+    /// any second factor) at `assurance`.
+    pub(crate) async fn establish(
+        &self,
+        user: User,
+        methods: Vec<AuthMethod>,
+        assurance: Assurance,
+        client: &ClientInfo,
+    ) -> AuthResult<SignedIn> {
+        let method = methods.first().copied().unwrap_or(AuthMethod::Password);
         let now = self.clock.now();
         let (token, token_hash) = self.tokens.issue();
         let session = Session {
             id: SessionId::generate(),
             user_id: user.id,
             token_hash,
-            methods: vec![method],
-            assurance: Assurance::Aal1,
+            methods,
+            assurance,
             created_at: now,
             last_used_at: now,
             expires_at: self.expiry(now, now),
             user_agent: client.user_agent().to_owned(),
             ip: client.ip(),
+            stepped_up_at: None,
         };
         self.sessions.insert(&session).await?;
         tracing::info!(
@@ -91,18 +106,25 @@ impl SessionService {
         let Some((session, user)) = self.sessions.find(&hash).await? else {
             return Err(AuthError::Unauthorized);
         };
-        // Every method the session was established with must be enabled. A session whose
-        // methods this release does not know (all skipped when read) has none and fails too.
-        let Some(&method) = session.methods.first() else {
+        // Every sign-in method the session was established with must be enabled (second
+        // factors are not sign-in methods). A session whose methods this release does not know
+        // (all skipped when read) has none and fails too.
+        let Some(&method) = session.methods.iter().find(|method| !method.is_factor()) else {
             return Err(AuthError::Unauthorized);
         };
         if !session
             .methods
             .iter()
-            .all(|method| self.config.enabled(*method))
+            .all(|method| method.is_factor() || self.config.enabled(*method))
         {
             return Err(AuthError::Unauthorized);
         }
+        // A second factor counts only while two-factor authentication is on.
+        let assurance = if self.config.mfa().is_some() {
+            session.assurance
+        } else {
+            Assurance::Aal1.min(session.assurance)
+        };
         let now = self.clock.now();
         if !session.is_active(now, self.config.session_max()) || user.is_disabled() {
             return Err(AuthError::Unauthorized);
@@ -119,13 +141,17 @@ impl SessionService {
             }
         }
         let pending = user.is_pending();
-        Ok(
-            Principal::new(user.id, user.username, user.role, session.id)
-                .assurance(session.assurance)
-                .method(method)
-                .pending(pending)
-                .signed_in(session.created_at),
-        )
+        let mut principal = Principal::new(user.id, user.username, user.role, session.id)
+            .assurance(assurance)
+            .method(method)
+            .pending(pending)
+            .signed_in(session.created_at);
+        if let Some(at) = session.stepped_up_at
+            && self.config.mfa().is_some()
+        {
+            principal = principal.stepped_up(at);
+        }
+        Ok(principal)
     }
 
     /// Revokes the caller's current session. A caller verified by an identity provider's token

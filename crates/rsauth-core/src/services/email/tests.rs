@@ -431,6 +431,7 @@ async fn changes_and_confirms_an_address_by_code() {
     let principal = auth.verify(root.token.expose()).await.expect("session");
     email
         .change(&principal, JANE, &client())
+        .await
         .expect("started")
         .send()
         .await
@@ -481,6 +482,7 @@ async fn changes_and_confirms_an_address_by_code() {
     .signed_in(crate::ports::Clock::now(fakes.clock.as_ref()));
     email
         .change(&other_principal, JANE, &client())
+        .await
         .expect("started")
         .send()
         .await
@@ -568,6 +570,7 @@ async fn a_confirmed_change_notifies_the_previous_address() {
     let new = "jane.new@example.org";
     email
         .change(&principal, new, &client())
+        .await
         .expect("started")
         .send()
         .await
@@ -591,6 +594,7 @@ async fn a_confirmed_change_notifies_the_previous_address() {
     let newer = "jane.newer@example.org";
     email
         .change(&principal, newer, &client())
+        .await
         .expect("started")
         .send()
         .await
@@ -624,6 +628,7 @@ async fn a_first_address_sends_no_notice() {
     let principal = auth.verify(root.token.expose()).await.expect("session");
     email
         .change(&principal, JANE, &client())
+        .await
         .expect("started")
         .send()
         .await
@@ -717,10 +722,12 @@ async fn an_address_change_needs_a_recent_sign_in() {
     fakes.clock.advance(TimeDelta::minutes(10));
     let _ = email
         .change(&principal, JANE, &client())
+        .await
         .expect("recent enough");
     fakes.clock.advance(TimeDelta::minutes(1));
     let error = email
         .change(&principal, "other@example.com", &client())
+        .await
         .err()
         .expect("too old");
     assert!(matches!(error, AuthError::ReauthRequired), "{error:?}");
@@ -736,6 +743,7 @@ async fn an_address_change_needs_a_recent_sign_in() {
     let fresh = auth.verify(fresh.token.expose()).await.expect("session");
     let _ = email
         .change(&fresh, "other@example.com", &client())
+        .await
         .expect("recent");
     // A caller whose sign-in time is unknown (a provider token checked on every request).
     let external = Principal::external(
@@ -746,6 +754,7 @@ async fn an_address_change_needs_a_recent_sign_in() {
     );
     let error = email
         .change(&external, JANE, &client())
+        .await
         .err()
         .expect("no known sign-in time");
     assert!(matches!(error, AuthError::ReauthRequired), "{error:?}");
@@ -753,6 +762,7 @@ async fn an_address_change_needs_a_recent_sign_in() {
     let pending = fresh.clone().pending(true);
     let error = email
         .change(&pending, JANE, &client())
+        .await
         .err()
         .expect("pending");
     assert!(matches!(error, AuthError::AccountPending), "{error:?}");
@@ -772,6 +782,7 @@ async fn address_changes_are_limited_per_account() {
                 &format!("someone{number}@example.com"),
                 &client(),
             )
+            .await
             .expect("started")
             .send()
             .await
@@ -782,6 +793,7 @@ async fn address_changes_are_limited_per_account() {
     let other = signed_in(&auth, "other").await;
     email
         .change(&other, "someone9@example.com", &client())
+        .await
         .expect("started")
         .send()
         .await
