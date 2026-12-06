@@ -210,8 +210,8 @@ impl NewVault {
 }
 
 /// One atomic change of a vault's slots: remove, then replace, then add. `epoch` is the epoch
-/// the client read, `seal` covers the result at `epoch + 1`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// the client read, `seal` covers the result at `epoch + 1`. `Debug` hides the proof.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct VaultChange {
     pub epoch: i64,
@@ -256,8 +256,8 @@ impl VaultChange {
 }
 
 /// A new data key: a new key id, verifier, and full slot set, with the old key's proof. The
-/// seal covers the new vault at `epoch + 1`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// seal covers the new vault at `epoch + 1`. `Debug` hides the proof.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Rotation {
     pub epoch: i64,
@@ -272,6 +272,31 @@ impl Rotation {
             proof: proof.into(),
             vault,
         }
+    }
+}
+
+impl std::fmt::Debug for VaultChange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VaultChange")
+            .field("epoch", &self.epoch)
+            .field("proof", &"***")
+            .field("seal", &self.seal)
+            .field("add", &self.add)
+            .field("replace", &self.replace)
+            .field("remove", &self.remove)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Rotation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Rotation")
+            .field("epoch", &self.epoch)
+            .field("proof", &"***")
+            .field("vault", &self.vault)
+            .finish()
     }
 }
 

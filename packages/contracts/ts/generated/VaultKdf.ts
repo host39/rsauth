@@ -9,11 +9,11 @@ export type VaultKdf = {
  */
 alg: string, 
 /**
- * Memory in KiB, 19456 to 262144.
+ * Memory in KiB, 19456 to 131072.
  */
 m: number, 
 /**
- * Passes, 1 to 32.
+ * Passes, 1 to 16.
  */
 t: number, 
 /**

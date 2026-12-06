@@ -8,13 +8,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::Random;
-use crate::encoding::{decode, decode_exact, encode};
+use crate::encoding::{decode, encode};
 use crate::error::VaultError;
 use crate::frame::frame;
 use crate::kdf::{KdfParams, check_passphrase};
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
 use crate::recovery::RecoveryKey;
-use crate::slot::{SCHEME, Secret, Slot, SlotKind};
+use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, label};
 
 const SEAL: &str = "rsauth/vault/seal/v1";
 const PROOF: &str = "rsauth/vault/proof/v1";
@@ -89,6 +89,11 @@ pub struct Disable {
 
 /// Opens slots of schemes other than `rsauth/v1` that an application registers: wraps it made
 /// in its own format before it moved them into the vault.
+///
+/// A handler is a way in for a hostile server: the seal is checked with whatever key the
+/// handler returns. Register only formats that are authenticated encryption binding the key id
+/// (so the server cannot build a slot that yields a key of its own), bound the KDF parameters
+/// they read, and replace legacy slots with `rsauth/v1` ones as soon as a device can.
 pub trait Legacy {
     /// The scheme name this handler opens (`my-app/keyring/v1`).
     fn scheme(&self) -> &str;
@@ -147,7 +152,13 @@ impl Keys {
         let (kid, key) = text
             .split_once('.')
             .ok_or_else(|| VaultError::invalid("keys must be kid.key"))?;
-        let key = Zeroizing::new(decode_exact::<KEY_BYTES>(key, "key")?);
+        let bytes = Zeroizing::new(decode(key, "key")?);
+        let key: Zeroizing<[u8; KEY_BYTES]> = Zeroizing::new(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::invalid("key must be 32 bytes"))?,
+        );
         Ok(Self::new(DataKey::new(*key), Kid::parse(kid)?))
     }
 
@@ -286,9 +297,21 @@ impl Keys {
         other.verify(&tag).map_err(|_| VaultError::Seal)
     }
 
-    /// The request that creates a vault with `slots` (at least one).
+    /// [`Keys::check`], and refuses a header older than `seen`, the highest epoch this client
+    /// stored for the account ([`VaultError::Rollback`]). Store `header.epoch` after each check:
+    /// the seal alone cannot tell an old genuine header from the current one.
+    pub fn current(&self, header: &Header, seen: i64) -> Result<(), VaultError> {
+        self.check(header)?;
+        if header.epoch < seen {
+            return Err(VaultError::Rollback);
+        }
+        Ok(())
+    }
+
+    /// The request that creates a vault with `slots` (at least one). Labels are trimmed as the
+    /// server requires.
     pub fn create(&self, slots: Vec<Slot>) -> Result<NewVault, VaultError> {
-        check_set(&slots)?;
+        let slots = check_set(slots)?;
         let verifier = self.verifier();
         let seal = self.seal(1, &verifier, &slots)?;
         Ok(NewVault {
@@ -299,7 +322,7 @@ impl Keys {
         })
     }
 
-    /// Starts a change of `header`'s slots; `header` must be checked ([`Keys::check`]).
+    /// Starts a change of `header`'s slots. [`Changes::finish`] checks the header first.
     pub fn change(&self, header: &Header) -> Changes<'_> {
         Changes {
             keys: self,
@@ -310,12 +333,13 @@ impl Keys {
         }
     }
 
-    /// The request that deletes the vault.
-    pub fn disable(&self, header: &Header) -> Disable {
-        Disable {
+    /// The request that deletes the vault (after checking `header`).
+    pub fn disable(&self, header: &Header) -> Result<Disable, VaultError> {
+        self.check(header)?;
+        Ok(Disable {
             epoch: header.epoch,
             proof: self.proof(),
-        }
+        })
     }
 
     /// The request that replaces `old`'s vault (`header`) with this key and `slots`.
@@ -325,11 +349,12 @@ impl Keys {
         header: &Header,
         slots: Vec<Slot>,
     ) -> Result<Rotation, VaultError> {
-        check_set(&slots)?;
+        old.check(header)?;
+        let slots = check_set(slots)?;
         if self.kid == old.kid {
             return Err(VaultError::invalid("a new key needs a new key id"));
         }
-        let epoch = header.epoch + 1;
+        let epoch = next(header.epoch)?;
         let verifier = self.verifier();
         let seal = self.seal(epoch, &verifier, &slots)?;
         Ok(Rotation {
@@ -368,13 +393,44 @@ impl Keys {
     }
 }
 
-/// Slot ids unique, at most [`MAX_SLOTS`], at least one.
-fn check_set(slots: &[Slot]) -> Result<(), VaultError> {
+fn next(epoch: i64) -> Result<i64, VaultError> {
+    epoch
+        .checked_add(1)
+        .ok_or_else(|| VaultError::invalid("epoch overflow"))
+}
+
+/// A slot as the server accepts it: a canonical id and a trimmed label.
+fn prepare(mut slot: Slot) -> Result<Slot, VaultError> {
+    check_id(&slot.id)?;
+    slot.label = label(&slot.label)?;
+    Ok(slot)
+}
+
+/// The server's rules of a whole slot set: at least one and at most [`MAX_SLOTS`], each kind
+/// within its limit, unique ids, one slot per security key credential. Returns the slots
+/// prepared and sorted.
+fn check_set(slots: Vec<Slot>) -> Result<Vec<Slot>, VaultError> {
+    let slots = slots
+        .into_iter()
+        .map(prepare)
+        .collect::<Result<Vec<_>, _>>()?;
     if slots.is_empty() {
         return Err(VaultError::invalid("a vault needs at least one slot"));
     }
     if slots.len() > MAX_SLOTS {
         return Err(VaultError::invalid("a vault holds at most 24 slots"));
+    }
+    for (kind, max) in [
+        (SlotKind::Passphrase, 1),
+        (SlotKind::RecoveryKey, 10),
+        (SlotKind::SecurityKey, 10),
+    ] {
+        if slots.iter().filter(|slot| slot.kind == kind).count() > max {
+            return Err(VaultError::invalid(format!(
+                "a vault holds at most {max} {} slots",
+                kind.as_str()
+            )));
+        }
     }
     let mut ids: Vec<&str> = slots.iter().map(|slot| slot.id.as_str()).collect();
     ids.sort_unstable();
@@ -382,7 +438,19 @@ fn check_set(slots: &[Slot]) -> Result<(), VaultError> {
     if ids.len() != slots.len() {
         return Err(VaultError::invalid("slot ids must be unique"));
     }
-    Ok(())
+    let mut credentials: Vec<&str> = slots
+        .iter()
+        .filter_map(|slot| slot.credential_id.as_deref())
+        .collect();
+    let count = credentials.len();
+    credentials.sort_unstable();
+    credentials.dedup();
+    if credentials.len() != count {
+        return Err(VaultError::invalid(
+            "each security key may have only one slot",
+        ));
+    }
+    Ok(sorted(slots))
 }
 
 /// A change of a vault's slots being built: removals, then replacements, then additions, as the
@@ -414,8 +482,39 @@ impl Changes<'_> {
         self
     }
 
-    /// The request, and the header the server will store when it accepts it.
+    /// Checks the header ([`Keys::check`]), then returns the request and the header the server
+    /// will store when it accepts it. Applies the server's rules: each slot id at most once,
+    /// removals, then replacements (same kind), then additions, and the limits of a slot set.
     pub fn finish(self) -> Result<(Change, Header), VaultError> {
+        self.keys.check(&self.header)?;
+        if self.add.is_empty() && self.replace.is_empty() && self.remove.is_empty() {
+            return Err(VaultError::invalid("the change is empty"));
+        }
+        let add = self
+            .add
+            .into_iter()
+            .map(prepare)
+            .collect::<Result<Vec<_>, _>>()?;
+        let replace = self
+            .replace
+            .into_iter()
+            .map(prepare)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut named: Vec<&str> = self
+            .remove
+            .iter()
+            .map(String::as_str)
+            .chain(replace.iter().map(|slot| slot.id.as_str()))
+            .chain(add.iter().map(|slot| slot.id.as_str()))
+            .collect();
+        let count = named.len();
+        named.sort_unstable();
+        named.dedup();
+        if named.len() != count {
+            return Err(VaultError::invalid(
+                "each slot may appear only once in a change",
+            ));
+        }
         let mut slots = self.header.slots.clone();
         for id in &self.remove {
             let position = slots
@@ -424,7 +523,7 @@ impl Changes<'_> {
                 .ok_or(VaultError::MissingSlot)?;
             slots.remove(position);
         }
-        for slot in &self.replace {
+        for slot in &replace {
             let stored = slots
                 .iter_mut()
                 .find(|stored| stored.id == slot.id)
@@ -434,14 +533,17 @@ impl Changes<'_> {
             }
             *stored = slot.clone();
         }
-        for slot in &self.add {
+        for slot in &add {
             if slots.iter().any(|stored| stored.id == slot.id) {
                 return Err(VaultError::invalid("a slot with this id already exists"));
             }
             slots.push(slot.clone());
         }
-        check_set(&slots)?;
-        let epoch = self.header.epoch + 1;
+        if slots.is_empty() {
+            return Err(VaultError::invalid("at least one slot must remain"));
+        }
+        let slots = check_set(slots)?;
+        let epoch = next(self.header.epoch)?;
         let seal = self.keys.seal(epoch, &self.header.verifier, &slots)?;
         let header = Header {
             kid: self.header.kid.clone(),
@@ -454,8 +556,8 @@ impl Changes<'_> {
             epoch: self.header.epoch,
             proof: self.keys.proof(),
             seal,
-            add: self.add,
-            replace: self.replace,
+            add,
+            replace,
             remove: self.remove,
         };
         Ok((change, header))

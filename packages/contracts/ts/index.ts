@@ -432,8 +432,8 @@ export const vaultSlotKindSchema = z.enum(VAULT_SLOT_KINDS) satisfies z.ZodType<
 
 export const vaultKdfSchema = z.object({
   alg: z.literal("argon2id"),
-  m: z.number().int().min(19456).max(262144),
-  t: z.number().int().min(1).max(32),
+  m: z.number().int().min(19456).max(131072),
+  t: z.number().int().min(1).max(16),
   p: z.number().int().min(1).max(4),
   salt: base64url,
 }) satisfies z.ZodType<VaultKdf>;
@@ -443,7 +443,11 @@ export const vaultSlotRequestSchema = z.strictObject({
   id: z.uuid(),
   kind: vaultSlotKindSchema,
   scheme: z.string().regex(/^[a-z0-9._/-]{1,64}$/),
-  label: z.string().max(64).optional(),
+  label: z
+    .string()
+    .max(64)
+    .refine((value) => value.trim() === value, "Must not start or end with whitespace.")
+    .optional(),
   wrap: z.string().regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
   kdf: vaultKdfSchema.optional(),
   prfSalt: base64url.optional(),

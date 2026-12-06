@@ -609,6 +609,52 @@ async fn vaults_are_per_account() {
 }
 
 #[test]
+fn inputs_hide_the_proof() {
+    let change = VaultChange::new(1, "secret-proof-value", seal(1));
+    assert!(!format!("{change:?}").contains("secret-proof-value"));
+    let rotation = Rotation::new(1, "secret-proof-value", new_vault());
+    assert!(!format!("{rotation:?}").contains("secret-proof-value"));
+}
+
+#[tokio::test]
+async fn callers_without_a_known_sign_in_cannot_create() {
+    let setup = setup().await;
+    let external = Principal::external(
+        setup.caller.user_id,
+        setup.caller.username.clone(),
+        setup.caller.role,
+        crate::values::AuthMethod::Microsoft,
+    );
+    let error = setup
+        .vault
+        .create(&external, new_vault())
+        .await
+        .expect_err("no sign-in time");
+    assert!(matches!(error, AuthError::ReauthRequired));
+}
+
+#[tokio::test]
+async fn untrimmed_labels_are_refused() {
+    let setup = setup().await;
+    let slot = SlotInput::new(
+        RECOVERY_SLOT,
+        "recovery_key",
+        "rsauth/v1",
+        " Paper ",
+        wrap(1),
+    );
+    let error = setup
+        .vault
+        .create(
+            &setup.caller,
+            NewVault::new(kid(1), verifier(1), seal(1), vec![slot]),
+        )
+        .await
+        .expect_err("untrimmed");
+    assert_eq!(field(&error), "slots[0].label");
+}
+
+#[test]
 fn equality_is_constant_time_and_exact() {
     assert!(same(&[1, 2, 3], &[1, 2, 3]));
     assert!(!same(&[1, 2, 3], &[1, 2, 4]));

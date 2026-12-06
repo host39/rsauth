@@ -104,7 +104,7 @@ pub(crate) fn label(text: &str) -> Result<String, VaultError> {
     Ok(text.to_owned())
 }
 
-fn check_id(id: &str) -> Result<(), VaultError> {
+pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
     let canonical = id.len() == 36
         && id.char_indices().all(|(index, symbol)| match index {
             8 | 13 | 18 | 23 => symbol == '-',
@@ -261,7 +261,7 @@ impl Slot {
             Some(kdf) => {
                 let fields = kdf.fields()?;
                 let parts: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-                Some(frame("kdf", &parts))
+                Some(frame("rsauth/vault/kdf/v1", &parts))
             }
             None => None,
         };
@@ -276,7 +276,7 @@ impl Slot {
             .map(|id| decode(id, "credentialId"))
             .transpose()?;
         Ok(frame(
-            "slot",
+            "rsauth/vault/slot/v1",
             &[
                 self.id.as_bytes(),
                 self.kind.as_str().as_bytes(),

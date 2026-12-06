@@ -35,9 +35,12 @@ CREATE TABLE auth.vault_slots (
   credential_id text,
   wrap          text        NOT NULL,
   PRIMARY KEY (user_id, id),
-  CHECK ((kind = 'passphrase') = (kdf_alg IS NOT NULL AND kdf_memory IS NOT NULL
-    AND kdf_passes IS NOT NULL AND kdf_lanes IS NOT NULL AND kdf_salt IS NOT NULL)),
-  CHECK ((kind = 'security_key') = (prf_salt IS NOT NULL AND credential_id IS NOT NULL))
+  CHECK (CASE WHEN kind = 'passphrase'
+    THEN num_nulls(kdf_alg, kdf_memory, kdf_passes, kdf_lanes, kdf_salt) = 0
+    ELSE num_nonnulls(kdf_alg, kdf_memory, kdf_passes, kdf_lanes, kdf_salt) = 0 END),
+  CHECK (CASE WHEN kind = 'security_key'
+    THEN num_nulls(prf_salt, credential_id) = 0
+    ELSE num_nonnulls(prf_salt, credential_id) = 0 END)
 );
 
 CREATE UNIQUE INDEX vault_slots_passphrase_key ON auth.vault_slots (user_id)

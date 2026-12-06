@@ -9,7 +9,9 @@ use rsauth_contracts::{
     RotateVaultRequest, VaultKdf, VaultResponse, VaultSlotKind, VaultSlotRequest,
     VaultSlotResponse,
 };
-use rsauth_core::{KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange};
+use rsauth_core::{
+    AuthError, KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange,
+};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, IdPath, JsonBody};
@@ -20,14 +22,22 @@ fn kind_name(kind: VaultSlotKind) -> &'static str {
         VaultSlotKind::Passphrase => SlotKind::Passphrase.as_str(),
         VaultSlotKind::RecoveryKey => SlotKind::RecoveryKey.as_str(),
         VaultSlotKind::SecurityKey => SlotKind::SecurityKey.as_str(),
+        // A kind the contract adds before the core knows it: the service refuses it as invalid.
+        _ => "unknown",
     }
 }
 
-fn to_kind(kind: SlotKind) -> VaultSlotKind {
+/// The contract's kind; a kind the contract does not know yet is a server error rather than a
+/// wrong kind, which would break every client's seal check.
+fn to_kind(kind: SlotKind) -> Result<VaultSlotKind, AuthError> {
     match kind {
-        SlotKind::Passphrase => VaultSlotKind::Passphrase,
-        SlotKind::SecurityKey => VaultSlotKind::SecurityKey,
-        _ => VaultSlotKind::RecoveryKey,
+        SlotKind::Passphrase => Ok(VaultSlotKind::Passphrase),
+        SlotKind::RecoveryKey => Ok(VaultSlotKind::RecoveryKey),
+        SlotKind::SecurityKey => Ok(VaultSlotKind::SecurityKey),
+        other => Err(AuthError::internal(
+            "rsauth.vault.kind-unknown",
+            format!("no contract kind for {other}"),
+        )),
     }
 }
 
@@ -48,10 +58,10 @@ fn to_input(slot: VaultSlotRequest) -> SlotInput {
     input
 }
 
-fn to_slot(slot: &KeySlot) -> VaultSlotResponse {
-    VaultSlotResponse {
+fn to_slot(slot: &KeySlot) -> Result<VaultSlotResponse, AuthError> {
+    Ok(VaultSlotResponse {
         id: slot.id.to_string(),
-        kind: to_kind(slot.kind),
+        kind: to_kind(slot.kind)?,
         scheme: slot.scheme.as_str().to_owned(),
         label: slot.label.as_str().to_owned(),
         wrap: slot.wrap.as_str().to_owned(),
@@ -67,21 +77,21 @@ fn to_slot(slot: &KeySlot) -> VaultSlotResponse {
         last_used_at: slot.last_used_at,
         created_at: slot.created_at,
         updated_at: slot.updated_at,
-    }
+    })
 }
 
-fn to_vault(vault: &Vault) -> DetailsResponse<VaultResponse> {
-    DetailsResponse {
+fn to_vault(vault: &Vault) -> Result<DetailsResponse<VaultResponse>, AuthError> {
+    Ok(DetailsResponse {
         data: VaultResponse {
             kid: vault.kid.as_str().to_owned(),
             epoch: vault.epoch,
             verifier: vault.verifier.as_str().to_owned(),
             seal: vault.seal.as_str().to_owned(),
-            slots: vault.slots.iter().map(to_slot).collect(),
+            slots: vault.slots.iter().map(to_slot).collect::<Result<_, _>>()?,
             created_at: vault.created_at,
             updated_at: vault.updated_at,
         },
-    }
+    })
 }
 
 /// The caller's vault: header and slots, all opaque to the server.
@@ -102,7 +112,7 @@ pub(crate) async fn get(
     user: AuthUser,
 ) -> Result<Json<DetailsResponse<VaultResponse>>, HttpError> {
     let vault = state.vault()?.get(&user).await?;
-    Ok(Json(to_vault(&vault)))
+    Ok(Json(to_vault(&vault)?))
 }
 
 /// Creates the caller's vault. Needs a recent sign-in.
@@ -132,7 +142,7 @@ pub(crate) async fn create(
         body.slots.into_iter().map(to_input).collect(),
     );
     let vault = state.vault()?.create(&user, input).await?;
-    Ok((StatusCode::CREATED, Json(to_vault(&vault))))
+    Ok((StatusCode::CREATED, Json(to_vault(&vault)?)))
 }
 
 /// Adds, replaces, and removes slots in one atomic step, proven with the data key.
@@ -163,7 +173,7 @@ pub(crate) async fn change(
     change.replace = body.replace.into_iter().map(to_input).collect();
     change.remove = body.remove;
     let vault = state.vault()?.change(&user, change).await?;
-    Ok(Json(to_vault(&vault)))
+    Ok(Json(to_vault(&vault)?))
 }
 
 /// Replaces the data key with a new key id and slot set, proven with the old key.
@@ -196,7 +206,7 @@ pub(crate) async fn rotate(
     );
     let rotation = Rotation::new(body.epoch, body.proof, vault);
     let vault = state.vault()?.rotate(&user, rotation).await?;
-    Ok(Json(to_vault(&vault)))
+    Ok(Json(to_vault(&vault)?))
 }
 
 /// Deletes the caller's vault, proven with the data key.

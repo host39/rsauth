@@ -32,11 +32,11 @@ pub const LABEL_CHARS: usize = 64;
 pub const ARGON2ID: &str = "argon2id";
 /// Least Argon2id memory accepted, in KiB (19 MiB, OWASP's minimum).
 pub const MIN_MEMORY: u32 = 19 * 1024;
-/// Most Argon2id memory accepted, in KiB (256 MiB), so a client is never told to exhaust its
-/// memory.
-pub const MAX_MEMORY: u32 = 256 * 1024;
+/// Most Argon2id memory accepted, in KiB (128 MiB), so a client (a phone) is never told to
+/// exhaust its memory.
+pub const MAX_MEMORY: u32 = 128 * 1024;
 /// Most Argon2id passes accepted.
-pub const MAX_PASSES: u32 = 32;
+pub const MAX_PASSES: u32 = 16;
 /// Most Argon2id lanes accepted.
 pub const MAX_LANES: u32 = 4;
 
@@ -272,13 +272,19 @@ impl Scheme {
 }
 
 /// What the user calls a slot ("Blue security key"): at most 64 characters, no control
-/// characters, trimmed. May be empty.
+/// characters, no leading or trailing whitespace (the seal covers it, so the server never changes
+/// it). May be empty.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Label(String);
 
 impl Label {
     pub fn parse(text: &str, field: &str) -> AuthResult<Self> {
-        let text = text.trim();
+        if text.trim() != text {
+            return Err(AuthError::validation(
+                field,
+                "Must not start or end with whitespace.",
+            ));
+        }
         if text.chars().count() > LABEL_CHARS {
             return Err(AuthError::validation(
                 field,
@@ -437,11 +443,10 @@ mod tests {
         assert!(Scheme::parse("Upper", "scheme").is_err());
         assert!(Scheme::parse(&"a".repeat(65), "scheme").is_err());
         assert_eq!(
-            Label::parse("  Blue key ", "label")
-                .expect("valid")
-                .as_str(),
+            Label::parse("Blue key", "label").expect("valid").as_str(),
             "Blue key"
         );
+        assert!(Label::parse("  Blue key ", "label").is_err());
         assert!(Label::parse(&"é".repeat(64), "label").is_ok());
         assert!(Label::parse(&"é".repeat(65), "label").is_err());
         assert!(Label::parse("a\u{0}b", "label").is_err());
@@ -456,7 +461,7 @@ mod tests {
             ("argon2id", MIN_MEMORY - 1, 10, 1, "kdf.m"),
             ("argon2id", MAX_MEMORY + 1, 10, 1, "kdf.m"),
             ("argon2id", 65536, 0, 1, "kdf.t"),
-            ("argon2id", 65536, 33, 1, "kdf.t"),
+            ("argon2id", 65536, 17, 1, "kdf.t"),
             ("argon2id", 65536, 10, 0, "kdf.p"),
             ("argon2id", 65536, 10, 5, "kdf.p"),
         ];

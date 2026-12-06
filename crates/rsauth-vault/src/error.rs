@@ -28,6 +28,13 @@ pub enum VaultError {
     )]
     Seal,
 
+    /// The header is older than one this client already saw (a lower epoch): a server serving
+    /// an old, genuinely sealed copy, perhaps from before a rotation.
+    #[error(
+        "The server sent an older copy of the encryption keys. Stop syncing and check the account."
+    )]
+    Rollback,
+
     /// A slot uses a scheme no registered handler opens.
     #[error("Unknown key slot scheme {0}.")]
     UnknownScheme(String),

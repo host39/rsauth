@@ -157,7 +157,10 @@ pub mod ports {
         Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
         UserRepository,
     };
-    pub use rsauth_core::{Digest, VaultRepository};
+    pub use rsauth_core::{
+        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, Salt, Scheme, Seal, SlotId,
+        VaultRepository, Verifier, Wrap,
+    };
     #[cfg(feature = "crypto")]
     pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens, ShaDigest};
 }

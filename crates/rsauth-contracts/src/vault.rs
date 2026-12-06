@@ -18,6 +18,7 @@ const REDACTED: &str = "***";
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 #[schema(as = rsauth::VaultSlotKind)]
+#[non_exhaustive]
 pub enum VaultSlotKind {
     /// An encryption passphrase through Argon2id (at most one).
     Passphrase,
@@ -35,9 +36,9 @@ pub enum VaultSlotKind {
 pub struct VaultKdf {
     /// Always `argon2id`.
     pub alg: String,
-    /// Memory in KiB, 19456 to 262144.
+    /// Memory in KiB, 19456 to 131072.
     pub m: u32,
-    /// Passes, 1 to 32.
+    /// Passes, 1 to 16.
     pub t: u32,
     /// Lanes, 1 to 4.
     pub p: u32,
@@ -56,7 +57,7 @@ pub struct VaultSlotRequest {
     pub kind: VaultSlotKind,
     /// `rsauth/v1`, or a scheme the application registered for its earlier wraps.
     pub scheme: String,
-    /// What the user calls the slot; at most 64 characters.
+    /// What the user calls the slot; at most 64 characters, no leading or trailing whitespace.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub label: String,

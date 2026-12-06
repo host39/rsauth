@@ -15,7 +15,7 @@ id: string, kind: VaultSlotKind,
  */
 scheme: string, 
 /**
- * What the user calls the slot; at most 64 characters.
+ * What the user calls the slot; at most 64 characters, no leading or trailing whitespace.
  */
 label?: string, 
 /**

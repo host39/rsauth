@@ -249,6 +249,16 @@ fn the_seal_catches_a_changed_header() {
 }
 
 #[test]
+fn an_older_header_is_a_rollback() {
+    let vault = vault();
+    vault.keys.current(&vault.header, 1).expect("current");
+    assert_eq!(
+        vault.keys.current(&vault.header, 2),
+        Err(VaultError::Rollback)
+    );
+}
+
+#[test]
 fn the_verifier_is_the_hash_of_the_proof() {
     use sha2::{Digest, Sha256};
     let keys = keys();
@@ -304,6 +314,60 @@ fn changes_seal_the_next_epoch() {
         .finish()
         .expect_err("last slot");
     assert!(matches!(error, VaultError::Invalid(_)));
+    // The server's other rules, so a client never sends a change the server refuses.
+    let again = next.slots[1].clone();
+    for (name, changes) in [
+        ("empty", vault.keys.change(&next)),
+        (
+            "same id twice",
+            vault
+                .keys
+                .change(&next)
+                .remove(KEY_ID)
+                .insert(again.clone()),
+        ),
+        ("second passphrase", {
+            let mut second = next.slots[0].clone();
+            second.id = RECOVERY_ID.to_owned();
+            vault.keys.change(&next).insert(second)
+        }),
+        ("same credential", {
+            let mut copy = again.clone();
+            copy.id = RECOVERY_ID.to_owned();
+            vault.keys.change(&next).insert(copy)
+        }),
+        ("other kind", {
+            let mut changed = again.clone();
+            changed.kind = SlotKind::RecoveryKey;
+            vault.keys.change(&next).replace(changed)
+        }),
+    ] {
+        assert!(changes.finish().is_err(), "{name}");
+    }
+    // A change of a header the server altered is refused before anything is signed.
+    let mut altered = next.clone();
+    altered.slots.remove(0);
+    let error = vault
+        .keys
+        .change(&altered)
+        .remove(KEY_ID)
+        .finish()
+        .expect_err("altered");
+    assert_eq!(error, VaultError::Seal);
+    // Relabels are trimmed before sealing, as the server stores them.
+    let mut relabeled = next.slots[1].clone();
+    relabeled.label = "  Red key  ".to_owned();
+    let (_, after) = vault
+        .keys
+        .change(&next)
+        .replace(relabeled)
+        .finish()
+        .expect("relabel");
+    assert_eq!(after.slots[1].label, "Red key");
+    vault
+        .keys
+        .check(&after)
+        .expect("seal over the trimmed label");
     let body = serde_json::to_value(&change).expect("json");
     assert_eq!(body["remove"], json!([RECOVERY_ID]));
     assert_eq!(body["add"][0]["kind"], "security_key");
