@@ -6,8 +6,8 @@
 // Keys travel as `Keys` text (`kid.key`, base64url): keep it in the platform's secret store and
 // never log it. Failures throw an `Error` whose `name` is a `VaultErrorName`.
 
-import init, * as wasm from "#pkg/rsauth_vault_wasm.js";
 import type { InitInput } from "#pkg/rsauth_vault_wasm.js";
+import init, * as wasm from "#pkg/rsauth_vault_wasm.js";
 
 /** What `loadVault` accepts: nothing in the browser, or the module's bytes elsewhere. */
 export type VaultSource = InitInput | Promise<InitInput>;
@@ -203,11 +203,6 @@ export function encrypt(keys: Keys, label: string, fields: string[], message: Ui
 }
 
 /** Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`. */
-export function decrypt(
-  keys: Keys,
-  label: string,
-  fields: string[],
-  sealed: Sealed
-): Uint8Array {
+export function decrypt(keys: Keys, label: string, fields: string[], sealed: Sealed): Uint8Array {
   return wasm.decrypt(keys, label, fields, sealed.nonce, sealed.ciphertext);
 }

@@ -32,7 +32,13 @@ type Vectors = {
   recoveryKey: string;
   verifier: string;
   header: Header;
-  envelope: { label: string; fields: string[]; nonce: string; ciphertext: string; plaintext: string };
+  envelope: {
+    label: string;
+    fields: string[];
+    nonce: string;
+    ciphertext: string;
+    plaintext: string;
+  };
 };
 
 const root = new URL("../../../", import.meta.url);
