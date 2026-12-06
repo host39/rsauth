@@ -374,7 +374,7 @@ async fn a_key_steps_up_and_proves_changes() {
     assert_eq!(renamed.status, StatusCode::NO_CONTENT, "{}", renamed.body);
     let list = app.send(get("/auth/mfa/webauthn").token(&token)).await;
     assert_eq!(list.body["items"][1]["label"], "Spare key");
-    // Recovery codes proven by a key's assertion through `POST /auth/mfa/step-up` too.
+    // A key's assertion is the fresh factor of a change, here new recovery codes.
     let options = step_up_options(&app, &token).await;
     let codes = app
         .send(
