@@ -1101,8 +1101,8 @@ With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit
 
 ### Turn It On
 
-1. Set `AUTH_MFA=true` and `AUTH_MFA_KEY` (32 random bytes as base64url, `openssl rand -base64 32 | tr '+/' '-_'`) on every instance, from the secret store. The key encrypts authenticator secrets and keys the recovery code hashes: losing it makes every authenticator unusable. To rotate it, move the old value to `AUTH_MFA_KEY_PREVIOUS` and set a new `AUTH_MFA_KEY`; secrets move to the new key as people use them.
-2. Optional: `AUTH_MFA_ISSUER` (the name authenticator apps show, default `RsAuth`), `AUTH_MFA_REQUIRED_ROLES` (for example `administrator,manager`: these roles must enroll before they get a session), `AUTH_MFA_CHALLENGE_MINUTES` (5), `AUTH_MFA_TOTP_SKEW` (1), `AUTH_MFA_MAX_FAILURES` (5), and `AUTH_MFA_LOCK_MINUTES` (15).
+1. Set `AUTH_MFA=true` and `AUTH_MFA_KEY` (32 random bytes as base64url, `openssl rand -base64 32 | tr '+/' '-_'`) on every instance, from the secret store. The key encrypts authenticator secrets and keys the recovery code hashes: losing it makes every authenticator unusable. To rotate it, see [Rotate the Key](#rotate-the-key).
+2. Optional: `AUTH_MFA_ISSUER` (the name authenticator apps show, default `RsAuth`), `AUTH_MFA_REQUIRED_ROLES` (for example `administrator,manager`: these roles must enroll before they get a session or make a sensitive change), `AUTH_MFA_CHALLENGE_MINUTES` (5), `AUTH_MFA_TOTP_SKEW` (1, at most 2), `AUTH_MFA_MAX_FAILURES` (5, from 3 to 10), and `AUTH_MFA_LOCK_MINUTES` (15, at least 5; each consecutive lock doubles it, up to a day). Values outside those ranges fail at startup.
 3. The migration `20261209120000_create_mfa` runs with the rest of `rsauth::migrate`, whether or not two-factor authentication is on. With the default `postgres` and `crypto` features nothing else is needed; with custom ports, set `Ports::mfa` and `Ports::mfa_crypto`, or `build()` fails with `BuildError::MfaUnavailable`.
 
 While `AUTH_MFA` is off (the default), `auth.mfa()` is `None`, no MFA route exists, and every sign-in answers as before.
@@ -1114,7 +1114,8 @@ While `AUTH_MFA` is off (the default), `auth.mfa()` is `None`, no MFA route exis
 ```rust,ignore
 use rsauth::SignIn;
 
-match auth.password().expect("password enabled").sign_in(&username, &password, &client).await? {
+// `password` is the `String` from the request body.
+match auth.password().expect("password enabled").sign_in(&username, password, &client).await? {
     SignIn::Session(signed) => { /* no second step: answer the token as before */ }
     SignIn::MfaRequired(step) => {
         // answer step.challenge.expose(), step.factors, and step.expires_at; then:
@@ -1142,17 +1143,35 @@ The older `login`, `verify_code`, and `verify_token` keep returning `SignedIn` a
 | Remove the authenticator | `mfa().remove(&principal, code, &client)`; `LAST_FACTOR` while the role requires it | `DELETE /auth/mfa/totp` |
 | New recovery codes (10, shown once) | `mfa().generate(&principal, code, &client)` | `POST /auth/mfa/recovery-codes` |
 | Delete recovery codes | `mfa().clear(&principal, code, &client)` | `DELETE /auth/mfa/recovery-codes` |
-| Current state | `mfa().summary(&user)` | `mfa` in `GET /auth/me` |
+| Current state | `mfa().summary(&user, principal.method)`; `required` is `false` for Microsoft and OpenID Connect callers | `mfa` in `GET /auth/me` |
 
-`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request. While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. Losing the authenticator and every recovery code locks the person out: there is no administrator reset yet.
+`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request. While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. An account whose role is in `AUTH_MFA_REQUIRED_ROLES` and has no factor yet (it registered, or signed in before MFA was turned on) gets `401 MFA_ENROLLMENT_REQUIRED` for those operations instead: send the person to enrollment (`begin` and `confirm` stay open to it), then retry.
+
+A password change, an administrator's change to the account (a reset, disabling it, a role change), and signing out the other sessions also delete the account's open challenges, so a first step that passed before cannot finish after.
+
+Right after enrollment, generate recovery codes and ask the person to store them, and make sure the account has a confirmed email address: losing the authenticator and every recovery code locks the person out, since there is no administrator reset yet.
+
+### Know the Trade-Offs
+
+- **Enrollment-required sign-in trusts the first factor once.** For a role in `AUTH_MFA_REQUIRED_ROLES`, the first sign-in after MFA is on answers an enrollment challenge to whoever knows the password. Someone who stole the password before the owner enrolled can enroll their own authenticator first. Have those accounts enroll soon after you turn MFA on, and watch `rsauth.mfa.enrolled`.
+- **First enrollment from a fresh session needs only a recent sign-in.** An account without a factor enrolls with any session that signed in within `AUTH_RECENT_SIGNIN_MINUTES`; a freshly stolen token, or script injected into the web app, can enroll. Keep the window short and the web app free of injection.
+- **Anyone with a session can hold the second step locked.** Wrong step-up codes count toward the account's lockout like wrong sign-in codes, so whoever holds any session of the account (or knows its password, and so gets challenges) can keep the owner's second step locked, each lock longer than the one before. The owner cannot step up while it lasts, so an administrator's password reset (which revokes every session and challenge of the account) is the way out; the last lock then runs out.
+- **No administrator reset yet.** An opt-in `AUTH_MFA_ADMIN_RESET` is planned. Until then, recovery codes are the only way back for a person who loses the authenticator.
+
+### Rotate the Key
+
+1. Move the current value to `AUTH_MFA_KEY_PREVIOUS` and set a new `AUTH_MFA_KEY`, on every instance. New secrets and recovery codes use the new key; the previous one still opens secrets and verifies recovery codes.
+2. Each authenticator secret is sealed again under the new key the next time it accepts a code. Keep the previous key until every secret has been: this query counts the authenticators that still need it (replace the time with the moment of the rotation): `SELECT count(*) FROM auth.totp_factors WHERE confirmed_at IS NOT NULL AND last_step < floor(extract(epoch FROM TIMESTAMPTZ '2026-12-01 00:00:00Z') / 30)`. Unconfirmed secrets expire within a day.
+3. Recovery codes are not hashed again on use: codes generated before the rotation (`SELECT count(*) FROM auth.recovery_codes WHERE used_at IS NULL AND created_at < '2026-12-01 00:00:00Z'`) stop working once the previous key is gone. Ask those people to generate new ones first.
+4. Then remove `AUTH_MFA_KEY_PREVIOUS`. If it was removed too early, the affected people's codes answer `500` and the server logs `rsauth.mfa.secret-unreadable` with their `user_id`; such a request does not count as a wrong code. Put the previous key back and they sign in again at once.
 
 ### Web Clients
 
-`POST /auth/login` and `POST /auth/email/verify` answer `202` with `{ status, challenge, factors, expiresAt }` while a second step is due; parse it with `mfaChallengeBodySchema` and keep the challenge in memory only. For `mfa_required`, POST `{ challenge, code }` to `authRoutes.mfaVerify`; for `mfa_enrollment_required`, POST `{ challenge }` to `authRoutes.totpBegin`, show the `uri` as a QR code, then POST `{ challenge, code }` to `authRoutes.totpConfirm`. Both answer like a sign-in (`signInBodySchema`). Handle `INVALID_CODE` (a wrong code or a spent challenge: start over after the challenge expires), `MFA_LOCKED` (`retryAfterSecs`), and `STEP_UP_REQUIRED`.
+`POST /auth/login` and `POST /auth/email/verify` answer `202` with `{ status, challenge, factors, expiresAt }` while a second step is due; parse it with `mfaChallengeBodySchema` (or tell the two answers apart with `isMfaChallenge(body.data)`) and keep the challenge in memory only. For `mfa_required`, POST `{ challenge, code }` to `authRoutes.mfaVerify`; for `mfa_enrollment_required`, POST `{ challenge }` to `authRoutes.totpBegin`, show the `uri` as a QR code, then POST `{ challenge, code }` to `authRoutes.totpConfirm`. Both answer like a sign-in (`signInBodySchema`). Handle `INVALID_CODE` (a wrong code or a spent challenge: start over after the challenge expires), `MFA_LOCKED` (`retryAfterSecs`), `STEP_UP_REQUIRED`, and `MFA_ENROLLMENT_REQUIRED` (send the person to enrollment).
 
 ### Clean Up and Test
 
-`auth.service().purge()` also deletes expired challenges and unconfirmed authenticators older than a day. With the `testing` feature, `Fakes::new()` wires an in-memory MFA store and a deterministic cipher, and `fakes.tokens` implements `MfaCrypto` with real HMAC-SHA1, so tests compute current codes from the secret `begin` returns (or use `rsauth::ports::MfaCipher` against a real database).
+`auth.service().purge()` also deletes expired challenges, unconfirmed authenticators older than a day, and second-step failures that never locked and no longer count. With the `testing` feature, `Fakes::new()` wires an in-memory MFA store and a deterministic cipher, and `fakes.tokens` implements `MfaCrypto` with real HMAC-SHA1, so tests compute current codes from the secret `begin` returns (or use `rsauth::ports::MfaCipher` against a real database).
 
 ## 16. Upgrade
 
