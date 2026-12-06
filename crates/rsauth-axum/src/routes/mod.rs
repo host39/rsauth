@@ -15,6 +15,7 @@ mod admin;
 mod auth;
 mod convert;
 mod email;
+mod mfa;
 mod microsoft;
 mod oidc;
 mod password;
@@ -65,6 +66,10 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - The vault, while `AUTH_VAULT` is on (signed in): `GET`, `POST`, and `PATCH /auth/vault`,
 ///   `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and
 ///   `POST /auth/vault/slots/{id}/used`.
+/// - Two-factor authentication, while `AUTH_MFA` is on: `POST /auth/mfa/verify` (public, rate
+///   limited), `POST /auth/mfa/totp/begin` and `POST /auth/mfa/totp/confirm` (signed in, or
+///   public with an enrollment challenge; rate limited), and `POST /auth/mfa/step-up`,
+///   `DELETE /auth/mfa/totp`, and `POST` and `DELETE /auth/mfa/recovery-codes` (signed in).
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -72,8 +77,6 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let password = state.auth().password().is_some();
-    let oidc = state.auth().oidc().is_some();
-    let email = state.auth().email().is_some();
     let sessions = state.auth().session_service().is_some();
     let limited = || middleware::from_fn_with_state(state.clone(), limit);
 
@@ -101,17 +104,10 @@ where
             .routes(routes!(sessions::revoke))
             .routes(routes!(sessions::revoke_others));
     }
-    if oidc {
-        public = public.routes(routes!(oidc::session));
-    }
-    if state.auth().vault().is_some() {
-        signed_in = signed_in.merge(vault_routes());
-    }
-    if email {
-        let (start, account) = email_routes();
-        public = public.merge(start);
-        signed_in = signed_in.merge(account);
-    }
+    let (extra_public, extra_signed_in, enrollment) = optional_routes(&state);
+    public = public.merge(extra_public);
+    signed_in = signed_in.merge(extra_signed_in);
+    let router = router.merge(enrollment);
     let mut router = router
         .merge(public.route_layer(limited()))
         .merge(pending.route_layer(state.guard().admit_pending()))
@@ -120,6 +116,47 @@ where
         .layer(middleware::from_fn(request_scope));
     document(router.get_openapi_mut());
     router.with_state(state)
+}
+
+/// The routes of OpenID Connect sign-in, the vault, email sign-in, and two-factor
+/// authentication, each only while it is on: the public ones (rate limited by the caller), the
+/// signed-in ones, and the enrollment routes of two-factor authentication with their own layers
+/// (signed in or with a challenge, rate limited).
+fn optional_routes(
+    state: &AuthState,
+) -> (
+    OpenApiRouter<AuthState>,
+    OpenApiRouter<AuthState>,
+    OpenApiRouter<AuthState>,
+) {
+    let auth = state.auth();
+    let mut public = OpenApiRouter::default();
+    let mut signed_in = OpenApiRouter::default();
+    let mut enrollment = OpenApiRouter::default();
+    if auth.oidc().is_some() {
+        public = public.routes(routes!(oidc::session));
+    }
+    if auth.vault().is_some() {
+        signed_in = signed_in.merge(vault_routes());
+    }
+    if auth.email().is_some() {
+        let (start, account) = email_routes();
+        public = public.merge(start);
+        signed_in = signed_in.merge(account);
+    }
+    if auth.mfa().is_some() {
+        public = public.routes(routes!(mfa::verify));
+        signed_in = signed_in
+            .routes(routes!(mfa::step_up))
+            .routes(routes!(mfa::remove))
+            .routes(routes!(mfa::generate, mfa::clear));
+        enrollment = enrollment
+            .routes(routes!(mfa::begin))
+            .routes(routes!(mfa::confirm))
+            .route_layer(state.guard().optional())
+            .route_layer(middleware::from_fn_with_state(state.clone(), limit));
+    }
+    (public, signed_in, enrollment)
 }
 
 /// The routes of email sign-in besides setup: the public ones and the signed-in ones.

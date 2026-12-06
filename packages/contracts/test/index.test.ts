@@ -13,13 +13,20 @@ import {
   emailVerifyRequestSchema,
   errorResponseSchema,
   hasRole,
+  MFA_FACTORS,
+  mfaChallengeBodySchema,
+  mfaCodeRequestSchema,
+  mfaVerifyRequestSchema,
   microsoftSetupRequestSchema,
   oidcSessionRequestSchema,
+  recoveryCodesBodySchema,
   registerRequestSchema,
   retryAfterSecs,
   sessionListBodySchema,
   setupStatusBodySchema,
   signInBodySchema,
+  totpConfirmRequestSchema,
+  totpSetupBodySchema,
   type UserRole,
   updateUserRequestSchema,
   userBodySchema,
@@ -331,4 +338,59 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
     },
   };
   assert.equal(vaultBodySchema.safeParse(body).success, true);
+});
+
+test("two-factor sign-in answers a challenge and skips unknown factor kinds", () => {
+  assert.equal(authRoutes.mfaVerify, "/auth/mfa/verify");
+  assert.equal(authRoutes.mfaStepUp, "/auth/mfa/step-up");
+  assert.equal(authRoutes.totpBegin, "/auth/mfa/totp/begin");
+  assert.equal(authRoutes.recoveryCodes, "/auth/mfa/recovery-codes");
+  for (const code of ["MFA_LOCKED", "STEP_UP_REQUIRED", "LAST_FACTOR"] as const) {
+    assert.ok(AUTH_ERROR_CODES.includes(code));
+  }
+  assert.deepEqual(MFA_FACTORS, ["totp", "recovery_code"]);
+  const body = mfaChallengeBodySchema.parse({
+    data: {
+      status: "mfa_required",
+      challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      factors: ["webauthn", "totp", "recovery_code"],
+      expiresAt: "2026-12-06T18:20:34.680729334Z",
+    },
+  });
+  assert.deepEqual(body.data.factors, ["totp", "recovery_code"]);
+  const status = { ...body.data, status: "something_new" };
+  assert.equal(mfaChallengeBodySchema.safeParse({ data: status }).success, false);
+});
+
+test("two-factor requests need a code, and the challenge only where the step uses it", () => {
+  const verify = { challenge: "a-challenge", code: " 123456 " };
+  assert.equal(mfaVerifyRequestSchema.parse(verify).code, "123456");
+  assert.equal(mfaVerifyRequestSchema.safeParse({ ...verify, challenge: "" }).success, false);
+  assert.equal(issue(mfaCodeRequestSchema.safeParse({ code: "  " })), "Enter a code.");
+  assert.equal(mfaCodeRequestSchema.safeParse({ code: "ABCDE-FGHJK" }).success, true);
+  assert.equal(totpConfirmRequestSchema.safeParse({ code: "123456" }).success, true);
+  assert.equal(
+    totpConfirmRequestSchema.safeParse({ code: "123456", challenge: "c".repeat(129) }).success,
+    false
+  );
+});
+
+test("two-factor responses parse", () => {
+  const setup = totpSetupBodySchema.parse({
+    data: {
+      secret: "JBSWY3DPEHPK3PXP",
+      uri: "otpauth://totp/Example:jane?secret=JBSWY3DPEHPK3PXP",
+    },
+  });
+  assert.equal(setup.data.secret, "JBSWY3DPEHPK3PXP");
+  const codes = recoveryCodesBodySchema.parse({ data: { codes: ["ABCDE-FGHJK"] } });
+  assert.deepEqual(codes.data.codes, ["ABCDE-FGHJK"]);
+  const summary = { factors: ["totp", "webauthn"], recoveryCodes: 9, required: true };
+  const user = userBodySchema.parse({ data: { ...admin, mfa: summary } });
+  assert.deepEqual(user.data.mfa, { factors: ["totp"], recoveryCodes: 9, required: true });
+  assert.equal(userBodySchema.parse({ data: admin }).data.mfa, undefined);
+  assert.equal(
+    retryAfterSecs({ error: "Locked.", code: "MFA_LOCKED", details: { retryAfterSecs: 900 } }),
+    900
+  );
 });

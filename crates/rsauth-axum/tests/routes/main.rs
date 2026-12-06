@@ -7,6 +7,7 @@ mod email;
 mod limits;
 mod merge;
 mod methods;
+mod mfa;
 mod oidc;
 mod support;
 mod vault;

@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rsauth_core::{
-    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer,
+    AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
     MicrosoftService, OidcService, PasswordService, Ports, RateLimiter, SessionService,
     VaultService,
 };
@@ -47,6 +47,11 @@ pub enum BuildError {
     /// `crypto` feature) no digest.
     #[error("The vault is enabled but {missing}")]
     VaultUnavailable { missing: &'static str },
+
+    /// Two-factor authentication is on (`AUTH_MFA`) but custom ports have no storage for it,
+    /// or (without the `crypto` feature) no cipher.
+    #[error("Two-factor authentication is enabled but {missing}")]
+    MfaUnavailable { missing: &'static str },
 
     /// The services could not start (for example the database is unreachable).
     #[error(transparent)]
@@ -115,6 +120,11 @@ impl RsAuth {
     /// The end-to-end encryption vault (ADR-007), while `AUTH_VAULT` is on.
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.auth.vault()
+    }
+
+    /// Two-factor authentication (ADR-008), while `AUTH_MFA` is on.
+    pub fn mfa(&self) -> Option<&Arc<MfaService>> {
+        self.auth.mfa()
     }
 
     /// The sessions of password, OpenID Connect, and email sign-in (the caller's list, sign-out,
@@ -336,6 +346,14 @@ impl RsAuthBuilder {
         } else {
             ports
         };
+        // Authenticator secrets and recovery codes use the default cipher unless the ports bring
+        // their own.
+        #[cfg(feature = "crypto")]
+        let ports = if config.mfa().is_some() && ports.mfa_crypto.is_none() {
+            ports.mfa_crypto(Arc::new(rsauth_crypto::MfaCipher))
+        } else {
+            ports
+        };
         #[cfg(feature = "microsoft")]
         let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
         #[cfg(feature = "oidc")]
@@ -406,6 +424,18 @@ impl RsAuthBuilder {
                 });
             }
         }
+        if config.mfa().is_some() {
+            if ports.mfa.is_none() {
+                return Err(BuildError::MfaUnavailable {
+                    missing: "the ports have no two-factor storage (Ports::mfa)",
+                });
+            }
+            if ports.mfa_crypto.is_none() {
+                return Err(BuildError::MfaUnavailable {
+                    missing: "the ports have no two-factor cipher (Ports::mfa_crypto)",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(ports.clone(), &config);
         let auth = AuthService::new(ports, config).await?;
@@ -462,8 +492,8 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
-/// OpenID Connect sign-in is, email storage while email sign-in is, and vault storage while the
-/// vault is on.
+/// OpenID Connect sign-in is, email storage while email sign-in is, vault storage while the
+/// vault is on, and two-factor storage while `AUTH_MFA` is on.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -482,6 +512,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     };
     let ports = if config.vault() {
         ports.vaults(Arc::new(rsauth_postgres::SqlxVaultRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if config.mfa().is_some() {
+        ports.mfa(Arc::new(rsauth_postgres::SqlxMfaRepository::new(
             pool.clone(),
         )))
     } else {

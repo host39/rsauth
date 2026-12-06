@@ -270,6 +270,92 @@ async fn the_vault_runs_only_while_it_is_on() {
     assert!(matches!(error, crate::BuildError::VaultUnavailable { .. }));
 }
 
+/// Two-factor sign-in by hand: the outcome of the first factor tells the application what to
+/// answer, and the second step finishes it.
+#[tokio::test]
+async fn two_factor_sign_in_runs_without_a_framework() {
+    use crate::{MfaConfig, SignIn};
+    use rsauth_core::{Clock, totp};
+
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .mfa(
+            MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                .build()
+                .expect("valid"),
+        )
+        .build()
+        .expect("valid config");
+    let fakes = Fakes::new();
+    let auth = RsAuth::builder()
+        .ports(fakes.ports())
+        .config(config.clone())
+        .build()
+        .await
+        .expect("built");
+    let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
+    let password = auth.password().expect("password sign-in");
+    let mfa = auth.mfa().expect("two-factor on");
+    let registration =
+        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
+    let signed = password
+        .register(registration, Some(SETUP), &client)
+        .await
+        .expect("registered");
+    let root = auth
+        .service()
+        .verify(signed.token.expose())
+        .await
+        .expect("verifies");
+    let setup = mfa.begin(&root).await.expect("begins");
+    let secret: Vec<u8> = {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let (mut bits, mut count, mut bytes) = (0u32, 0, Vec::new());
+        for char in setup.secret.bytes() {
+            let value = ALPHABET
+                .iter()
+                .position(|symbol| *symbol == char)
+                .expect("base32");
+            bits = (bits << 5) | u32::try_from(value).expect("small");
+            count += 5;
+            if count >= 8 {
+                count -= 8;
+                bytes.push(u8::try_from((bits >> count) & 0xff).expect("byte"));
+            }
+        }
+        bytes
+    };
+    let code = |offset: i64| {
+        let step = totp::step(fakes.clock.now()) + offset;
+        totp::format(totp::code(fakes.tokens.as_ref(), &secret, step))
+    };
+    mfa.confirm(&root, &code(0), &client)
+        .await
+        .expect("confirms");
+    let outcome = password
+        .sign_in("root", PASSWORD.to_owned(), &client)
+        .await
+        .expect("correct password");
+    let SignIn::MfaRequired(step) = outcome else {
+        panic!("a second step");
+    };
+    let signed = mfa
+        .verify(step.challenge.expose(), &code(1), &client)
+        .await
+        .expect("second factor");
+    assert_eq!(signed.session.assurance, crate::Assurance::Aal2);
+    // Without storage for it, the builder refuses to start.
+    let mut ports = Fakes::new().ports();
+    ports.mfa = None;
+    let error = RsAuth::builder()
+        .ports(ports)
+        .config(config)
+        .build()
+        .await
+        .expect_err("no storage");
+    assert!(matches!(error, crate::BuildError::MfaUnavailable { .. }));
+}
+
 /// What the client library makes, the service accepts, and what the service stores, the client
 /// checks: the two halves agree on the formats, the sort order, and the proof.
 #[cfg(all(feature = "vault", feature = "crypto"))]

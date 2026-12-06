@@ -355,6 +355,7 @@ mod tests {
                 email: None,
                 created_at: at,
                 updated_at: at,
+                mfa: None,
             },
         };
         let setup = MicrosoftSetupRequest {

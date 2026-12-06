@@ -4,15 +4,16 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::Response;
 use rsauth_contracts::{
-    ChangePasswordRequest, DetailsResponse, ErrorResponse, LoginRequest, RegisterRequest,
-    SignInResponse,
+    ChangePasswordRequest, DetailsResponse, ErrorResponse, LoginRequest, MfaChallengeResponse,
+    RegisterRequest, SignInResponse,
 };
 use rsauth_core::{Password, Registration};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, JsonBody};
-use crate::routes::convert::to_sign_in;
+use crate::routes::convert::{to_outcome, to_sign_in};
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -51,7 +52,9 @@ pub(crate) async fn register(
     Ok((StatusCode::CREATED, details(to_sign_in(&signed))))
 }
 
-/// Signs in with a username and password.
+/// Signs in with a username and password. While two-factor authentication is on, an account
+/// with a second factor (or whose role requires one) gets `202` with a challenge instead of a
+/// session.
 #[utoipa::path(
     post,
     path = "/auth/login",
@@ -60,6 +63,7 @@ pub(crate) async fn register(
     request_body = LoginRequest,
     responses(
         (status = 200, description = "Signed in", body = DetailsResponse<SignInResponse>),
+        (status = 202, description = "Correct password; a second step follows (`mfa_required` or `mfa_enrollment_required`)", body = DetailsResponse<MfaChallengeResponse>),
         (status = 401, description = "Wrong username or password (`INVALID_CREDENTIALS`)", body = ErrorResponse),
         (status = 403, description = "The account is disabled (`FORBIDDEN`)", body = ErrorResponse),
         (status = 429, description = "Account locked (`ACCOUNT_LOCKED`) or too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
@@ -70,12 +74,12 @@ pub(crate) async fn login(
     State(state): State<AuthState>,
     Client(client): Client,
     JsonBody(body): JsonBody<LoginRequest>,
-) -> Result<Details<SignInResponse>, HttpError> {
-    let signed = state
+) -> Result<Response, HttpError> {
+    let outcome = state
         .password()?
-        .login(&body.username, body.password, &client)
+        .sign_in(&body.username, body.password, &client)
         .await?;
-    Ok(details(to_sign_in(&signed)))
+    Ok(to_outcome(outcome)?)
 }
 
 /// Changes the caller's password and signs out their other sessions.
@@ -89,7 +93,7 @@ pub(crate) async fn login(
     responses(
         (status = 204, description = "Password changed"),
         (status = 400, description = "Wrong current password or invalid new one (`VALIDATION_ERROR` on `current` or `new`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
         (status = 429, description = "Account locked (`ACCOUNT_LOCKED`) or too many failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )

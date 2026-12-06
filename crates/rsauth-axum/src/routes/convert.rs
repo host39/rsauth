@@ -1,8 +1,17 @@
 //! Core entities to contract DTOs and back. Kept here because neither the core crate nor the
 //! contracts crate may know the other.
 
-use rsauth_contracts::{SessionResponse, SignInMethod, SignInResponse, UserResponse, UserRole};
-use rsauth_core::{AuthMethod, AuthResult, Role, Session, SessionId, SignedIn, User};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use rsauth_contracts::{
+    DetailsResponse, MfaChallengeResponse, MfaFactor, MfaStatus, MfaSummaryResponse,
+    SessionResponse, SignInMethod, SignInResponse, UserResponse, UserRole,
+};
+use rsauth_core::{
+    AuthError, AuthMethod, AuthResult, FactorKind, MfaStep, MfaSummary, Role, Session, SessionId,
+    SignIn, SignedIn, User,
+};
 
 /// The core role for a role sent by a client.
 pub(crate) fn to_role(role: UserRole) -> AuthResult<Role> {
@@ -27,6 +36,7 @@ pub(crate) fn to_user(user: &User) -> UserResponse {
         email: user.verified_email().map(|email| email.as_str().to_owned()),
         created_at: user.created_at,
         updated_at: user.updated_at,
+        mfa: None,
     }
 }
 
@@ -67,6 +77,58 @@ pub(crate) fn to_sign_in(signed: &SignedIn) -> SignInResponse {
     }
 }
 
+/// The wire kinds of second factors; a kind the contracts do not know yet is left out.
+pub(crate) fn to_factors(kinds: &[FactorKind]) -> Vec<MfaFactor> {
+    kinds
+        .iter()
+        .filter_map(|kind| MfaFactor::parse(kind.as_str()))
+        .collect()
+}
+
+pub(crate) fn to_summary(summary: &MfaSummary) -> MfaSummaryResponse {
+    MfaSummaryResponse {
+        factors: to_factors(&summary.factors),
+        recovery_codes: summary.recovery_codes,
+        required: summary.required,
+    }
+}
+
+fn to_challenge(status: MfaStatus, step: &MfaStep) -> MfaChallengeResponse {
+    MfaChallengeResponse {
+        status,
+        challenge: step.challenge.expose().to_owned(),
+        factors: to_factors(&step.factors),
+        expires_at: step.expires_at,
+    }
+}
+
+/// The answer to a correct first factor: `200` with the session, or `202` with the second step
+/// the account needs (ADR-008). Only accounts with two-factor authentication ever see `202`.
+pub(crate) fn to_outcome(outcome: SignIn) -> AuthResult<Response> {
+    let challenge = |status, step: &MfaStep| {
+        (
+            StatusCode::ACCEPTED,
+            Json(DetailsResponse {
+                data: to_challenge(status, step),
+            }),
+        )
+            .into_response()
+    };
+    match outcome {
+        SignIn::Session(signed) => Ok(Json(DetailsResponse {
+            data: to_sign_in(&signed),
+        })
+        .into_response()),
+        SignIn::MfaRequired(step) => Ok(challenge(MfaStatus::MfaRequired, &step)),
+        SignIn::EnrollmentRequired(step) => Ok(challenge(MfaStatus::MfaEnrollmentRequired, &step)),
+        // An outcome a newer core adds before this adapter knows it.
+        _ => Err(AuthError::internal(
+            "rsauth.http.sign-in-outcome-unknown",
+            "the sign-in answered an outcome this adapter does not know",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +151,10 @@ mod tests {
             AuthMethod::Oidc,
             AuthMethod::Email,
         ];
+        assert_eq!(
+            to_factors(&[FactorKind::Totp, FactorKind::RecoveryCode]),
+            [MfaFactor::Totp, MfaFactor::RecoveryCode]
+        );
         assert_eq!(
             to_methods(&methods),
             [

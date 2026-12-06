@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
-    MicrosoftService, OidcService, PasswordService, RateLimiter, SessionService, VaultService,
+    MfaService, MicrosoftService, OidcService, PasswordService, RateLimiter, SessionService,
+    VaultService,
 };
 
 use crate::guard::Guard;
@@ -86,6 +87,13 @@ impl AuthState {
     pub fn vault(&self) -> AuthResult<&Arc<VaultService>> {
         self.auth.vault().ok_or_else(|| {
             AuthError::forbidden("End-to-end encryption is not enabled on this server.")
+        })
+    }
+
+    /// Two-factor authentication; `Forbidden` while it is off (its routes are not mounted then).
+    pub fn mfa(&self) -> AuthResult<&Arc<MfaService>> {
+        self.auth.mfa().ok_or_else(|| {
+            AuthError::forbidden("Two-factor authentication is not enabled on this server.")
         })
     }
 

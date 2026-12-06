@@ -10,7 +10,7 @@ use rsauth_core::DisplayName;
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, JsonBody};
-use crate::routes::convert::{to_methods, to_user};
+use crate::routes::convert::{to_methods, to_summary, to_user};
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -47,7 +47,8 @@ pub(crate) async fn setup(
     }))
 }
 
-/// The caller's account.
+/// The caller's account, with its two-factor state (`mfa`) while two-factor authentication is
+/// on.
 #[utoipa::path(
     get,
     path = "/auth/me",
@@ -64,7 +65,11 @@ pub(crate) async fn me(
     user: AuthUser,
 ) -> Result<Details<UserResponse>, HttpError> {
     let account = state.auth().me(&user).await?;
-    Ok(details(to_user(&account)))
+    let mut response = to_user(&account);
+    if let Some(mfa) = state.auth().mfa() {
+        response.mfa = Some(to_summary(&mfa.summary(&account).await?));
+    }
+    Ok(details(response))
 }
 
 /// Changes the caller's display name.
