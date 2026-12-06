@@ -219,11 +219,12 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `microsoft`, `oidc`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
+| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `microsoft`, `oidc`, `webauthn`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
 | `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError`, request helpers (`bearer`, `client_ip`) |
 | `crates/rsauth-crypto` | Argon2id hasher, session token issuer, and HMAC-SHA256 keyed hasher |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier and the HTTPS fetch of the tenant's signing keys |
 | `crates/rsauth-oidc` | OpenID Connect ID token verifier and the HTTPS fetch of the provider's discovery document and keys |
+| `crates/rsauth-webauthn` | WebAuthn verifier of security keys and passkeys (a second factor) on ring; pure Rust, no IO |
 | `crates/rsauth-vault` | Client side of the key vault: data key, slots, seal, proof, recovery keys, record encryption; pure Rust, builds for WebAssembly |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
 | `crates/rsauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |

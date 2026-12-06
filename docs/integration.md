@@ -36,6 +36,7 @@ Each member enables only the features it needs. The default is `postgres` alone:
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
 | `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
 | `crypto` | `rsauth::ports::{Argon2Hasher, HmacHasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
+| `webauthn` (opt-in) | `rsauth::webauthn::WebAuthnVerifier`, which the builder uses while `AUTH_MFA_WEBAUTHN` is on; ring, no OpenSSL, no IO | the crate that serves requests, when security keys are on |
 | `vault` (opt-in) | `rsauth::vault`, the client side of the end-to-end encryption vault; pure Rust, builds for `wasm32-unknown-unknown` with `default-features = false` | a client crate (native, Tauri, WebAssembly) |
 | `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
 | `ts` | `ts_rs::TS` on `rsauth::contracts::*`, for applications whose own ts-rs types embed them (turns on `contracts`) | contracts crate |
@@ -1097,7 +1098,7 @@ An application that already wraps a data key in its own format can move those wr
 
 ## 15. Two-Factor Authentication
 
-With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit code from an authenticator app (TOTP) or a single-use recovery code. Microsoft and OpenID Connect sign-in are not affected; their providers enforce their own factors. The design is in [ADR-008](./adr/008-two-factor-authentication.md).
+With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit code from an authenticator app (TOTP), a security key or passkey (with `AUTH_MFA_WEBAUTHN=true`, see [Security Keys and Passkeys](#security-keys-and-passkeys)), or a single-use recovery code. Microsoft and OpenID Connect sign-in are not affected; their providers enforce their own factors. The design is in [ADR-008](./adr/008-two-factor-authentication.md) and [ADR-009](./adr/009-security-keys.md).
 
 ### Turn It On
 
@@ -1145,11 +1146,95 @@ The older `login`, `verify_code`, and `verify_token` keep returning `SignedIn` a
 | Delete recovery codes | `mfa().clear(&principal, code, &client)` | `DELETE /auth/mfa/recovery-codes` |
 | Current state | `mfa().summary(&user, principal.method)`; `required` is `false` for Microsoft and OpenID Connect callers | `mfa` in `GET /auth/me` |
 
-`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request. While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. An account whose role is in `AUTH_MFA_REQUIRED_ROLES` and has no factor yet (it registered, or signed in before MFA was turned on) gets `401 MFA_ENROLLMENT_REQUIRED` for those operations instead: send the person to enrollment (`begin` and `confirm` stay open to it), then retry.
+`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request (or, with security keys on, a key's assertion: the `code` parameter takes anything that converts into `MfaProof`, and the routes take `{ "credential": ... }` instead of `{ "code": ... }`). While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. An account whose role is in `AUTH_MFA_REQUIRED_ROLES` and has no factor yet (it registered, or signed in before MFA was turned on) gets `401 MFA_ENROLLMENT_REQUIRED` for those operations instead: send the person to enrollment (`begin` and `confirm` stay open to it), then retry.
 
 A password change, an administrator's change to the account (a reset, disabling it, a role change), and signing out the other sessions also delete the account's open challenges, so a first step that passed before cannot finish after.
 
 Right after enrollment, generate recovery codes and ask the person to store them, and make sure the account has a confirmed email address: losing the authenticator and every recovery code locks the person out, since there is no administrator reset yet.
+
+### Security Keys and Passkeys
+
+With `AUTH_MFA_WEBAUTHN=true`, security keys and passkeys (WebAuthn) are a second factor beside the authenticator app, up to 10 per account. They resist phishing: the browser binds every answer to your origin.
+
+1. Turn on the facade's `webauthn` feature (`rsauth = { ..., features = ["webauthn"] }`); it brings the verifier (`rsauth-webauthn`, on ring, without OpenSSL). Without it, `build()` fails with `BuildError::MfaUnavailable` while keys are on.
+2. Set `AUTH_MFA_WEBAUTHN=true`, `AUTH_WEBAUTHN_RP_ID` (your site's domain, for example `example.com`; keys work on it and its subdomains, and changing it later makes every key unusable), and `AUTH_WEBAUTHN_ORIGINS` (the exact origins the web app runs on, for example `https://app.example.com`; `http://localhost:4000` works for development). `AUTH_WEBAUTHN_RP_NAME` defaults to `AUTH_MFA_ISSUER`.
+3. The migration `20261210120000_create_passkeys` runs with `rsauth::migrate`. With custom ports, also set `Ports::passkeys`.
+
+A key is a primary factor like the authenticator app: recovery codes stay valid while either exists, `LAST_FACTOR` protects the last one of a required role, and a role in `AUTH_MFA_REQUIRED_ROLES` can enroll a key instead of an authenticator. Registering or removing a key signs out the other sessions; removing one needs a step-up and a fresh factor, renaming a step-up. Failed assertions count toward the same lockout as wrong codes. Turning `AUTH_MFA_WEBAUTHN` off again removes the routes, but accounts that hold keys still need their second step, so they finish it with the authenticator or a recovery code.
+
+| Operation | Method | Route (axum) |
+| --- | --- | --- |
+| Start registering a key | `mfa().register_options(&principal)`, returns `CreationOptions` | `POST /auth/mfa/webauthn/register/begin` |
+| Finish registering | `mfa().register(&principal, &attestation, label)`, returns `Passkey` | `POST /auth/mfa/webauthn/register/finish` (`201`) |
+| Enroll a key through an enrollment challenge | `mfa().enroll_options(&challenge, &client)` and `mfa().enroll_key(&challenge, &attestation, label, &client)` | the same routes with `challenge` |
+| Second step of sign-in | `mfa().sign_in_options(&challenge, &client)`, then `mfa().verify(&challenge, &assertion, &client)` | `POST /auth/mfa/webauthn/begin` and `/finish` |
+| Step-up, or the fresh factor of a change | `mfa().step_up_options(&principal)`, then `mfa().step_up(&principal, &assertion, &client)` or the change with `&assertion` | `POST /auth/mfa/step-up/webauthn/begin` and `/finish`, or `credential` in the change's body |
+| List, rename, remove | `mfa().passkeys(&principal)`, `mfa().rename(&principal, id, label)`, `mfa().remove_key(&principal, id, proof, &client)` | `GET /auth/mfa/webauthn`, `PATCH` and `DELETE /auth/mfa/webauthn/{id}` |
+
+**From the browser.** The begin routes answer WebAuthn Level 3 options JSON and the finish routes read what `credential.toJSON()` returns, so no base64 handling is needed in browsers with the Level 3 helpers (use a small polyfill for older ones). `post` is your fetch helper that sends JSON with the bearer token:
+
+```ts
+import {
+  authRoutes,
+  passkeyBodySchema,
+  signInBodySchema,
+  webauthnCreationBodySchema,
+  webauthnRequestBodySchema,
+} from "@rsauth/contracts";
+
+// Register a key while signed in.
+const creation = webauthnCreationBodySchema.parse(await post(authRoutes.webauthnRegisterBegin, {}));
+const created = await navigator.credentials.create({
+  publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(creation.data),
+});
+if (!(created instanceof PublicKeyCredential)) throw new Error("No key was registered.");
+const key = passkeyBodySchema.parse(
+  await post(authRoutes.webauthnRegisterFinish, { credential: created.toJSON(), label: "Laptop" })
+);
+
+// The second step of a sign-in that answered `202` with `mfa_required` and `webauthn` in `factors`.
+const request = webauthnRequestBodySchema.parse(await post(authRoutes.webauthnBegin, { challenge }));
+const asserted = await navigator.credentials.get({
+  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(request.data),
+});
+if (!(asserted instanceof PublicKeyCredential)) throw new Error("No key answered.");
+const session = signInBodySchema.parse(
+  await post(authRoutes.webauthnFinish, { challenge, credential: asserted.toJSON() })
+);
+```
+
+For a step-up or a change, POST to `authRoutes.webauthnStepUpBegin`, run `navigator.credentials.get` the same way, and send `{ credential }` to `authRoutes.webauthnStepUpFinish` or as the body of the change (for example `DELETE authRoutes.passkey(id)`). Each begin call opens one ceremony for 5 minutes; a newer begin of the same kind replaces it, and a finish without an open ceremony answers `INVALID_CODE`.
+
+**Without axum.** Build the options JSON from `CreationOptions` and `RequestOptions` (binary fields as base64url without padding; `rsauth::contracts` has the DTOs with the `contracts` feature), and turn the browser's JSON back into core types with `Attestation::decode` and `Assertion::decode`, which check the encoding and sizes and fail with `VALIDATION_ERROR` on the field:
+
+```rust,ignore
+use rsauth::{Assertion, Attestation};
+
+let mfa = auth.mfa().expect("mfa on");
+// Registration: send `options` to the browser as PublicKeyCredentialCreationOptionsJSON.
+let options = mfa.register_options(&principal).await?;
+let response = Attestation::decode(
+    &body.raw_id,
+    &body.response.client_data_json,
+    &body.response.attestation_object,
+    body.response.transports,
+    body.client_extension_results.cred_props.and_then(|props| props.rk),
+)?;
+let key = mfa.register(&principal, &response, body.label.as_deref()).await?;
+
+// Second step of sign-in.
+let options = mfa.sign_in_options(&challenge, &client).await?;
+let assertion = Assertion::decode(
+    &credential.raw_id,
+    &credential.response.client_data_json,
+    &credential.response.authenticator_data,
+    &credential.response.signature,
+    credential.response.user_handle.as_deref(),
+)?;
+let signed = mfa.verify(&challenge, &assertion, &client).await?;
+```
+
+Check that the credential's `id` equals its `rawId` and its `type` is `public-key` before decoding, as the axum routes do. In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fakes::new().ports()` wires): `FakeKeys::attestation` and `FakeKeys::assertion` build responses for a challenge, and `RsAuthBuilder::webauthn_verifier` (feature `testing`) uses it against a real database.
 
 ### Know the Trade-Offs
 
@@ -1191,6 +1276,7 @@ Right after enrollment, generate recovery codes and ask the person to store them
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.
+- [ ] With security keys (`AUTH_MFA_WEBAUTHN=true`): the facade's `webauthn` feature; `AUTH_WEBAUTHN_RP_ID` set to the domain you will keep and `AUTH_WEBAUTHN_ORIGINS` to the web app's exact origins; the web app offers `webauthn` when the challenge lists it and sends `credential.toJSON()` back.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.
