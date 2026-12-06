@@ -267,7 +267,7 @@ trait MfaRepository {
     async fn factors(&self, user) -> Result<Factors>;                                 // confirmed authenticator, unused recovery codes
     async fn totp(&self, user) -> Result<Option<TotpFactor>>;                          // confirmed or not
     async fn begin(&self, factor: &TotpFactor) -> Result<bool>;                       // insert or replace an unconfirmed one; false while one is confirmed
-    async fn confirm(&self, user, step: i64, secret: Option<&[u8]>, at) -> Result<bool>; // only while unconfirmed and `last_step < step`
+    async fn confirm(&self, seen: &TotpFactor, step: i64, secret: Option<&[u8]>, at) -> Result<bool>; // only while `seen` is unchanged, unconfirmed, and `last_step < step`
     async fn advance(&self, user, step: i64, secret: Option<&[u8]>) -> Result<bool>;  // only while confirmed and `last_step < step` (one statement: no replay)
     async fn remove(&self, user) -> Result<bool>;                                     // the authenticator and every recovery code, one transaction
     async fn replace_codes(&self, user, hashes: &[TokenHash], at) -> Result<bool>;    // only while a confirmed authenticator exists
@@ -280,7 +280,7 @@ trait MfaRepository {
     async fn lock(&self, user, seen: Lockout, until) -> Result<bool>;
     async fn clear(&self, user, at) -> Result<Option<Lockout>>;
     async fn step_up(&self, user, session: SessionId, method: AuthMethod, at) -> Result<bool>; // aal2, stepped_up_at, the factor added to methods
-    async fn purge(&self, before) -> Result<u64>;                                     // expired challenges, stale unconfirmed authenticators
+    async fn purge(&self, expired, stale) -> Result<u64>;                             // challenges expired before `expired`, unconfirmed authenticators created before `stale`
 }
 trait MfaCrypto {                                                                     // `MfaCipher` in rsauth-crypto
     fn seal(&self, key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8>;          // XChaCha20-Poly1305, random nonce first
@@ -655,7 +655,7 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/mfa/totp/begin` | mfa | user, or public with `challenge`; rate limited | `{}` or `{ challenge }`; `{ secret, uri }` |
 | `POST /auth/mfa/totp/confirm` | mfa | user, or public with `challenge`; rate limited | `code` (and `challenge`); `204` signed in, or token, expiry, and user with a challenge |
 | `DELETE /auth/mfa/totp` | mfa | user, step-up | `code`; `204`; `LAST_FACTOR` |
-| `POST /auth/mfa/recovery-codes` | mfa | user, step-up | `code`; `201` `{ codes }`, replacing earlier ones |
+| `POST /auth/mfa/recovery-codes` | mfa | user, step-up | `code`; `{ codes }`, replacing earlier ones |
 | `DELETE /auth/mfa/recovery-codes` | mfa | user, step-up | `code`; `204` |
 
 While `AUTH_MFA` is on, `POST /auth/login` and `POST /auth/email/verify` answer `202` `{ status, challenge, factors, expiresAt }` for an account that needs a second step (`mfa_required`) or must enroll first (`mfa_enrollment_required`), and `GET /auth/me` carries `mfa` `{ factors, recoveryCodes, required }`.
@@ -736,8 +736,9 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 - **Sign-in states.** After a correct password or email code, an account with a confirmed factor gets `MfaRequired` (a 256-bit challenge token, stored hashed, single use, `AUTH_MFA_CHALLENGE_MINUTES`) and no session; one whose role is in `AUTH_MFA_REQUIRED_ROLES` with nothing enrolled gets `EnrollmentRequired` (a challenge that only allows authenticator enrollment, then the session). The second step answers a session with `methods` `{password, totp}` (or `recovery_code`) and `aal2`. Microsoft and OpenID Connect sign-in are not affected.
 - **Lockout.** `AUTH_MFA_MAX_FAILURES` wrong factors within the failure window lock the second step for `AUTH_MFA_LOCK_MINUTES` (`429 MFA_LOCKED`), counted per account in `auth.mfa_failures` with the atomic reservation of the password lockout; failures also count per client IP.
 - **Step-up.** While an account has a factor, changing the password, starting an address change, every MFA change, administrator writes, and vault create, change, rotate, and disable need an `aal2` session that signed in or stepped up within `AUTH_RECENT_SIGNIN_MINUTES` (`401 STEP_UP_REQUIRED`). `MfaService::step_up` raises the current session. MFA changes also need a fresh code in the request.
+- **Enrollment.** Starting an authenticator while signed in (`MfaService::begin`, `POST /auth/mfa/totp/begin`) needs a sign-in or step-up within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`, logged as `rsauth.mfa.reauth-required`), so a stolen older session cannot enroll its own authenticator. Unconfirmed authenticators expire after a day.
 - **Changes.** Confirming or removing an authenticator revokes the account's other sessions; removing it deletes the recovery codes and is refused (`LAST_FACTOR`) while the role requires MFA. No administrator reset yet.
-- Logs: `rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`; infrastructure keys `rsauth.mfa.ports-missing`, `rsauth.mfa.secret-unreadable`, and `rsauth.mfa.*` in storage. Secrets, codes, and challenge tokens are never logged.
+- Logs: `rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`, `rsauth.mfa.reauth-required`; infrastructure keys `rsauth.mfa.ports-missing`, `rsauth.mfa.secret-unreadable`, and `rsauth.mfa.*` in storage. Secrets, codes, and challenge tokens are never logged.
 
 ## Contracts
 

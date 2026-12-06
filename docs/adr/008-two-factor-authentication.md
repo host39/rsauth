@@ -82,6 +82,7 @@ returned by the new calls `PasswordService::sign_in`, `EmailService::redeem_code
 
 ### Changes and Sessions
 
+- Starting an authenticator while signed in needs a sign-in or step-up within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`), so an older session someone took over cannot enroll its own authenticator before the owner has one.
 - Enrolling (confirming) or removing an authenticator revokes the account's other sessions; the current session becomes `aal2` on enrollment. Enrollment through a challenge revokes every session, since there is no current one.
 - Removing the last primary factor is refused with `422 LAST_FACTOR` while the account's role is in `AUTH_MFA_REQUIRED_ROLES`, and otherwise deletes the recovery codes with it.
 - **No administrator reset** in this part. An opt-in `AUTH_MFA_ADMIN_RESET` (an administrator clears another account's factors, revokes its sessions, logged as `rsauth.mfa.admin-reset`) can follow for deployments without self-serve recovery, together with password recovery by email.
@@ -97,7 +98,7 @@ Mounted only while `AUTH_MFA` is on, relative to the mount point: `POST /auth/mf
 
 ### Logs
 
-`rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`, `rsauth.mfa.ports-missing`. Secrets, codes, recovery codes, and challenge tokens are never logged.
+`rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`, `rsauth.mfa.reauth-required`, `rsauth.mfa.ports-missing`. Secrets, codes, recovery codes, and challenge tokens are never logged.
 
 ## Consequences
 

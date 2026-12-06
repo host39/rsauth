@@ -1,6 +1,6 @@
 # Integration Guide
 
-How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, and email sign-in. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, email sign-in, the key vault, and two-factor authentication. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
@@ -1095,7 +1095,66 @@ Handle `VAULT_CONFLICT` (read the vault again and retry), `PROOF_INVALID` (the c
 
 An application that already wraps a data key in its own format can move those wraps into the vault unchanged: give each slot its own `scheme` (free text of at most 64 characters of `a-z 0-9 . _ / -`) and pass a `Legacy` handler to `unlock` (`&[&handler]`). A handler is a way in for a hostile server, because the seal is checked with whatever key it returns. It must open only formats that are authenticated encryption and bind the key id, must bound the KDF parameters it reads, and should be replaced by `rsauth/v1` slots as soon as a device can.
 
-## 15. Upgrade
+## 15. Two-Factor Authentication
+
+With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit code from an authenticator app (TOTP) or a single-use recovery code. Microsoft and OpenID Connect sign-in are not affected; their providers enforce their own factors. The design is in [ADR-008](./adr/008-two-factor-authentication.md).
+
+### Turn It On
+
+1. Set `AUTH_MFA=true` and `AUTH_MFA_KEY` (32 random bytes as base64url, `openssl rand -base64 32 | tr '+/' '-_'`) on every instance, from the secret store. The key encrypts authenticator secrets and keys the recovery code hashes: losing it makes every authenticator unusable. To rotate it, move the old value to `AUTH_MFA_KEY_PREVIOUS` and set a new `AUTH_MFA_KEY`; secrets move to the new key as people use them.
+2. Optional: `AUTH_MFA_ISSUER` (the name authenticator apps show, default `RsAuth`), `AUTH_MFA_REQUIRED_ROLES` (for example `administrator,manager`: these roles must enroll before they get a session), `AUTH_MFA_CHALLENGE_MINUTES` (5), `AUTH_MFA_TOTP_SKEW` (1), `AUTH_MFA_MAX_FAILURES` (5), and `AUTH_MFA_LOCK_MINUTES` (15).
+3. The migration `20261209120000_create_mfa` runs with the rest of `rsauth::migrate`, whether or not two-factor authentication is on. With the default `postgres` and `crypto` features nothing else is needed; with custom ports, set `Ports::mfa` and `Ports::mfa_crypto`, or `build()` fails with `BuildError::MfaUnavailable`.
+
+While `AUTH_MFA` is off (the default), `auth.mfa()` is `None`, no MFA route exists, and every sign-in answers as before.
+
+### Sign In in Two Steps
+
+`PasswordService::sign_in` and `EmailService::redeem_code` / `redeem_token` return a `SignIn` outcome instead of a session:
+
+```rust,ignore
+use rsauth::SignIn;
+
+match auth.password().expect("password enabled").sign_in(&username, &password, &client).await? {
+    SignIn::Session(signed) => { /* no second step: answer the token as before */ }
+    SignIn::MfaRequired(step) => {
+        // answer step.challenge.expose(), step.factors, and step.expires_at; then:
+        let signed = auth.mfa().expect("mfa on").verify(&challenge, &code, &client).await?;
+    }
+    SignIn::EnrollmentRequired(step) => {
+        // the role requires a factor and none is enrolled: show a QR code, then confirm
+        let mfa = auth.mfa().expect("mfa on");
+        let setup = mfa.enroll(&challenge, &client).await?; // setup.uri as a QR code, setup.secret to type
+        let signed = mfa.finish(&challenge, &code, &client).await?;
+    }
+    _ => { /* a later release may add outcomes */ }
+}
+```
+
+The older `login`, `verify_code`, and `verify_token` keep returning `SignedIn` and fail with `MFA_REQUIRED` or `MFA_ENROLLMENT_REQUIRED` where a second step is due, so code that has not moved yet refuses those accounts instead of skipping the factor. A challenge is single use and lasts `AUTH_MFA_CHALLENGE_MINUTES`; wrong codes count toward a lockout of their own (`429 MFA_LOCKED` with `Retry-After`) and the per-IP failure limit.
+
+### Manage Factors
+
+| Operation | Method | Route (axum) |
+| --- | --- | --- |
+| Start an authenticator | `mfa().begin(&principal)`, returns `TotpSetup` (`secret`, `uri`) | `POST /auth/mfa/totp/begin` |
+| Confirm it with a code | `mfa().confirm(&principal, code, &client)`; revokes the other sessions | `POST /auth/mfa/totp/confirm` |
+| Raise the session for sensitive changes | `mfa().step_up(&principal, code, &client)` | `POST /auth/mfa/step-up` |
+| Remove the authenticator | `mfa().remove(&principal, code, &client)`; `LAST_FACTOR` while the role requires it | `DELETE /auth/mfa/totp` |
+| New recovery codes (10, shown once) | `mfa().generate(&principal, code, &client)` | `POST /auth/mfa/recovery-codes` |
+| Delete recovery codes | `mfa().clear(&principal, code, &client)` | `DELETE /auth/mfa/recovery-codes` |
+| Current state | `mfa().summary(&user)` | `mfa` in `GET /auth/me` |
+
+`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request. While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. Losing the authenticator and every recovery code locks the person out: there is no administrator reset yet.
+
+### Web Clients
+
+`POST /auth/login` and `POST /auth/email/verify` answer `202` with `{ status, challenge, factors, expiresAt }` while a second step is due; parse it with `mfaChallengeBodySchema` and keep the challenge in memory only. For `mfa_required`, POST `{ challenge, code }` to `authRoutes.mfaVerify`; for `mfa_enrollment_required`, POST `{ challenge }` to `authRoutes.totpBegin`, show the `uri` as a QR code, then POST `{ challenge, code }` to `authRoutes.totpConfirm`. Both answer like a sign-in (`signInBodySchema`). Handle `INVALID_CODE` (a wrong code or a spent challenge: start over after the challenge expires), `MFA_LOCKED` (`retryAfterSecs`), and `STEP_UP_REQUIRED`.
+
+### Clean Up and Test
+
+`auth.service().purge()` also deletes expired challenges and unconfirmed authenticators older than a day. With the `testing` feature, `Fakes::new()` wires an in-memory MFA store and a deterministic cipher, and `fakes.tokens` implements `MfaCrypto` with real HMAC-SHA1, so tests compute current codes from the secret `begin` returns (or use `rsauth::ports::MfaCipher` against a real database).
+
+## 16. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -1112,6 +1171,7 @@ An application that already wraps a data key in its own format can move those wr
 - [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
+- [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
 - [ ] One adapter module maps `AuthError` and the caller (`Principal` or `AuthUser`) into the application's own types.
