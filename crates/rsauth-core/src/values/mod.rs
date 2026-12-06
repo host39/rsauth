@@ -1,10 +1,12 @@
 //! Value objects that validate on construction: `UserId`, `SessionId`, `Username`, `DisplayName`,
 //! `Password`, `Role`, `Email`, `SessionToken`, `TokenHash`, `ClientInfo`, `AuthMethod`, `Assurance`,
-//! `IpRange`, and `Page`.
+//! `IpRange`, and `Page`, and the opaque values of the end-to-end encryption vault (`Kid`, `Wrap`,
+//! `Seal`, `SlotKind`, ...).
 //!
 //! Secrets (`Password`, `SessionToken`, `TokenHash`) redact themselves in `Debug` and are never
 //! logged.
 
+pub mod base64;
 mod client;
 mod display_name;
 mod email;
@@ -16,6 +18,7 @@ mod password;
 mod role;
 mod token;
 mod username;
+mod vault;
 
 pub use crate::values::client::ClientInfo;
 pub use crate::values::display_name::DisplayName;
@@ -28,3 +31,7 @@ pub use crate::values::password::Password;
 pub use crate::values::role::Role;
 pub use crate::values::token::{SessionToken, TokenHash};
 pub use crate::values::username::Username;
+pub use crate::values::vault::{
+    ARGON2ID, CredentialId, KdfParams, Kid, Label, MAX_LANES, MAX_MEMORY, MAX_PASSES, MIN_MEMORY,
+    PrfSalt, Proof, Salt, Scheme, Seal, SlotId, SlotKind, Verifier, Wrap,
+};

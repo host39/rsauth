@@ -1,9 +1,10 @@
-//! `FakeTokens`: predictable tokens (`token-1`, `token-2`, ...) with a deterministic hash.
+//! `FakeTokens`: predictable tokens (`token-1`, `token-2`, ...) with a deterministic hash, which
+//! also stands in for the vault's SHA-256 ([`Digest`]).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ports::{KeyedHasher, TokenIssuer};
+use crate::ports::{Digest, KeyedHasher, TokenIssuer};
 use crate::values::{SessionToken, TokenHash};
 
 #[derive(Debug, Default)]
@@ -47,6 +48,20 @@ impl KeyedHasher for FakeTokens {
     fn hash(&self, key: &[u8], message: &str) -> TokenHash {
         let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
         TokenIssuer::hash(self, &format!("{key}|{message}"))
+    }
+}
+
+/// Not SHA-256: four seeded SipHash runs over the bytes, deterministic within a build.
+impl Digest for FakeTokens {
+    fn sha256(&self, data: &[u8]) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (seed, chunk) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let mut hasher = DefaultHasher::new();
+            ("digest", seed).hash(&mut hasher);
+            data.hash(&mut hasher);
+            *chunk = hasher.finish().to_le_bytes();
+        }
+        bytes
     }
 }
 

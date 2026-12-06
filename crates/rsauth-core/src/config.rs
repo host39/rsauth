@@ -25,6 +25,7 @@ pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
 
 const METHODS: &str = "AUTH_METHODS";
 const REGISTRATION_OPEN: &str = "AUTH_REGISTRATION_OPEN";
+const VAULT: &str = "AUTH_VAULT";
 const SETUP_TOKEN: &str = "AUTH_SETUP_TOKEN";
 const SESSION_TTL_DAYS: &str = "AUTH_SESSION_TTL_DAYS";
 const SESSION_MAX_DAYS: &str = "AUTH_SESSION_MAX_DAYS";
@@ -39,9 +40,10 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 38] = [
+const ORDER: [&str; 39] = [
     METHODS,
     REGISTRATION_OPEN,
+    VAULT,
     SETUP_TOKEN,
     SESSION_TTL_DAYS,
     SESSION_MAX_DAYS,
@@ -105,6 +107,7 @@ pub struct AuthConfig {
     oidc: Option<OidcConfig>,
     email: Option<EmailConfig>,
     registration_open: bool,
+    vault: bool,
     setup_token: Option<String>,
     session_ttl: TimeDelta,
     session_max: TimeDelta,
@@ -127,6 +130,7 @@ impl Default for AuthConfig {
             oidc: None,
             email: None,
             registration_open: false,
+            vault: false,
             setup_token: None,
             session_ttl: TimeDelta::days(30),
             session_max: TimeDelta::days(90),
@@ -183,6 +187,7 @@ impl AuthConfig {
             None
         };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
+        let vault = reader.flag(VAULT, defaults.vault);
         let setup_token = reader.text(SETUP_TOKEN);
         let session_ttl = reader.number(SESSION_TTL_DAYS, 30, MAX_SESSION_DAYS);
         let session_max = reader.number(SESSION_MAX_DAYS, 90, MAX_SESSION_DAYS);
@@ -197,6 +202,7 @@ impl AuthConfig {
         let mut builder = Self::builder()
             .methods(methods)
             .registration_open(registration_open)
+            .vault(vault)
             .session_ttl(TimeDelta::days(session_ttl.into()))
             .session_max(TimeDelta::days(session_max.into()))
             .trusted_proxies(trusted_proxies)
@@ -293,6 +299,12 @@ impl AuthConfig {
         self.registration_open
     }
 
+    /// Whether the end-to-end encryption vault is on (`AUTH_VAULT`, ADR-007). Default `false`:
+    /// no vault service, routes, or storage access.
+    pub fn vault(&self) -> bool {
+        self.vault
+    }
+
     /// The token the first registration must present. When `None`, the service generates one
     /// at startup and logs it once (`rsauth.setup.token-issued`).
     pub fn setup_token(&self) -> Option<&str> {
@@ -366,6 +378,7 @@ impl fmt::Debug for AuthConfig {
             .field("oidc", &self.oidc())
             .field("email", &self.email())
             .field("registration_open", &self.registration_open)
+            .field("vault", &self.vault)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
             .field("session_ttl", &self.session_ttl)
             .field("session_max", &self.session_max)
@@ -426,6 +439,12 @@ impl AuthConfigBuilder {
 
     pub fn registration_open(mut self, open: bool) -> Self {
         self.config.registration_open = open;
+        self
+    }
+
+    /// Turns the end-to-end encryption vault on or off.
+    pub fn vault(mut self, on: bool) -> Self {
+        self.config.vault = on;
         self
     }
 
@@ -683,6 +702,7 @@ mod tests {
         assert!(!config.enabled(AuthMethod::Microsoft));
         assert!(config.microsoft().is_none());
         assert!(!config.registration_open());
+        assert!(!config.vault());
         assert_eq!(config.setup_token(), None);
         assert_eq!(config.session_ttl(), TimeDelta::days(30));
         assert_eq!(config.session_max(), TimeDelta::days(90));
@@ -701,6 +721,7 @@ mod tests {
     fn reads_every_variable() {
         let config = AuthConfig::parse(&env(&[
             ("AUTH_REGISTRATION_OPEN", "TRUE"),
+            ("AUTH_VAULT", "true"),
             ("AUTH_SETUP_TOKEN", "a-long-enough-setup-token"),
             ("AUTH_SESSION_TTL_DAYS", "7"),
             ("AUTH_SESSION_MAX_DAYS", "14"),
@@ -714,6 +735,7 @@ mod tests {
         ]))
         .expect("valid");
         assert!(config.registration_open());
+        assert!(config.vault());
         assert_eq!(config.setup_token(), Some("a-long-enough-setup-token"));
         assert_eq!(config.session_ttl(), TimeDelta::days(7));
         assert_eq!(config.session_max(), TimeDelta::days(14));

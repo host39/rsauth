@@ -19,6 +19,11 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
+# Browser clients (the `vault` feature of the facade in WebAssembly) take uuid's randomness from
+# the JavaScript runtime.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 # `sync` for the semaphore that holds password checks back in the concurrency tests.
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }

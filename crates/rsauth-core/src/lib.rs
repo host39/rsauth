@@ -35,23 +35,25 @@ pub use crate::config::{
     OidcConfig,
 };
 pub use crate::entities::{
-    Attempt, Challenge, ChallengeKey, Identity, IdentityKey, Lockout, NewPassword, NewUser,
-    PasswordCredential, Principal, Provider, Purpose, RegisterPolicy, Reservation, Session,
-    Subject, User, UserPatch,
+    Attempt, Challenge, ChallengeKey, Identity, IdentityKey, KeySlot, Lockout, NewPassword,
+    NewUser, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy, Reservation,
+    Session, Subject, User, UserPatch, Vault, VaultStatus,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
-    Clock, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail, Mailer,
-    PasswordHasher, Ports, ReplayRepository, SessionRepository, SystemClock, TokenIssuer,
-    UserRepository,
+    Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
+    Mailer, PasswordHasher, Ports, ReplayRepository, SessionRepository, SystemClock, TokenIssuer,
+    UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, LoginGuard, MicrosoftService, NewAccount,
-    OidcProvider, OidcService, PasswordService, RateLimiter, Registration, SessionService,
-    SetupStatus, SignedIn, Slot, UserChanges,
+    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MicrosoftService,
+    NewAccount, NewVault, OidcProvider, OidcService, PasswordService, RateLimiter, Registration,
+    Rotation, SessionService, SetupStatus, SignedIn, Slot, SlotInput, UserChanges, VaultChange,
+    VaultService,
 };
 pub use crate::values::{
-    Assurance, AuthMethod, ChallengeId, ClientInfo, DisplayName, Email, IpRange, Page, Password,
-    Role, SessionId, SessionToken, TokenHash, UserId, Username,
+    Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, IpRange,
+    KdfParams, Kid, Label, Page, Password, PrfSalt, Proof, Role, Salt, Scheme, Seal, SessionId,
+    SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier, Wrap,
 };

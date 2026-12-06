@@ -1,0 +1,690 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
+
+use super::*;
+use crate::config::AuthConfig;
+use crate::services::AuthService;
+use crate::services::fixture::Harness;
+use crate::testing::Fakes;
+use crate::values::base64::encode;
+
+const PASSPHRASE_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
+const RECOVERY_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000002";
+const KEY_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000003";
+
+struct Setup {
+    harness: Harness,
+    vault: Arc<VaultService>,
+    caller: Principal,
+}
+
+async fn setup() -> Setup {
+    let harness = Harness::with(AuthConfig::builder().vault(true)).await;
+    let vault = harness.auth.vault().expect("vault on").clone();
+    let caller = harness.root().await;
+    Setup {
+        harness,
+        vault,
+        caller,
+    }
+}
+
+fn wrap(byte: u8) -> String {
+    format!("{}.{}", encode(&[byte; 24]), encode(&[byte; 48]))
+}
+
+fn seal(byte: u8) -> String {
+    encode(&[byte; 32])
+}
+
+fn kid(byte: u8) -> String {
+    encode(&[byte; 16])
+}
+
+fn proof(byte: u8) -> String {
+    encode(&[byte; 32])
+}
+
+/// The verifier of [`proof`]`(byte)` under the fake digest.
+fn verifier(byte: u8) -> String {
+    encode(&Fakes::new().tokens.sha256(&[byte; 32]))
+}
+
+fn passphrase(id: &str, byte: u8) -> SlotInput {
+    SlotInput::new(id, "passphrase", "rsauth/v1", "Passphrase", wrap(byte)).kdf(KdfInput::new(
+        "argon2id",
+        65536,
+        10,
+        1,
+        encode(&[byte; 16]),
+    ))
+}
+
+fn recovery(id: &str, byte: u8) -> SlotInput {
+    SlotInput::new(id, "recovery_key", "rsauth/v1", "Recovery key", wrap(byte))
+}
+
+fn security_key(id: &str, byte: u8) -> SlotInput {
+    SlotInput::new(id, "security_key", "rsauth/v1", "Blue key", wrap(byte))
+        .security_key(encode(&[byte; 32]), encode(&[byte; 64]))
+}
+
+fn slot_id(index: usize) -> String {
+    format!("0195a2b4-7c1d-7e3f-8a9b-{index:012x}")
+}
+
+fn new_vault() -> NewVault {
+    NewVault::new(
+        kid(1),
+        verifier(1),
+        seal(1),
+        vec![recovery(RECOVERY_SLOT, 2), passphrase(PASSPHRASE_SLOT, 1)],
+    )
+}
+
+async fn created() -> Setup {
+    let setup = setup().await;
+    setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect("created");
+    setup
+}
+
+fn field(error: &AuthError) -> &str {
+    match error {
+        AuthError::Validation { field, .. } => field,
+        other => panic!("expected a validation error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn creates_a_vault_at_epoch_one() {
+    let setup = setup().await;
+    assert_eq!(
+        setup
+            .vault
+            .status(setup.caller.user_id)
+            .await
+            .expect("read"),
+        None
+    );
+    let vault = setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect("created");
+    assert_eq!(vault.epoch, 1);
+    assert_eq!(vault.kid.as_str(), kid(1));
+    let ids: Vec<_> = vault.slots.iter().map(|slot| slot.id.to_string()).collect();
+    assert_eq!(ids, [PASSPHRASE_SLOT, RECOVERY_SLOT], "sorted by id");
+    let stored = setup.vault.get(&setup.caller).await.expect("stored");
+    assert_eq!(stored, vault);
+    let status = setup
+        .vault
+        .status(setup.caller.user_id)
+        .await
+        .expect("read")
+        .expect("on");
+    assert_eq!(status, VaultStatus::new(vault.kid, 1));
+}
+
+#[tokio::test]
+async fn creating_needs_a_recent_sign_in() {
+    let setup = setup().await;
+    setup.harness.fakes.clock.advance(TimeDelta::minutes(11));
+    let error = setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect_err("stale");
+    assert!(matches!(error, AuthError::ReauthRequired));
+}
+
+#[tokio::test]
+async fn a_second_vault_is_refused() {
+    let setup = created().await;
+    let error = setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect_err("exists");
+    assert!(matches!(error, AuthError::VaultExists));
+}
+
+#[tokio::test]
+async fn pending_accounts_are_refused() {
+    let setup = setup().await;
+    let pending = setup.caller.clone().pending(true);
+    let error = setup
+        .vault
+        .create(&pending, new_vault())
+        .await
+        .expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending));
+    let error = setup.vault.get(&pending).await.expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending));
+}
+
+#[tokio::test]
+async fn reading_a_missing_vault_fails() {
+    let setup = setup().await;
+    let error = setup.vault.get(&setup.caller).await.expect_err("missing");
+    assert!(matches!(error, AuthError::VaultMissing));
+    let change = VaultChange::new(1, proof(1), seal(2)).remove(RECOVERY_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::VaultMissing));
+}
+
+#[tokio::test]
+async fn slot_sets_are_checked_on_create() {
+    let setup = setup().await;
+    let cases: Vec<(Vec<SlotInput>, &str)> = vec![
+        (vec![], "slots"),
+        (
+            vec![passphrase(PASSPHRASE_SLOT, 1), passphrase(RECOVERY_SLOT, 2)],
+            "slots",
+        ),
+        (
+            vec![recovery(RECOVERY_SLOT, 1), recovery(RECOVERY_SLOT, 2)],
+            "slots",
+        ),
+        (
+            vec![security_key(KEY_SLOT, 1), security_key(RECOVERY_SLOT, 1)],
+            "slots",
+        ),
+        (
+            (0..11)
+                .map(|index| recovery(&slot_id(index + 1), 1))
+                .collect(),
+            "slots",
+        ),
+        (
+            vec![SlotInput::new(
+                PASSPHRASE_SLOT,
+                "passphrase",
+                "rsauth/v1",
+                "",
+                wrap(1),
+            )],
+            "slots[0].kdf",
+        ),
+        (
+            vec![recovery(RECOVERY_SLOT, 1).kdf(KdfInput::new(
+                "argon2id",
+                65536,
+                10,
+                1,
+                encode(&[1; 16]),
+            ))],
+            "slots[0].kdf",
+        ),
+        (
+            vec![SlotInput::new(
+                KEY_SLOT,
+                "security_key",
+                "rsauth/v1",
+                "",
+                wrap(1),
+            )],
+            "slots[0].prfSalt",
+        ),
+        (
+            vec![recovery(RECOVERY_SLOT, 1).security_key(encode(&[1; 32]), encode(&[1; 8]))],
+            "slots[0].prfSalt",
+        ),
+        (
+            vec![passphrase(PASSPHRASE_SLOT, 1).kdf(KdfInput::new(
+                "argon2id",
+                1024,
+                10,
+                1,
+                encode(&[1; 16]),
+            ))],
+            "slots[0].kdf.m",
+        ),
+        (
+            vec![SlotInput::new(
+                RECOVERY_SLOT,
+                "password",
+                "rsauth/v1",
+                "",
+                wrap(1),
+            )],
+            "slots[0].kind",
+        ),
+        (
+            vec![SlotInput::new(
+                "not-a-uuid",
+                "recovery_key",
+                "rsauth/v1",
+                "",
+                wrap(1),
+            )],
+            "slots[0].id",
+        ),
+        (
+            vec![SlotInput::new(
+                RECOVERY_SLOT,
+                "recovery_key",
+                "rsauth/v1",
+                "",
+                "x.y",
+            )],
+            "slots[0].wrap",
+        ),
+    ];
+    for (slots, expected) in cases {
+        let input = NewVault::new(kid(1), verifier(1), seal(1), slots);
+        let error = setup
+            .vault
+            .create(&setup.caller, input)
+            .await
+            .expect_err(expected);
+        assert_eq!(field(&error), expected);
+    }
+    let error = setup
+        .vault
+        .create(
+            &setup.caller,
+            NewVault::new(
+                "short",
+                verifier(1),
+                seal(1),
+                vec![recovery(RECOVERY_SLOT, 1)],
+            ),
+        )
+        .await
+        .expect_err("kid");
+    assert_eq!(field(&error), "kid");
+    assert_eq!(
+        setup
+            .vault
+            .status(setup.caller.user_id)
+            .await
+            .expect("read"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_full_vault_is_accepted() {
+    let setup = setup().await;
+    let mut slots = vec![passphrase(PASSPHRASE_SLOT, 1)];
+    slots.extend((0..10).map(|index| recovery(&slot_id(100 + index), 2)));
+    slots.extend((0..10).map(|index| security_key(&slot_id(200 + index), index as u8 + 10)));
+    let vault = setup
+        .vault
+        .create(
+            &setup.caller,
+            NewVault::new(kid(1), verifier(1), seal(1), slots),
+        )
+        .await
+        .expect("21 slots");
+    assert_eq!(vault.slots.len(), 21);
+}
+
+#[tokio::test]
+async fn changes_need_the_proof() {
+    let setup = created().await;
+    let change = VaultChange::new(1, proof(9), seal(2)).remove(RECOVERY_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect_err("wrong proof");
+    assert!(matches!(error, AuthError::ProofInvalid));
+    let error = setup
+        .vault
+        .disable(&setup.caller, 1, &proof(9))
+        .await
+        .expect_err("wrong proof");
+    assert!(matches!(error, AuthError::ProofInvalid));
+    let error = setup
+        .vault
+        .disable(&setup.caller, 1, "short")
+        .await
+        .expect_err("bad proof");
+    assert_eq!(field(&error), "proof");
+    assert_eq!(setup.vault.get(&setup.caller).await.expect("kept").epoch, 1);
+}
+
+#[tokio::test]
+async fn stale_epochs_conflict() {
+    let setup = created().await;
+    let first = VaultChange::new(1, proof(1), seal(2)).insert(security_key(KEY_SLOT, 3));
+    setup
+        .vault
+        .change(&setup.caller, first)
+        .await
+        .expect("first device");
+    let second = VaultChange::new(1, proof(1), seal(3)).remove(RECOVERY_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, second)
+        .await
+        .expect_err("stale");
+    assert!(matches!(error, AuthError::VaultConflict));
+    let error = setup
+        .vault
+        .disable(&setup.caller, 1, &proof(1))
+        .await
+        .expect_err("stale");
+    assert!(matches!(error, AuthError::VaultConflict));
+    let vault = setup.vault.get(&setup.caller).await.expect("kept");
+    assert_eq!(vault.epoch, 2);
+    assert_eq!(vault.slots.len(), 3);
+}
+
+#[tokio::test]
+async fn changes_add_replace_and_remove_at_once() {
+    let setup = created().await;
+    setup
+        .vault
+        .used(&setup.caller, PASSPHRASE_SLOT)
+        .await
+        .expect("used");
+    let before = setup.vault.get(&setup.caller).await.expect("stored");
+    setup.harness.fakes.clock.advance(TimeDelta::minutes(30));
+    let change = VaultChange::new(1, proof(1), seal(5))
+        .remove(RECOVERY_SLOT)
+        .replace(passphrase(PASSPHRASE_SLOT, 7))
+        .insert(security_key(KEY_SLOT, 3));
+    let vault = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect("changed");
+    assert_eq!(vault.epoch, 2);
+    assert_eq!(vault.seal.as_str(), seal(5));
+    assert_eq!(vault.kid, before.kid, "the key stays");
+    let ids: Vec<_> = vault.slots.iter().map(|slot| slot.id.to_string()).collect();
+    assert_eq!(ids, [PASSPHRASE_SLOT, KEY_SLOT]);
+    let rewrapped = &vault.slots[0];
+    assert_eq!(rewrapped.wrap.as_str(), wrap(7));
+    assert_eq!(rewrapped.last_used_at, before.slots[0].last_used_at);
+    assert_eq!(rewrapped.created_at, before.slots[0].created_at);
+    assert!(rewrapped.updated_at > before.slots[0].updated_at);
+    assert_eq!(setup.vault.get(&setup.caller).await.expect("stored"), vault);
+}
+
+#[tokio::test]
+async fn changes_keep_the_rules() {
+    let setup = created().await;
+    let cases: Vec<(VaultChange, &str)> = vec![
+        (VaultChange::new(1, proof(1), seal(2)), "change"),
+        (
+            VaultChange::new(1, proof(1), seal(2)).insert(passphrase(KEY_SLOT, 3)),
+            "slots",
+        ),
+        (
+            VaultChange::new(1, proof(1), seal(2)).insert(recovery(RECOVERY_SLOT, 3)),
+            "add[0].id",
+        ),
+        (
+            VaultChange::new(1, proof(1), seal(2)).replace(recovery(PASSPHRASE_SLOT, 3)),
+            "replace[0].kind",
+        ),
+        (
+            VaultChange::new(1, proof(1), seal(2))
+                .remove(RECOVERY_SLOT)
+                .insert(recovery(RECOVERY_SLOT, 3)),
+            "add[0].id",
+        ),
+        (
+            VaultChange::new(1, proof(1), seal(2)).remove("bad"),
+            "remove[0]",
+        ),
+        (
+            VaultChange::new(1, proof(1), "bad").remove(RECOVERY_SLOT),
+            "seal",
+        ),
+    ];
+    for (change, expected) in cases {
+        let error = setup
+            .vault
+            .change(&setup.caller, change)
+            .await
+            .expect_err(expected);
+        assert_eq!(field(&error), expected);
+    }
+    let missing = VaultChange::new(1, proof(1), seal(2)).remove(KEY_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, missing)
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::NotFound { entity: "Slot" }));
+    let missing = VaultChange::new(1, proof(1), seal(2)).replace(security_key(KEY_SLOT, 1));
+    let error = setup
+        .vault
+        .change(&setup.caller, missing)
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::NotFound { entity: "Slot" }));
+    assert_eq!(setup.vault.get(&setup.caller).await.expect("kept").epoch, 1);
+}
+
+#[tokio::test]
+async fn the_last_slot_stays() {
+    let setup = created().await;
+    let change = VaultChange::new(1, proof(1), seal(2))
+        .remove(RECOVERY_SLOT)
+        .remove(PASSPHRASE_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect_err("last");
+    assert!(matches!(error, AuthError::LastSlot));
+    let change = VaultChange::new(1, proof(1), seal(2)).remove(RECOVERY_SLOT);
+    let vault = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect("one left");
+    assert_eq!(vault.slots.len(), 1);
+}
+
+#[tokio::test]
+async fn rotation_replaces_the_key() {
+    let setup = created().await;
+    let same = Rotation::new(
+        1,
+        proof(1),
+        NewVault::new(kid(1), verifier(2), seal(2), vec![recovery(KEY_SLOT, 4)]),
+    );
+    let error = setup
+        .vault
+        .rotate(&setup.caller, same)
+        .await
+        .expect_err("same kid");
+    assert_eq!(field(&error), "vault.kid");
+    let rotation = Rotation::new(
+        1,
+        proof(1),
+        NewVault::new(kid(2), verifier(2), seal(2), vec![recovery(KEY_SLOT, 4)]),
+    );
+    let vault = setup
+        .vault
+        .rotate(&setup.caller, rotation)
+        .await
+        .expect("rotated");
+    assert_eq!(vault.epoch, 2);
+    assert_eq!(vault.kid.as_str(), kid(2));
+    assert_eq!(vault.slots.len(), 1);
+    // The old key's proof no longer works; the new one does.
+    let error = setup
+        .vault
+        .disable(&setup.caller, 2, &proof(1))
+        .await
+        .expect_err("old proof");
+    assert!(matches!(error, AuthError::ProofInvalid));
+    setup
+        .vault
+        .disable(&setup.caller, 2, &proof(2))
+        .await
+        .expect("new proof");
+}
+
+#[tokio::test]
+async fn disabling_deletes_the_vault() {
+    let setup = created().await;
+    setup
+        .vault
+        .disable(&setup.caller, 1, &proof(1))
+        .await
+        .expect("disabled");
+    assert_eq!(
+        setup
+            .vault
+            .status(setup.caller.user_id)
+            .await
+            .expect("read"),
+        None
+    );
+    // A new vault can follow, with a new key.
+    setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect("created again");
+}
+
+#[tokio::test]
+async fn used_slots_record_the_time() {
+    let setup = created().await;
+    let now: DateTime<Utc> = setup.harness.fakes.clock.now();
+    setup
+        .vault
+        .used(&setup.caller, RECOVERY_SLOT)
+        .await
+        .expect("used");
+    let vault = setup.vault.get(&setup.caller).await.expect("stored");
+    let slot = vault
+        .slots
+        .iter()
+        .find(|slot| slot.id.to_string() == RECOVERY_SLOT)
+        .expect("slot");
+    assert_eq!(slot.last_used_at, Some(now));
+    assert_eq!(vault.epoch, 1, "metadata only");
+    let error = setup
+        .vault
+        .used(&setup.caller, KEY_SLOT)
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::NotFound { entity: "Slot" }));
+}
+
+#[tokio::test]
+async fn vaults_are_per_account() {
+    let setup = created().await;
+    let other = setup
+        .harness
+        .create(&setup.caller, "bob", crate::values::Role::User)
+        .await;
+    let signed = setup
+        .harness
+        .login("bob", crate::services::fixture::PASSWORD)
+        .await
+        .expect("bob signs in");
+    let bob = setup.harness.principal(&signed).await;
+    assert_eq!(bob.user_id, other.id);
+    let error = setup.vault.get(&bob).await.expect_err("own vault only");
+    assert!(matches!(error, AuthError::VaultMissing));
+    let change = VaultChange::new(1, proof(1), seal(2)).remove(RECOVERY_SLOT);
+    let error = setup
+        .vault
+        .change(&bob, change)
+        .await
+        .expect_err("not bob's");
+    assert!(matches!(error, AuthError::VaultMissing));
+}
+
+#[test]
+fn equality_is_constant_time_and_exact() {
+    assert!(same(&[1, 2, 3], &[1, 2, 3]));
+    assert!(!same(&[1, 2, 3], &[1, 2, 4]));
+    assert!(!same(&[1, 2], &[1, 2, 3]));
+}
+
+/// Vault ports that must stay untouched: every call panics.
+struct Sealed;
+
+#[async_trait]
+impl VaultRepository for Sealed {
+    async fn find(&self, _: UserId) -> AuthResult<Option<Vault>> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn status(&self, _: UserId) -> AuthResult<Option<VaultStatus>> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn insert(&self, _: &Vault) -> AuthResult<bool> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn save(&self, _: &Vault, _: i64) -> AuthResult<bool> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn delete(&self, _: UserId, _: i64) -> AuthResult<bool> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn touch(&self, _: UserId, _: SlotId, _: DateTime<Utc>) -> AuthResult<bool> {
+        panic!("the vault storage was called while the vault is off")
+    }
+}
+
+impl Digest for Sealed {
+    fn sha256(&self, _: &[u8]) -> [u8; 32] {
+        panic!("the vault digest was called while the vault is off")
+    }
+}
+
+#[tokio::test]
+async fn an_off_vault_has_no_service_and_touches_no_port() {
+    let fakes = Fakes::new();
+    let ports = fakes
+        .ports()
+        .vaults(Arc::new(Sealed))
+        .digest(Arc::new(Sealed));
+    let config = AuthConfig::builder()
+        .setup_token("setup-token-for-tests")
+        .build()
+        .expect("valid");
+    let auth = AuthService::new(ports, config).await.expect("starts");
+    assert!(auth.vault().is_none());
+    // Sign-in and everything shared still work.
+    let password = auth.password().expect("password sign-in");
+    let signed = password
+        .register(
+            crate::services::fixture::registration("root"),
+            Some("setup-token-for-tests"),
+            &crate::services::fixture::client(),
+        )
+        .await
+        .expect("registers");
+    auth.verify(signed.token.expose()).await.expect("verifies");
+}
+
+#[tokio::test]
+async fn an_on_vault_needs_its_ports() {
+    let fakes = Fakes::new();
+    let mut ports = fakes.ports();
+    ports.vaults = None;
+    let config = AuthConfig::builder()
+        .setup_token("setup-token-for-tests")
+        .vault(true)
+        .build()
+        .expect("valid");
+    let error = AuthService::new(ports, config)
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(error.code(), "INTERNAL_ERROR");
+}

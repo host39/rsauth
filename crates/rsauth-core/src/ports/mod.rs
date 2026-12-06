@@ -15,6 +15,7 @@ mod replays;
 mod sessions;
 mod tokens;
 mod users;
+mod vaults;
 
 use std::sync::Arc;
 
@@ -28,13 +29,14 @@ pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
 pub use crate::ports::tokens::TokenIssuer;
 pub use crate::ports::users::UserRepository;
+pub use crate::ports::vaults::{Digest, VaultRepository};
 
 /// The adapters the services run on. The `rsauth` facade fills it with the crypto and Postgres
 /// adapters; tests fill it with the in-memory fakes from the `testing` module.
 ///
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
-/// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`]),
+/// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`]),
 /// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
@@ -63,6 +65,10 @@ pub struct Ports {
     /// The record of exchanged ID tokens, shared by every instance; needed for OpenID Connect
     /// sign-in.
     pub replays: Option<Arc<dyn ReplayRepository>>,
+    /// Vaults and their slots; needed while the vault is on (`AUTH_VAULT`).
+    pub vaults: Option<Arc<dyn VaultRepository>>,
+    /// The hash of proofs of key possession; needed while the vault is on.
+    pub digest: Option<Arc<dyn Digest>>,
 }
 
 impl Ports {
@@ -86,6 +92,8 @@ impl Ports {
             mailer: None,
             keyed: None,
             replays: None,
+            vaults: None,
+            digest: None,
         }
     }
 
@@ -128,6 +136,20 @@ impl Ports {
     #[must_use]
     pub fn keyed(mut self, keyed: Arc<dyn KeyedHasher>) -> Self {
         self.keyed = Some(keyed);
+        self
+    }
+
+    /// The storage of end-to-end encryption vaults.
+    #[must_use]
+    pub fn vaults(mut self, vaults: Arc<dyn VaultRepository>) -> Self {
+        self.vaults = Some(vaults);
+        self
+    }
+
+    /// The hash of proofs of key possession, for the vault.
+    #[must_use]
+    pub fn digest(mut self, digest: Arc<dyn Digest>) -> Self {
+        self.digest = Some(digest);
         self
     }
 
