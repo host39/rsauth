@@ -16,3 +16,4 @@ To add a new ADR:
 - [004 - Functions First, Axum Opt-In, and the Name RsAuth](./004-functions-first.md)
 - [005 - OpenID Connect Sign-In by Issuer URL](./005-openid-connect.md)
 - [006 - Passwordless Email Sign-In with a Code and a Link](./006-email-sign-in.md)
+- [007 - End-to-End Encryption Key Vault](./007-e2ee-vault.md)

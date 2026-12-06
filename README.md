@@ -12,6 +12,7 @@ Reusable authentication and authorization for Rust applications on sqlx and Post
 - Microsoft Entra ID sign-in: the access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys, issuer, tenant, audience, scope, lifetime). The first sign-in of a person creates a pending account that the application or an administrator approves.
 - OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the web app runs the code flow with PKCE and exchanges the ID token once for an RsAuth session. Accounts are linked by issuer and subject, pending until approved like Microsoft ones.
 - Passwordless email sign-in: one mail holds a one-time code and a link, either of which signs in once. The application sends the mail through its own `Mailer`; RsAuth sends none itself.
+- An optional end-to-end encryption key vault (`AUTH_VAULT=true`, off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records, with the client side in `rsauth::vault` (feature `vault`). See [ADR-007](./docs/adr/007-e2ee-vault.md).
 - Username and password sign-in, with Argon2id password hashes.
 - Opaque bearer session tokens, stored only as SHA-256 hashes, so they are revocable immediately and need no signing keys.
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -178,6 +179,12 @@ Only the routes of the enabled sign-in methods exist (the Method column).
 | `POST /auth/microsoft/setup` | microsoft | Microsoft user, pending too | First administrator with `setupToken` |
 | `POST /auth/oidc/session` | oidc | public | `idToken`, `nonce`; returns token, expiry, and user |
 | `POST /auth/oidc/setup` | oidc | OpenID Connect user, pending too | First administrator with `setupToken` |
+| `GET /auth/vault` | vault | user | The caller's key vault (opaque header and slots) |
+| `POST /auth/vault` | vault | user, recent sign-in | Create the vault with its first slots |
+| `PATCH /auth/vault` | vault | user, proof | Add, replace, and remove slots in one step |
+| `POST /auth/vault/rotate` | vault | user, proof | Replace the data key and all slots |
+| `POST /auth/vault/disable` | vault | user, proof | Delete the vault |
+| `POST /auth/vault/slots/{id}/used` | vault | user | Record that a slot was used |
 
 With Microsoft sign-in, clients send the Microsoft access token as `Authorization: Bearer` on every request; there is no sign-in route. With OpenID Connect sign-in, clients exchange the provider's ID token once at `POST /auth/oidc/session` and then send the session token.
 
@@ -185,7 +192,7 @@ Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...]
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), the email settings while `email` is enabled (`AUTH_EMAIL_LINK_URL`, `AUTH_EMAIL_SECRET`, `AUTH_EMAIL_SECRET_PREVIOUS`, `AUTH_EMAIL_PRODUCT_NAME`, `AUTH_EMAIL_NEW_ACCOUNTS`, `AUTH_EMAIL_TTL_MINUTES`, `AUTH_EMAIL_PER_HOUR`, `AUTH_EMAIL_IP_PER_HOUR`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, `AUTH_RATE_LIMIT_PER_MINUTE`, and `AUTH_RECENT_SIGNIN_MINUTES`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), the email settings while `email` is enabled (`AUTH_EMAIL_LINK_URL`, `AUTH_EMAIL_SECRET`, `AUTH_EMAIL_SECRET_PREVIOUS`, `AUTH_EMAIL_PRODUCT_NAME`, `AUTH_EMAIL_NEW_ACCOUNTS`, `AUTH_EMAIL_TTL_MINUTES`, `AUTH_EMAIL_PER_HOUR`, `AUTH_EMAIL_IP_PER_HOUR`), `AUTH_VAULT` (default `false`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, `AUTH_RATE_LIMIT_PER_MINUTE`, and `AUTH_RECENT_SIGNIN_MINUTES`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
 
 ## Example Server
 
@@ -212,11 +219,12 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `microsoft`, and `oidc` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
+| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` (default), `axum`, `microsoft`, `oidc`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
 | `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError`, request helpers (`bearer`, `client_ip`) |
 | `crates/rsauth-crypto` | Argon2id hasher, session token issuer, and HMAC-SHA256 keyed hasher |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier and the HTTPS fetch of the tenant's signing keys |
 | `crates/rsauth-oidc` | OpenID Connect ID token verifier and the HTTPS fetch of the provider's discovery document and keys |
+| `crates/rsauth-vault` | Client side of the key vault: data key, slots, seal, proof, recovery keys, record encryption; pure Rust, builds for WebAssembly |
 | `crates/rsauth-postgres` | sqlx repositories and embedded migrations in the `auth` schema |
 | `crates/rsauth-contracts` | Request and response DTOs (serde, utoipa, optional ts-rs) |
 | `crates/rsauth-axum` | Opt-in axum adapter: router, guard layer, extractors, HTTP error responses |

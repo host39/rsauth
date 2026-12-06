@@ -8,7 +8,9 @@
 //!   application rows. It records what it wrote in a manifest.
 //! - `upgrade check` runs this version's migrate step on that database and checks, through the
 //!   facade, that everything the manifest lists still works, and that email sign-in works on the
-//!   upgraded schema (an administrator confirms an address and signs in with it).
+//!   upgraded schema (an administrator confirms an address and signs in with it), and that the
+//!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
+//!   and still accepts a change.
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -30,9 +32,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, Provider};
+use rsauth::vault::{Header, KdfParams, Keys, RecoveryKey, Secret, Slot, new_id, unlock};
 use rsauth::{
-    AuthConfig, AuthError, AuthResult, AuthService, ClientInfo, NewAccount, Page, PasswordService,
-    Principal, Registration, Role, RsAuth, UserChanges, UserId,
+    AuthConfig, AuthError, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount, NewVault,
+    Page, PasswordService, Principal, Registration, Role, RsAuth, SlotInput, UserChanges, UserId,
+    Vault, VaultChange,
 };
 use serde_json::{Value, json};
 use sqlx::migrate::MigrateDatabase;
@@ -48,11 +52,14 @@ const MANIFEST_VAR: &str = "RSAUTH_UPGRADE_MANIFEST";
 const DATABASE_PREFIX: &str = "rsauth_upgrade";
 
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
-/// added `microsoft`.
-const FORMAT: u64 = 2;
+/// added `microsoft`, format 3 added `vault`.
+const FORMAT: u64 = 3;
 
 const SETUP_TOKEN: &str = "upgrade-setup-token-0123456789";
 const WRONG_PASSWORD: &str = "not the right password";
+
+/// The sample vault's passphrase (test data; at least 12 characters).
+const VAULT_PASSPHRASE: &str = "upgrade vault sample passphrase";
 
 /// Wrong passwords that lock an account (`AUTH_LOCKOUT_THRESHOLD` of the seed).
 const LOCKOUT_THRESHOLD: usize = 2;
@@ -144,6 +151,7 @@ impl IdentityVerifier for SampleVerifier {
 async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
+    env.insert("AUTH_VAULT", "true");
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
     Ok(RsAuth::builder()
@@ -256,13 +264,12 @@ async fn seed(url: &str, manifest: &Path) -> Result {
             other => return Err(format!("upgrade.seed.failed unknown state {other}").into()),
         }
     }
-    for username in UNKNOWN_LOCKED {
-        lock(password_service, username, &client).await?;
-    }
+    lock_unknown(password_service, &client).await?;
     let microsoft = seed_microsoft(service).await?;
+    let vault = seed_vault(&auth, &admin, first).await?;
     seed_widgets(&pool, &ids).await?;
 
-    write(manifest, sessions, microsoft)?;
+    write(manifest, sessions, microsoft, vault)?;
     pool.close().await;
     tracing::info!(version = rsauth::VERSION, "upgrade.seed.done");
     Ok(())
@@ -281,7 +288,12 @@ async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
 }
 
 /// Writes the manifest of what `seed` stored.
-fn write(manifest: &Path, sessions: Vec<Value>, microsoft: Vec<Value>) -> Result {
+fn write(
+    manifest: &Path,
+    sessions: Vec<Value>,
+    microsoft: Vec<Value>,
+    vault: Vec<Value>,
+) -> Result {
     let accounts: Vec<Value> = ACCOUNTS
         .iter()
         .map(|(username, role, state)| {
@@ -300,6 +312,7 @@ fn write(manifest: &Path, sessions: Vec<Value>, microsoft: Vec<Value>) -> Result
         "sessions": sessions,
         "unknownLocked": UNKNOWN_LOCKED,
         "microsoft": microsoft,
+        "vault": vault,
         "widgets": WIDGETS.len(),
     });
     std::fs::write(manifest, serde_json::to_string_pretty(&written)?)?;
@@ -323,6 +336,125 @@ async fn seed_microsoft(service: &AuthService) -> Result<Vec<Value>> {
         }));
     }
     Ok(entries)
+}
+
+/// Test randomness for the client library: a xorshift stream seeded from the clock.
+fn random() -> impl FnMut(&mut [u8]) {
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |elapsed| {
+            u64::from(elapsed.subsec_nanos()) | 1
+        });
+    move |bytes: &mut [u8]| {
+        for byte in bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state.to_le_bytes()[0];
+        }
+    }
+}
+
+/// A client slot as the service takes it.
+fn slot_input(slot: &Slot) -> Result<SlotInput> {
+    let kind = serde_json::to_value(slot.kind)?;
+    let input = SlotInput::new(
+        slot.id.clone(),
+        kind.as_str().unwrap_or_default(),
+        slot.scheme.clone(),
+        slot.label.clone(),
+        slot.wrap.clone(),
+    );
+    Ok(match &slot.kdf {
+        Some(kdf) => input.kdf(KdfInput::new(
+            kdf.alg.clone(),
+            kdf.m,
+            kdf.t,
+            kdf.p,
+            kdf.salt.clone(),
+        )),
+        None => input,
+    })
+}
+
+/// The stored vault as the server's response carries it.
+fn to_header(vault: &Vault) -> Result<Header> {
+    let mut slots = Vec::new();
+    for slot in &vault.slots {
+        slots.push(Slot {
+            id: slot.id.to_string(),
+            kind: serde_json::from_value(json!(slot.kind.as_str()))?,
+            scheme: slot.scheme.as_str().to_owned(),
+            label: slot.label.as_str().to_owned(),
+            wrap: slot.wrap.as_str().to_owned(),
+            kdf: slot.kdf.as_ref().map(|kdf| KdfParams {
+                alg: kdf.alg.clone(),
+                m: kdf.memory,
+                t: kdf.passes,
+                p: kdf.lanes,
+                salt: kdf.salt.as_str().to_owned(),
+            }),
+            prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
+            credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
+        });
+    }
+    Ok(Header {
+        kid: vault.kid.as_str().to_owned(),
+        epoch: vault.epoch,
+        verifier: vault.verifier.as_str().to_owned(),
+        seal: vault.seal.as_str().to_owned(),
+        slots,
+    })
+}
+
+/// Creates the vault of `username` with the client library: a passphrase slot and a recovery key
+/// slot. Returns its manifest entry.
+async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result<Vec<Value>> {
+    let service = auth.vault().ok_or("upgrade.config.invalid vault is off")?;
+    let mut random = random();
+    let keys = Keys::generate(&mut random);
+    let recovery = RecoveryKey::generate(&mut random);
+    let (first, second) = (new_id(&mut random), new_id(&mut random));
+    let slots = vec![
+        keys.passphrase(&mut random, &first, "Passphrase", VAULT_PASSPHRASE)?,
+        keys.recovery(&mut random, &second, "Paper", &recovery)?,
+    ];
+    let request = keys.create(slots)?;
+    let inputs = request
+        .slots
+        .iter()
+        .map(slot_input)
+        .collect::<Result<Vec<_>>>()?;
+    let vault = service
+        .create(
+            caller,
+            NewVault::new(
+                request.kid.clone(),
+                request.verifier.clone(),
+                request.seal.clone(),
+                inputs,
+            ),
+        )
+        .await?;
+    keys.check(&to_header(&vault)?)?;
+    Ok(vec![json!({
+        "username": username,
+        "id": caller.user_id.to_string(),
+        "kid": vault.kid.as_str(),
+        "epoch": vault.epoch,
+        "passphrase": VAULT_PASSPHRASE,
+        "passphraseSlot": first,
+        "recoveryKey": recovery.format(),
+        "recoverySlot": second,
+    })])
+}
+
+/// Locks the usernames without an account.
+async fn lock_unknown(service: &PasswordService, client: &ClientInfo) -> Result {
+    for username in UNKNOWN_LOCKED {
+        lock(service, username, client).await?;
+    }
+    Ok(())
 }
 
 /// Fails sign-in until the lockout holds, then makes sure even the right password is refused.
@@ -370,14 +502,7 @@ async fn check(url: &str, manifest: &Path) -> Result {
     let password_service = passwords(&auth)?;
     let client = client();
 
-    for session in entries(&manifest, "sessions") {
-        let username = text(&session, "username")?;
-        let principal = service
-            .verify(text(&session, "token")?)
-            .await
-            .map_err(|error| format!("upgrade.check.failed session of {username}: {error}"))?;
-        assert_eq!(principal.username.as_str(), username, "session owner");
-    }
+    check_sessions(service, &manifest).await?;
     let admin = check_accounts(service, password_service, &manifest, &client).await?;
     for username in entries(&manifest, "unknownLocked") {
         let username = username.as_str().unwrap_or_default();
@@ -387,6 +512,7 @@ async fn check(url: &str, manifest: &Path) -> Result {
         expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
     }
     check_microsoft(service, &manifest).await?;
+    check_vault(&auth, &manifest).await?;
     let (_, total) = auth.admin().list(&admin, Page::default()).await?;
     let accounts = entries(&manifest, "accounts").len() + entries(&manifest, "microsoft").len();
     assert_eq!(
@@ -404,6 +530,19 @@ async fn check(url: &str, manifest: &Path) -> Result {
         version = rsauth::VERSION,
         "upgrade.check.done"
     );
+    Ok(())
+}
+
+/// Every seeded session token still identifies its account.
+async fn check_sessions(service: &AuthService, manifest: &Value) -> Result {
+    for session in entries(manifest, "sessions") {
+        let username = text(&session, "username")?;
+        let principal = service
+            .verify(text(&session, "token")?)
+            .await
+            .map_err(|error| format!("upgrade.check.failed session of {username}: {error}"))?;
+        assert_eq!(principal.username.as_str(), username, "session owner");
+    }
     Ok(())
 }
 
@@ -431,6 +570,82 @@ async fn check_microsoft(service: &AuthService, manifest: &Value) -> Result {
             identity["pending"].as_bool(),
             "pending state of {subject}"
         );
+    }
+    Ok(())
+}
+
+/// The key vault `seed` stored (format 3 and later) is unchanged, its seal verifies, it unlocks
+/// with the passphrase and with the recovery key, and it still accepts a change.
+async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
+    for entry in entries(manifest, "vault") {
+        let username = text(&entry, "username")?;
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            format!("upgrade.check.failed vault of {username} {what}: {error}")
+        };
+        let service = auth.vault().ok_or("upgrade.config.invalid vault is off")?;
+        let token = entries(manifest, "sessions")
+            .iter()
+            .find(|session| session["username"].as_str() == Some(username))
+            .and_then(|session| session["token"].as_str().map(str::to_owned))
+            .ok_or_else(|| {
+                format!("upgrade.check.failed no session of {username} for its vault")
+            })?;
+        let caller = auth.service().verify(&token).await?;
+        assert_eq!(
+            caller.user_id.to_string(),
+            text(&entry, "id")?,
+            "vault owner"
+        );
+        let stored = service
+            .get(&caller)
+            .await
+            .map_err(|error| failed("is missing", &error))?;
+        let header = to_header(&stored)?;
+        assert_eq!(header.kid, text(&entry, "kid")?, "vault key id");
+        assert_eq!(
+            Some(header.epoch),
+            entry["epoch"].as_i64(),
+            "vault epoch of {username}"
+        );
+        let (passphrase, recovery) = (
+            text(&entry, "passphraseSlot")?,
+            text(&entry, "recoverySlot")?,
+        );
+        for id in [passphrase, recovery] {
+            if !header.slots.iter().any(|slot| slot.id == id) {
+                return Err(
+                    format!("upgrade.check.failed vault slot {id} of {username} is gone").into(),
+                );
+            }
+        }
+        let by_passphrase = unlock(
+            &header,
+            passphrase,
+            &Secret::Passphrase(text(&entry, "passphrase")?),
+            &[],
+        )
+        .map_err(|error| failed("does not unlock with its passphrase", &error))?;
+        let key = RecoveryKey::parse(text(&entry, "recoveryKey")?)?;
+        let by_recovery = unlock(&header, recovery, &Secret::RecoveryKey(&key), &[])
+            .map_err(|error| failed("does not unlock with its recovery key", &error))?;
+        assert_eq!(
+            by_passphrase.key(),
+            by_recovery.key(),
+            "both slots hold the data key"
+        );
+        by_passphrase.check(&header)?;
+
+        let added = by_passphrase.recovery(&mut random(), &new_id(&mut random()), "Spare", &key)?;
+        let (change, expected) = by_passphrase.change(&header).insert(added).finish()?;
+        let mut request = VaultChange::new(change.epoch, change.proof.clone(), change.seal.clone());
+        for slot in &change.add {
+            request = request.insert(slot_input(slot)?);
+        }
+        let changed = service
+            .change(&caller, request)
+            .await
+            .map_err(|error| failed("refuses a change", &error))?;
+        assert_eq!(to_header(&changed)?, expected, "vault after the change");
     }
     Ok(())
 }

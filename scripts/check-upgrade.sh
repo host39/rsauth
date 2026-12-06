@@ -91,9 +91,15 @@ export RSAUTH_UPGRADE_DATABASE_URL="${RSAUTH_UPGRADE_DATABASE_URL:-${RUSTAUTH_UP
 export RUSTAUTH_UPGRADE_DATABASE_URL="$RSAUTH_UPGRADE_DATABASE_URL"
 export RUSTAUTH_UPGRADE_MANIFEST="$RSAUTH_UPGRADE_MANIFEST"
 
+# The current harness needs the `vault` feature (the sample key vault); an older release has no
+# such feature, so it seeds with `testing` only.
+seed_features=testing
+if [ "$seed_dir" = "$root" ]; then
+  seed_features=testing,vault
+fi
 # Run from the release's own directory, so its rust-toolchain.toml and Cargo.lock apply.
-(cd "$seed_dir" && cargo run --locked -p "$seed_package" --features testing --example upgrade -- seed)
-cargo run --locked -p rsauth --features testing --example upgrade -- check
+(cd "$seed_dir" && cargo run --locked -p "$seed_package" --features "$seed_features" --example upgrade -- seed)
+cargo run --locked -p rsauth --features testing,vault --example upgrade -- check
 make test-db DATABASE_URL="$RSAUTH_UPGRADE_DATABASE_URL"
 
 if [ -n "$previous" ]; then

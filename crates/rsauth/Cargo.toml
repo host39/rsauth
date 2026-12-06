@@ -72,8 +72,9 @@ utoipa = { workspace = true }
 # previous release tag runs its `seed`, the current code its `check`.
 [[example]]
 name = "upgrade"
-# `testing` for `RsAuthBuilder::microsoft_verifier` (the harness stands in for Microsoft).
-required-features = ["postgres", "testing"]
+# `testing` for `RsAuthBuilder::microsoft_verifier` (the harness stands in for Microsoft), `vault`
+# for the client library that builds the sample key vault.
+required-features = ["postgres", "testing", "vault"]
 
 [lints]
 workspace = true
