@@ -9,10 +9,12 @@
 //!
 //! This crate must not depend on HTTP or database crates (`make boundaries`).
 
+pub mod digest;
 pub mod hasher;
 pub mod keyed;
 pub mod tokens;
 
+pub use crate::digest::ShaDigest;
 pub use crate::hasher::Argon2Hasher;
 pub use crate::keyed::HmacHasher;
 pub use crate::tokens::RandomTokens;
