@@ -6,6 +6,7 @@
 
 mod emails;
 mod identities;
+mod mfa;
 mod migrate;
 mod newer;
 mod replays;

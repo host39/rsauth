@@ -35,8 +35,8 @@ impl SessionRepository for SqlxSessionRepository {
             .collect();
         sqlx::query(concat!(
             "INSERT INTO auth.sessions (created_at, last_used_at, expires_at, id, user_id, ",
-            "token_hash, assurance, ip, user_agent, methods) ",
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::inet, $9, $10)"
+            "token_hash, assurance, ip, user_agent, methods, stepped_up_at) ",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8::inet, $9, $10, $11)"
         ))
         .bind(session.created_at)
         .bind(session.last_used_at)
@@ -48,6 +48,7 @@ impl SessionRepository for SqlxSessionRepository {
         .bind(session.ip.map(|ip| ip.to_string()))
         .bind(&session.user_agent)
         .bind(methods)
+        .bind(session.stepped_up_at)
         .execute(&self.pool)
         .await
         .map_err(|error| {
