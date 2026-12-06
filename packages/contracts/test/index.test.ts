@@ -13,6 +13,7 @@ import {
   emailVerifyRequestSchema,
   errorResponseSchema,
   hasRole,
+  isMfaChallenge,
   MFA_FACTORS,
   mfaChallengeBodySchema,
   mfaCodeRequestSchema,
@@ -360,6 +361,27 @@ test("two-factor sign-in answers a challenge and skips unknown factor kinds", ()
   assert.deepEqual(body.data.factors, ["totp", "recovery_code"]);
   const status = { ...body.data, status: "something_new" };
   assert.equal(mfaChallengeBodySchema.safeParse({ data: status }).success, false);
+});
+
+test("isMfaChallenge tells a second step from a session", () => {
+  const step = mfaChallengeBodySchema.parse({
+    data: {
+      status: "mfa_enrollment_required",
+      challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      factors: [],
+      expiresAt: "2026-12-06T18:20:34.680729334Z",
+    },
+  }).data;
+  assert.equal(isMfaChallenge(step), true);
+  if (isMfaChallenge(step)) assert.equal(step.status, "mfa_enrollment_required");
+  const session = signInBodySchema.parse({
+    data: {
+      token: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      expiresAt: "2026-12-26T18:15:34.680729334Z",
+      user: admin,
+    },
+  }).data;
+  assert.equal(isMfaChallenge(session), false);
 });
 
 test("two-factor requests need a code, and the challenge only where the step uses it", () => {

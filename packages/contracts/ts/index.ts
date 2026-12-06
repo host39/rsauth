@@ -451,6 +451,17 @@ export const mfaChallengeResponseSchema = z.object({
   expiresAt: timestamp,
 }) satisfies z.ZodType<MfaChallengeResponse>;
 
+/**
+ * Whether the `data` of a `POST /auth/login` or `POST /auth/email/verify` answer is a second
+ * step (`202`, no session yet) rather than a session (`200`). The HTTP status tells the same;
+ * this narrows the type where only the body is at hand.
+ */
+export function isMfaChallenge(
+  data: SignInResponse | MfaChallengeResponse
+): data is MfaChallengeResponse {
+  return "challenge" in data && "status" in data && !("token" in data);
+}
+
 /** The challenge of a second step, as the server accepts it. */
 const challenge = z.string().min(1).max(128);
 

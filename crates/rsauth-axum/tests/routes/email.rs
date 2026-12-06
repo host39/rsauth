@@ -255,3 +255,61 @@ async fn routes_exist_only_while_email_is_on() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+#[tokio::test]
+async fn verify_answers_as_before_while_mfa_is_off() {
+    let email = || {
+        EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+            .product("Example")
+            .new_accounts(EmailAccounts::Open)
+            .build()
+            .expect("valid")
+    };
+    let off = App::with(
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Email])
+            .email(email()),
+    )
+    .await;
+    let on = App::with(
+        AuthConfig::builder()
+            .methods(vec![AuthMethod::Email])
+            .email(email())
+            .mfa(
+                rsauth_core::MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                    .build()
+                    .expect("valid"),
+            ),
+    )
+    .await;
+    let without_id = |body: &serde_json::Value| {
+        let mut body = body.clone();
+        body["data"]["user"]["id"] = serde_json::Value::Null;
+        body
+    };
+    let mut answers = Vec::new();
+    for app in [&off, &on] {
+        start(app, JANE).await;
+        let mail = mailed(app, 1).await.remove(0);
+        let reply = app
+            .send(post("/auth/email/verify").json(json!({ "email": JANE, "code": mail.code() })))
+            .await;
+        answers.push(reply);
+    }
+    let (before, after) = (&answers[0], &answers[1]);
+    // While off: a `200` session body with exactly the fields it always had, never a `202`.
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    let mut keys: Vec<&str> = before.body["data"]
+        .as_object()
+        .expect("data")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["expiresAt", "token", "user"]);
+    assert!(before.body["data"]["user"].get("mfa").is_none());
+    assert!(before.body["data"].get("status").is_none());
+    // An account without a factor gets the very same answer while MFA is on.
+    assert_eq!(after.status, before.status);
+    assert_eq!(without_id(&after.body), without_id(&before.body));
+}
