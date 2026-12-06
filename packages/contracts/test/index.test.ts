@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import {
   AUTH_ERROR_CODES,
   authRoutes,
+  changeVaultRequestSchema,
   createUserRequestSchema,
   emailStartRequestSchema,
   emailVerifyRequestSchema,
@@ -23,6 +24,8 @@ import {
   updateUserRequestSchema,
   userBodySchema,
   userListBodySchema,
+  vaultBodySchema,
+  vaultSlotRequestSchema,
 } from "@rsauth/contracts";
 
 const admin = {
@@ -297,4 +300,35 @@ test("email sign-in takes a code with its address or the token of a link", () =>
   assert.equal(emailVerifyRequestSchema.safeParse({ token: "a-token" }).success, true);
   assert.equal(emailVerifyRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
   assert.equal(emailVerifyRequestSchema.safeParse({}).success, false);
+});
+
+test("vault requests refuse plaintext secrets and responses parse", () => {
+  assert.equal(authRoutes.vault, "/auth/vault");
+  assert.equal(authRoutes.vaultSlotUsed("a/b"), "/auth/vault/slots/a%2Fb/used");
+  assert.ok(AUTH_ERROR_CODES.includes("PROOF_INVALID"));
+  const slot = {
+    id: "0195a2b4-7c1d-7e3f-8a9b-000000000002",
+    kind: "recovery_key",
+    scheme: "rsauth/v1",
+    wrap: "AAAA.BBBB",
+  };
+  assert.equal(vaultSlotRequestSchema.safeParse(slot).success, true);
+  assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, recoveryKey: "x" }).success, false);
+  assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, kind: "password" }).success, false);
+  const change = { epoch: 1, proof: "AAAA", seal: "BBBB", remove: [slot.id] };
+  assert.equal(changeVaultRequestSchema.safeParse(change).success, true);
+  assert.equal(changeVaultRequestSchema.safeParse({ ...change, passphrase: "x" }).success, false);
+  const at = "2026-12-06T00:00:00Z";
+  const body = {
+    data: {
+      kid: "AAAA",
+      epoch: 2,
+      verifier: "BBBB",
+      seal: "CCCC",
+      slots: [{ ...slot, label: "", createdAt: at, updatedAt: at }],
+      createdAt: at,
+      updatedAt: at,
+    },
+  };
+  assert.equal(vaultBodySchema.safeParse(body).success, true);
 });
