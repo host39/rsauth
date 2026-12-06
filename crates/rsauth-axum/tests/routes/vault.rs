@@ -1,0 +1,174 @@
+//! The vault routes: mounted only while `AUTH_VAULT` is on, signed in, with the proof, epoch,
+//! and plaintext-secret rules of ADR-007.
+
+use axum::http::StatusCode;
+use rsauth_core::AuthConfig;
+use rsauth_core::ports::Digest;
+use rsauth_core::values::base64::encode;
+use serde_json::{Value, json};
+
+use crate::support::{App, get, patch, post};
+
+const PASSPHRASE: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
+const RECOVERY: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000002";
+
+fn wrap(byte: u8) -> String {
+    format!("{}.{}", encode(&[byte; 24]), encode(&[byte; 48]))
+}
+
+fn proof(byte: u8) -> String {
+    encode(&[byte; 32])
+}
+
+fn body(app: &App) -> Value {
+    json!({
+        "kid": encode(&[1; 16]),
+        "verifier": encode(&app.fakes.tokens.sha256(&[1; 32])),
+        "seal": encode(&[5; 32]),
+        "slots": [
+            {
+                "id": PASSPHRASE,
+                "kind": "passphrase",
+                "scheme": "rsauth/v1",
+                "label": "Passphrase",
+                "wrap": wrap(1),
+                "kdf": { "alg": "argon2id", "m": 65536, "t": 10, "p": 1, "salt": encode(&[1; 16]) },
+            },
+            { "id": RECOVERY, "kind": "recovery_key", "scheme": "rsauth/v1", "wrap": wrap(2) },
+        ],
+    })
+}
+
+async fn vault_app() -> (App, String) {
+    let app = App::with(AuthConfig::builder().vault(true)).await;
+    let token = app.root().await;
+    (app, token)
+}
+
+#[tokio::test]
+async fn an_off_vault_has_no_routes() {
+    let app = App::start().await;
+    let token = app.root().await;
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_ne!(reply.code(), "VAULT_MISSING");
+}
+
+#[tokio::test]
+async fn vault_routes_need_a_sign_in() {
+    let (app, _) = vault_app().await;
+    let reply = app.send(get("/auth/vault")).await;
+    reply.assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
+}
+
+#[tokio::test]
+async fn creates_reads_changes_and_disables() {
+    let (app, token) = vault_app().await;
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
+
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(body(&app)))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body["data"]["epoch"], 1);
+    assert_eq!(reply.body["data"]["slots"][0]["kdf"]["m"], 65536);
+    assert_eq!(reply.body["data"]["slots"][1]["label"], "");
+    assert!(reply.body["data"]["slots"][1].get("kdf").is_none());
+
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(body(&app)))
+        .await;
+    reply.assert_error(StatusCode::CONFLICT, "VAULT_EXISTS");
+
+    let used = format!("/auth/vault/slots/{RECOVERY}/used");
+    let reply = app.send(post(&used).token(&token)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+
+    let change =
+        json!({ "epoch": 1, "proof": proof(1), "seal": encode(&[6; 32]), "remove": [RECOVERY] });
+    let reply = app
+        .send(patch("/auth/vault").token(&token).json(change.clone()))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["data"]["epoch"], 2);
+    assert_eq!(
+        reply.body["data"]["slots"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // The same change again is stale.
+    let reply = app
+        .send(patch("/auth/vault").token(&token).json(change))
+        .await;
+    reply.assert_error(StatusCode::CONFLICT, "VAULT_CONFLICT");
+
+    let last =
+        json!({ "epoch": 2, "proof": proof(1), "seal": encode(&[7; 32]), "remove": [PASSPHRASE] });
+    let reply = app
+        .send(patch("/auth/vault").token(&token).json(last))
+        .await;
+    reply.assert_error(StatusCode::UNPROCESSABLE_ENTITY, "LAST_SLOT");
+
+    let wrong = json!({ "epoch": 2, "proof": proof(9) });
+    let reply = app
+        .send(post("/auth/vault/disable").token(&token).json(wrong))
+        .await;
+    reply.assert_error(StatusCode::FORBIDDEN, "PROOF_INVALID");
+
+    let disable = json!({ "epoch": 2, "proof": proof(1) });
+    let reply = app
+        .send(post("/auth/vault/disable").token(&token).json(disable))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
+}
+
+#[tokio::test]
+async fn rotation_swaps_the_key() {
+    let (app, token) = vault_app().await;
+    app.send(post("/auth/vault").token(&token).json(body(&app)))
+        .await;
+    let rotate = json!({
+        "epoch": 1,
+        "proof": proof(1),
+        "kid": encode(&[2; 16]),
+        "verifier": encode(&app.fakes.tokens.sha256(&[2; 32])),
+        "seal": encode(&[8; 32]),
+        "slots": [{ "id": RECOVERY, "kind": "recovery_key", "scheme": "rsauth/v1", "wrap": wrap(3) }],
+    });
+    let reply = app
+        .send(post("/auth/vault/rotate").token(&token).json(rotate))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["data"]["kid"], encode(&[2; 16]));
+    assert_eq!(reply.body["data"]["epoch"], 2);
+}
+
+#[tokio::test]
+async fn plaintext_secrets_are_refused() {
+    let (app, token) = vault_app().await;
+    let mut sent = body(&app);
+    sent["slots"][0]["passphrase"] = json!("correct horse battery staple");
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    let mut sent = body(&app);
+    sent["recoveryKey"] = json!("ABCDE-FGHJK");
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+}
+
+#[tokio::test]
+async fn invalid_values_name_their_field() {
+    let (app, token) = vault_app().await;
+    let mut sent = body(&app);
+    sent["slots"][1]["wrap"] = json!("not-a-wrap");
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    assert_eq!(
+        reply.body["field"], "slots[1].wrap",
+        "{}",
+        reply.body
+    );
+}
