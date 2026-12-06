@@ -1,0 +1,287 @@
+//! WebAssembly bindings to `rsauth-vault` (ADR-007) for the npm package `@rsauth/vault`, whose
+//! typed wrapper is `packages/vault/ts/index.ts`.
+//!
+//! Keys cross the boundary as the text of `Keys::export` (`kid.key`, base64url), which the
+//! application keeps in its secret store. Headers, slots and request bodies cross as the JSON the
+//! vault routes use. Errors are thrown as `Error`s whose `name` is the `VaultError` variant, so
+//! an application can tell a wrong secret from a forged vault. Randomness comes from
+//! `crypto.getRandomValues`.
+
+use js_sys::Error;
+use rsauth_vault::{
+    Header, Keys, RecoveryKey, Secret, Slot, VaultError, new_id, new_prf_salt, unlock,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
+use zeroize::Zeroizing;
+
+fn system(bytes: &mut [u8]) {
+    // The browser's generator does not fail; a platform without one cannot encrypt at all.
+    getrandom::fill(bytes).expect("the platform has a secure random generator");
+}
+
+fn thrown(error: VaultError) -> JsValue {
+    let name = match &error {
+        VaultError::Invalid(_) => "Invalid",
+        VaultError::WeakPassphrase(_) => "WeakPassphrase",
+        VaultError::RecoveryTypo => "RecoveryTypo",
+        VaultError::WrongSecret => "WrongSecret",
+        VaultError::Seal => "Seal",
+        VaultError::Rollback => "Rollback",
+        VaultError::UnknownScheme(_) => "UnknownScheme",
+        VaultError::MissingSlot => "MissingSlot",
+        VaultError::Damaged => "Damaged",
+        _ => "Invalid",
+    };
+    let error = Error::new(&error.to_string());
+    error.set_name(name);
+    error.into()
+}
+
+fn invalid(message: impl std::fmt::Display) -> JsValue {
+    thrown(VaultError::Invalid(message.to_string()))
+}
+
+fn read<T: DeserializeOwned>(value: JsValue) -> Result<T, JsValue> {
+    serde_wasm_bindgen::from_value(value).map_err(invalid)
+}
+
+fn write<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+    value.serialize(&serializer).map_err(invalid)
+}
+
+fn keys(text: &str) -> Result<Keys, JsValue> {
+    Keys::import(text).map_err(thrown)
+}
+
+/// A new data key and key id, as `kid.key`.
+#[wasm_bindgen(js_name = generateKeys)]
+pub fn generate_keys() -> String {
+    Keys::generate(&mut system).export().to_string()
+}
+
+/// The key id of `keys`.
+#[wasm_bindgen(js_name = keyId)]
+pub fn key_id(keys_text: &str) -> Result<String, JsValue> {
+    Ok(keys(keys_text)?.kid().to_string())
+}
+
+/// A new slot id (a random UUID).
+#[wasm_bindgen(js_name = newSlotId)]
+pub fn new_slot_id() -> String {
+    new_id(&mut system)
+}
+
+/// A new recovery key, formatted for the user to write down.
+#[wasm_bindgen(js_name = newRecoveryKey)]
+pub fn new_recovery_key() -> String {
+    RecoveryKey::generate(&mut system).format()
+}
+
+/// A new PRF salt for a security key slot (32 bytes).
+#[wasm_bindgen(js_name = newPrfSalt)]
+pub fn new_prf_salt_bytes() -> Vec<u8> {
+    new_prf_salt(&mut system).to_vec()
+}
+
+/// A passphrase slot (default Argon2id parameters, fresh salt). Throws `WeakPassphrase`.
+#[wasm_bindgen(js_name = passphraseSlot)]
+pub fn passphrase_slot(
+    keys_text: &str,
+    id: &str,
+    label: &str,
+    passphrase: &str,
+) -> Result<JsValue, JsValue> {
+    let passphrase = Zeroizing::new(passphrase.to_owned());
+    let slot = keys(keys_text)?
+        .passphrase(&mut system, id, label, &passphrase)
+        .map_err(thrown)?;
+    write(&slot)
+}
+
+/// A recovery key slot. Throws `RecoveryTypo` for a mistyped key.
+#[wasm_bindgen(js_name = recoverySlot)]
+pub fn recovery_slot(
+    keys_text: &str,
+    id: &str,
+    label: &str,
+    recovery: &str,
+) -> Result<JsValue, JsValue> {
+    let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
+    let slot = keys(keys_text)?
+        .recovery(&mut system, id, label, &recovery)
+        .map_err(thrown)?;
+    write(&slot)
+}
+
+/// A security key slot: `output` is the credential's WebAuthn PRF output on `prf_salt`.
+#[wasm_bindgen(js_name = securityKeySlot)]
+pub fn security_key_slot(
+    keys_text: &str,
+    id: &str,
+    label: &str,
+    credential_id: &[u8],
+    prf_salt: &[u8],
+    output: &[u8],
+) -> Result<JsValue, JsValue> {
+    let slot = keys(keys_text)?
+        .security_key(&mut system, id, label, credential_id, prf_salt, output)
+        .map_err(thrown)?;
+    write(&slot)
+}
+
+/// The `POST /auth/vault` body for `slots`.
+#[wasm_bindgen(js_name = createVault)]
+pub fn create_vault(keys_text: &str, slots: JsValue) -> Result<JsValue, JsValue> {
+    let slots: Vec<Slot> = read(slots)?;
+    write(&keys(keys_text)?.create(slots).map_err(thrown)?)
+}
+
+/// What unlocks a slot, as the wrapper passes it.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Unlock {
+    Passphrase { passphrase: String },
+    RecoveryKey { recovery: String },
+    SecurityKey { output: Vec<u8> },
+}
+
+/// The keys from slot `id` of `header`, after its seal checked. Throws `WrongSecret`, `Seal`,
+/// `RecoveryTypo`, `MissingSlot`, or `UnknownScheme`.
+#[wasm_bindgen]
+pub fn open(header: JsValue, id: &str, secret: JsValue) -> Result<String, JsValue> {
+    let header: Header = read(header)?;
+    let secret: Unlock = read(secret)?;
+    let opened = match &secret {
+        Unlock::Passphrase { passphrase } => {
+            let passphrase = Zeroizing::new(passphrase.clone());
+            unlock(&header, id, &Secret::Passphrase(&passphrase), &[])
+        }
+        Unlock::RecoveryKey { recovery } => {
+            let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
+            unlock(&header, id, &Secret::RecoveryKey(&recovery), &[])
+        }
+        Unlock::SecurityKey { output } => {
+            let output = Zeroizing::new(output.clone());
+            unlock(&header, id, &Secret::SecurityKey(&output), &[])
+        }
+    };
+    Ok(opened.map_err(thrown)?.export().to_string())
+}
+
+/// Checks a header with the keys: the seal (`Seal`) and that its epoch is not below `seen`, the
+/// highest epoch the application stored (`Rollback`).
+#[wasm_bindgen]
+pub fn check(keys_text: &str, header: JsValue, seen: f64) -> Result<(), JsValue> {
+    let header: Header = read(header)?;
+    keys(keys_text)?
+        .current(&header, seen as i64)
+        .map_err(thrown)
+}
+
+/// What a change does to the slots.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Edit {
+    #[serde(default)]
+    insert: Vec<Slot>,
+    #[serde(default)]
+    replace: Vec<Slot>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Edited {
+    change: rsauth_vault::Change,
+    header: Header,
+}
+
+/// The `PATCH /auth/vault` body (`change`) and the header the server will store (`header`).
+#[wasm_bindgen]
+pub fn change(keys_text: &str, header: JsValue, edit: JsValue) -> Result<JsValue, JsValue> {
+    let header: Header = read(header)?;
+    let edit: Edit = read(edit)?;
+    let keys = keys(keys_text)?;
+    let mut changes = keys.change(&header);
+    for slot in edit.insert {
+        changes = changes.insert(slot);
+    }
+    for slot in edit.replace {
+        changes = changes.replace(slot);
+    }
+    for id in edit.remove {
+        changes = changes.remove(id);
+    }
+    let (change, header) = changes.finish().map_err(thrown)?;
+    write(&Edited { change, header })
+}
+
+/// The `POST /auth/vault/rotate` body: `next` replaces `current` with `slots` (made with `next`).
+#[wasm_bindgen]
+pub fn rotate(
+    next: &str,
+    current: &str,
+    header: JsValue,
+    slots: JsValue,
+) -> Result<JsValue, JsValue> {
+    let header: Header = read(header)?;
+    let slots: Vec<Slot> = read(slots)?;
+    let rotation = keys(next)?
+        .rotate(&keys(current)?, &header, slots)
+        .map_err(thrown)?;
+    write(&rotation)
+}
+
+/// The `POST /auth/vault/disable` body.
+#[wasm_bindgen]
+pub fn disable(keys_text: &str, header: JsValue) -> Result<JsValue, JsValue> {
+    let header: Header = read(header)?;
+    write(&keys(keys_text)?.disable(&header).map_err(thrown)?)
+}
+
+#[derive(Serialize)]
+struct Sealed {
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+fn field_bytes(fields: &[String]) -> Vec<&[u8]> {
+    fields.iter().map(String::as_bytes).collect()
+}
+
+/// Encrypts `message` under the data key, bound to `label` and `fields`.
+#[wasm_bindgen]
+pub fn encrypt(
+    keys_text: &str,
+    label: &str,
+    fields: Vec<String>,
+    message: &[u8],
+) -> Result<JsValue, JsValue> {
+    let (nonce, ciphertext) =
+        keys(keys_text)?.encrypt(&mut system, label, &field_bytes(&fields), message);
+    write(&Sealed {
+        nonce: nonce.to_vec(),
+        ciphertext,
+    })
+}
+
+/// Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`.
+#[wasm_bindgen]
+pub fn decrypt(
+    keys_text: &str,
+    label: &str,
+    fields: Vec<String>,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let nonce: [u8; 24] = nonce
+        .try_into()
+        .map_err(|_| invalid("nonce must be 24 bytes"))?;
+    let plain = keys(keys_text)?
+        .decrypt(label, &field_bytes(&fields), &nonce, ciphertext)
+        .map_err(thrown)?;
+    Ok(plain.to_vec())
+}

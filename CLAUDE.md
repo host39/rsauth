@@ -13,6 +13,7 @@ Run these yourself from the repo root to verify work:
 | `make test` | `cargo test --workspace` + TypeScript tests |
 | `make boundaries` | Crate dependency rules in `boundaries.config.mjs`, and no HTTP or OpenAPI crate under the facade's default features (`scripts/check-defaults.sh`) |
 | `make contracts` | Regenerates `packages/contracts/ts/generated/` after contract changes |
+| `make vault` | Builds `@rsauth/vault` (`packages/vault/pkg`); `make type-check` and `make test` run it first |
 | `make package` | Installs `@rsauth/contracts` from git (the committed HEAD) into a scratch app and type-checks it |
 | `make check` | format + lint + type-check + test + boundaries |
 | `make ci` | lint + type-check + test + boundaries + contract drift + package check, without writes |
@@ -43,7 +44,9 @@ Run `make check` before considering work done. If a check needs infrastructure t
 | `crates/rsauth-contracts` | Request and response DTOs (serde + utoipa; `ts-rs` under the `ts` feature) |
 | `crates/rsauth-axum` | Opt-in axum adapter: router (`OpenApiRouter<S>` with its own state), guard layer, `AuthUser` extractors, `ConnectInfo` client info, `HttpError` responses; route tests in `tests/routes` |
 | `crates/rsauth` | Facade: `RsAuth::builder()` (the composition root, with the startup schema check), `migrate`, curated re-exports; features `postgres` (default), `axum`, `microsoft`, `oidc`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts`; `examples/upgrade.rs` is the upgrade harness of CI, not an integration example |
+| `crates/rsauth-vault-wasm` | wasm-bindgen bindings to `rsauth-vault` for `@rsauth/vault`; not published, no other rsauth crate |
 | `packages/contracts` | npm package `@rsauth/contracts`: generated TS types + Zod schemas |
+| `packages/vault` | npm package `@rsauth/vault`: `rsauth-vault` as WebAssembly with a typed wrapper; `make vault` builds `pkg/` (wasm32 target + `wasm-bindgen` CLI) |
 | `examples/server` | Minimal axum application that uses the facade (docs and smoke tests) |
 | `docs` | Design spec, integration guide, ADRs |
 

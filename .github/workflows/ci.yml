@@ -41,11 +41,12 @@ jobs:
       - name: Run markdownlint
         run: pnpm check:markdown
 
+      # @rsauth/vault needs its WebAssembly build: the vault job checks it.
       - name: Type check TypeScript
-        run: pnpm type-check
+        run: pnpm -r --filter '!rsauth' --filter '!@rsauth/vault' --parallel type-check
 
       - name: Run TypeScript tests
-        run: pnpm test
+        run: pnpm -r --filter '!rsauth' --filter '!@rsauth/vault' --if-present test
 
       - name: Install the contracts package from git in a scratch app
         run: bash scripts/check-package.sh
@@ -116,6 +117,55 @@ jobs:
           make contracts
           git diff --exit-code -- packages/contracts/ts/generated
           test -z "$(git ls-files --others --exclude-standard -- packages/contracts/ts/generated)"
+
+  vault:
+    # The npm package @rsauth/vault: rsauth-vault compiled to WebAssembly, its TypeScript wrapper,
+    # and the Rust test vectors checked from TypeScript.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Read the wasm-bindgen version
+        id: bindgen
+        run: echo "version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen CLI
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: wasm-bindgen-cli@${{ steps.bindgen.outputs.version }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the WebAssembly package
+        run: pnpm --filter @rsauth/vault build
+
+      - name: Type check and test the package
+        run: |
+          pnpm --filter @rsauth/vault type-check
+          pnpm --filter @rsauth/vault test
 
   upgrade:
     # "Upgrade Testing" in docs/design/rsauth.md: the previous release tag seeds a fresh

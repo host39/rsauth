@@ -1,4 +1,4 @@
-.PHONY: help install update lint format type-check test test-db test-upgrade boundaries contracts package check ci example clean
+.PHONY: help install update lint format type-check test vault test-db test-upgrade boundaries contracts package check ci example clean
 
 .DEFAULT_GOAL := help
 
@@ -18,6 +18,7 @@ help:
 	@echo "  format      Auto-fix formatting and lint"
 	@echo "  type-check  cargo check + tsc across the workspace"
 	@echo "  test        Rust and TypeScript unit tests"
+	@echo "  vault       Build @rsauth/vault (rsauth-vault as WebAssembly; needs the wasm32 target and wasm-bindgen CLI)"
 	@echo "  test-db     Tests that need Postgres (ignored by default; uses DATABASE_URL)"
 	@echo "  test-upgrade Seed with the previous release tag, then migrate and test with this code"
 	@echo "  boundaries  Enforce crate dependency rules"
@@ -48,15 +49,18 @@ format:
 	pnpm check:fix:all
 	pnpm check:markdown:fix
 
-type-check:
+type-check: vault
 	cargo check --workspace --all-targets --all-features
 	pnpm type-check
 
-test:
+test: vault
 	cargo test --workspace
 	@# Alone, without the features other members turn on: the facade as non-axum applications get it.
 	cargo test -p rsauth
 	pnpm test
+
+vault:
+	bash packages/vault/scripts/build.sh
 
 test-db:
 	DATABASE_URL=$(DATABASE_URL) cargo test --workspace --all-features -- --ignored

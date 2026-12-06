@@ -77,6 +77,10 @@ Clients fail closed on a slot kind they do not know (`SlotKind` is `#[non_exhaus
 
 `AUTH_VAULT=true` turns the vault on (off by default). While it is off, `RsAuth::vault()` is `None`, the axum router has no vault routes, and the vault ports are never called (a sealed-port test keeps it so). The tables exist either way, since migrations do not depend on configuration.
 
+### Web Clients
+
+The npm package `@rsauth/vault` is `rsauth-vault` compiled to WebAssembly (crate `rsauth-vault-wasm`), so browsers run the same code and test vectors as native clients instead of a second implementation. With the release build, the default Argon2id passphrase slot (64 MiB, 10 passes, one lane) takes about half a second in Node on a 2.1 GHz server core; phones and older laptops take longer.
+
 ## Consequences
 
 - **Trust on first use.** A client that has never held the DEK cannot tell a genuine vault from one the server made up, or tell "no vault" from the truth. Applications should show each account's encryption state, and a client that knows a key must refuse a header that turns encryption off or changes the key without a valid seal.
