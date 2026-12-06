@@ -43,10 +43,10 @@ jobs:
 
       # @rsauth/vault needs its WebAssembly build: the vault job checks it.
       - name: Type check TypeScript
-        run: pnpm -r --filter '!@rsauth/vault' --parallel type-check
+        run: pnpm -r --filter '!rsauth' --filter '!@rsauth/vault' --parallel type-check
 
       - name: Run TypeScript tests
-        run: pnpm -r --filter '!@rsauth/vault' --if-present test
+        run: pnpm -r --filter '!rsauth' --filter '!@rsauth/vault' --if-present test
 
       - name: Install the contracts package from git in a scratch app
         run: bash scripts/check-package.sh

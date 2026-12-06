@@ -94,7 +94,9 @@ let loading: Promise<unknown> | undefined;
 
 /** Loads the WebAssembly module (once). */
 export function loadVault(source?: VaultSource): Promise<unknown> {
-  loading ??= init(source === undefined ? undefined : { module_or_path: source });
+  if (loading === undefined) {
+    loading = init(source === undefined ? undefined : { module_or_path: source });
+  }
   return loading;
 }
 
