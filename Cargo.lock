@@ -1229,6 +1229,7 @@ dependencies = [
  "rsauth-oidc",
  "rsauth-postgres",
  "rsauth-vault",
+ "rsauth-webauthn",
  "serde_json",
  "sqlx",
  "thiserror",

@@ -33,7 +33,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, MfaCipher, MfaCrypto, Provider};
-use rsauth::vault::{Header, KdfParams, Keys, RecoveryKey, Secret, Slot, new_id, unlock};
+use rsauth::testing::FakeKeys;
+use rsauth::vault::{Header, KdfParams, Keys, RecoveryKey, Secret, Slot, encoding, new_id, unlock};
 use rsauth::{
     AuthConfig, AuthError, AuthMethod, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount,
     NewVault, Page, PasswordService, Principal, Registration, Role, RsAuth, SignIn, SlotInput,
@@ -53,8 +54,8 @@ const MANIFEST_VAR: &str = "RSAUTH_UPGRADE_MANIFEST";
 const DATABASE_PREFIX: &str = "rsauth_upgrade";
 
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
-/// added `microsoft`, format 3 added `vault`, format 4 added `mfa`.
-const FORMAT: u64 = 4;
+/// added `microsoft`, format 3 added `vault`, format 4 added `mfa`, format 5 added `passkeys`.
+const FORMAT: u64 = 5;
 
 /// The two-factor key of the harness (`AUTH_MFA_KEY`, test data): `seed` and `check` must use the
 /// same one, since it encrypts the authenticator secrets.
@@ -62,6 +63,16 @@ const MFA_KEY: &str = "dXBncmFkZS1oYXJuZXNzLW1mYS1rZXktMzItYnl0ZSE";
 
 /// The account `seed` gives an authenticator app and recovery codes.
 const MFA_ACCOUNT: &str = "guarded";
+
+/// The account `seed` gives a security key (its only primary factor) and recovery codes. The
+/// harness registers and asserts it with `rsauth::testing::FakeKeys`, whose formats are part of
+/// the contract between `seed` and `check`: the stored public key is what the fake's assertion
+/// signs with.
+const KEY_ACCOUNT: &str = "keyholder";
+
+/// The relying party of the sample key.
+const RP_ID: &str = "example.com";
+const RP_ORIGIN: &str = "https://example.com";
 
 const SETUP_TOKEN: &str = "upgrade-setup-token-0123456789";
 const WRONG_PASSWORD: &str = "not the right password";
@@ -155,19 +166,24 @@ impl IdentityVerifier for SampleVerifier {
     }
 }
 
-/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`].
+/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`], and
+/// security keys through `FakeKeys`.
 async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
     env.insert("AUTH_VAULT", "true");
     env.insert("AUTH_MFA", "true");
     env.insert("AUTH_MFA_KEY", MFA_KEY);
+    env.insert("AUTH_MFA_WEBAUTHN", "true");
+    env.insert("AUTH_WEBAUTHN_RP_ID", RP_ID);
+    env.insert("AUTH_WEBAUTHN_ORIGINS", RP_ORIGIN);
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
     Ok(RsAuth::builder()
         .pool(pool.clone())
         .config(AuthConfig::parse(&env)?)
         .microsoft_verifier(Arc::new(SampleVerifier))
+        .webauthn_verifier(Arc::new(FakeKeys))
         .build()
         .await?)
 }
@@ -260,9 +276,11 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     let microsoft = seed_microsoft(service).await?;
     let vault = seed_vault(&auth, &admin, first).await?;
     let mfa = seed_mfa(&auth, &admin).await?;
+    let passkeys = seed_passkeys(&auth, &admin).await?;
     seed_widgets(&pool, &ids).await?;
 
-    write(manifest, sessions, microsoft, vault, mfa)?;
+    let factors = Factors { mfa, passkeys };
+    write(manifest, sessions, microsoft, vault, factors)?;
     pool.close().await;
     tracing::info!(version = rsauth::VERSION, "upgrade.seed.done");
     Ok(())
@@ -312,13 +330,19 @@ async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
     Ok(())
 }
 
+/// The manifest entries of the second factors `seed` stored.
+struct Factors {
+    mfa: Vec<Value>,
+    passkeys: Vec<Value>,
+}
+
 /// Writes the manifest of what `seed` stored.
 fn write(
     manifest: &Path,
     sessions: Vec<Value>,
     microsoft: Vec<Value>,
     vault: Vec<Value>,
-    mfa: Vec<Value>,
+    factors: Factors,
 ) -> Result {
     let accounts: Vec<Value> = ACCOUNTS
         .iter()
@@ -339,7 +363,8 @@ fn write(
         "unknownLocked": UNKNOWN_LOCKED,
         "microsoft": microsoft,
         "vault": vault,
-        "mfa": mfa,
+        "mfa": factors.mfa,
+        "passkeys": factors.passkeys,
         "widgets": WIDGETS.len(),
     });
     std::fs::write(manifest, serde_json::to_string_pretty(&written)?)?;
@@ -537,6 +562,49 @@ async fn seed_mfa(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
     })])
 }
 
+/// Gives [`KEY_ACCOUNT`] a security key and recovery codes, the codes proven by the key.
+/// Returns its manifest entry.
+async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    let client = client();
+    let account = NewAccount::new(
+        KEY_ACCOUNT,
+        "Sample account",
+        password(KEY_ACCOUNT),
+        Role::User,
+    )?;
+    auth.admin().create(admin, account).await?;
+    let signed = passwords(auth)?
+        .login(KEY_ACCOUNT, password(KEY_ACCOUNT), &client)
+        .await?;
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let (credential, public) = (
+        b"upgrade-sample-key".as_slice(),
+        b"upgrade-public-key".as_slice(),
+    );
+    let options = mfa.register_options(&caller).await?;
+    let response = FakeKeys::attestation(credential, public, &options.challenge);
+    let key = mfa.register(&caller, &response, Some("Sample key")).await?;
+    // Registering stepped the session up; the key proves the change.
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let options = mfa.step_up_options(&caller).await?;
+    let assertion = FakeKeys::assertion(credential, public, &options.challenge, 1);
+    let codes = mfa.generate(&caller, &assertion, &client).await?;
+    Ok(vec![json!({
+        "username": KEY_ACCOUNT,
+        "password": password(KEY_ACCOUNT),
+        "id": caller.user_id.to_string(),
+        "keyId": key.id.to_string(),
+        "label": key.label,
+        "credentialId": encoding::encode(credential),
+        "publicKey": encoding::encode(public),
+        "signCount": 1,
+        "recoveryCodes": codes,
+    })])
+}
+
 /// Locks the usernames without an account.
 async fn lock_unknown(service: &PasswordService, client: &ClientInfo) -> Result {
     for username in UNKNOWN_LOCKED {
@@ -592,20 +660,16 @@ async fn check(url: &str, manifest: &Path) -> Result {
 
     check_sessions(service, &manifest).await?;
     let admin = check_accounts(service, password_service, &manifest, &client).await?;
-    for username in entries(&manifest, "unknownLocked") {
-        let username = username.as_str().unwrap_or_default();
-        let attempt = password_service
-            .login(username, WRONG_PASSWORD.to_owned(), &client)
-            .await;
-        expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
-    }
+    check_unknown(password_service, &manifest, &client).await?;
     check_microsoft(service, &manifest).await?;
     check_vault(&auth, &manifest).await?;
     check_mfa(&auth, &manifest).await?;
+    check_passkeys(&auth, &manifest).await?;
     let (_, total) = auth.admin().list(&admin, Page::default()).await?;
     let accounts = entries(&manifest, "accounts").len()
         + entries(&manifest, "microsoft").len()
-        + entries(&manifest, "mfa").len();
+        + entries(&manifest, "mfa").len()
+        + entries(&manifest, "passkeys").len();
     assert_eq!(
         total,
         u64::try_from(accounts)?,
@@ -621,6 +685,22 @@ async fn check(url: &str, manifest: &Path) -> Result {
         version = rsauth::VERSION,
         "upgrade.check.done"
     );
+    Ok(())
+}
+
+/// The usernames without an account are still locked.
+async fn check_unknown(
+    password_service: &PasswordService,
+    manifest: &Value,
+    client: &ClientInfo,
+) -> Result {
+    for username in entries(manifest, "unknownLocked") {
+        let username = username.as_str().unwrap_or_default();
+        let attempt = password_service
+            .login(username, WRONG_PASSWORD.to_owned(), client)
+            .await;
+        expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
+    }
     Ok(())
 }
 
@@ -786,6 +866,74 @@ async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
             usize::try_from(summary.recovery_codes)?,
             codes.len() - 1,
             "recovery codes left for {username}"
+        );
+    }
+    Ok(())
+}
+
+/// The account with a security key (format 5 and later) still needs its second step, the
+/// options allow its key, an assertion with a higher signature counter finishes the sign-in with
+/// an `aal2` session, and the key and its recovery codes are listed.
+async fn check_passkeys(auth: &RsAuth, manifest: &Value) -> Result {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    let password_service = passwords(auth)?;
+    let client = client();
+    for entry in entries(manifest, "passkeys") {
+        let username = text(&entry, "username")?;
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            format!("upgrade.check.failed key of {username} {what}: {error}")
+        };
+        let outcome = password_service
+            .sign_in(username, text(&entry, "password")?.to_owned(), &client)
+            .await
+            .map_err(|error| failed("sign-in", &error))?;
+        let SignIn::MfaRequired(step) = outcome else {
+            return Err(
+                format!("upgrade.check.failed {username} signed in with one factor").into(),
+            );
+        };
+        let credential = encoding::decode(text(&entry, "credentialId")?, "credentialId")?;
+        let public = encoding::decode(text(&entry, "publicKey")?, "publicKey")?;
+        let options = mfa
+            .sign_in_options(step.challenge.expose(), &client)
+            .await
+            .map_err(|error| failed("has no options", &error))?;
+        assert!(
+            options.allow.iter().any(|key| key.id == credential),
+            "the options of {username} allow its key"
+        );
+        let count = entry["signCount"].as_u64().unwrap_or_default() + 1;
+        let assertion = FakeKeys::assertion(
+            &credential,
+            &public,
+            &options.challenge,
+            u32::try_from(count)?,
+        );
+        let signed = mfa
+            .verify(step.challenge.expose(), &assertion, &client)
+            .await
+            .map_err(|error| failed("does not sign in", &error))?;
+        assert_eq!(signed.user.id.to_string(), text(&entry, "id")?, "account");
+        assert_eq!(
+            signed.session.methods,
+            [AuthMethod::Password, AuthMethod::WebAuthn],
+            "methods of the second step"
+        );
+        let caller = auth.service().verify(signed.token.expose()).await?;
+        let keys = mfa.passkeys(&caller).await?;
+        let key = keys
+            .iter()
+            .find(|key| key.id.to_string() == text(&entry, "keyId").unwrap_or_default())
+            .ok_or_else(|| format!("upgrade.check.failed key of {username} is not listed"))?;
+        assert_eq!(key.label, text(&entry, "label")?, "label");
+        assert_eq!(u64::from(key.sign_count), count, "signature counter");
+        let summary = mfa.summary(&signed.user, AuthMethod::Password).await?;
+        assert_eq!(
+            usize::try_from(summary.recovery_codes)?,
+            entries(&entry, "recoveryCodes").len(),
+            "recovery codes of {username}"
         );
     }
     Ok(())

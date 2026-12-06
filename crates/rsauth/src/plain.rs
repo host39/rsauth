@@ -356,6 +356,117 @@ async fn two_factor_sign_in_runs_without_a_framework() {
     assert!(matches!(error, crate::BuildError::MfaUnavailable { .. }));
 }
 
+/// Security keys by hand: options for the browser, its JSON fields decoded with
+/// `Attestation::decode` and `Assertion::decode`, and the key as the second step of sign-in.
+/// The verifier is core's `FakeKeys`.
+#[tokio::test]
+async fn security_keys_run_without_a_framework() {
+    use crate::{Assertion, Attestation, MfaConfig, SignIn, WebAuthnConfig};
+    use rsauth_core::testing::FakeKeys;
+    use rsauth_core::values::base64;
+
+    let relying_party =
+        WebAuthnConfig::builder("example.com", vec!["https://example.com".to_owned()])
+            .build()
+            .expect("valid relying party");
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .mfa(
+            MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                .webauthn(relying_party)
+                .build()
+                .expect("valid"),
+        )
+        .build()
+        .expect("valid config");
+    let auth = RsAuth::builder()
+        .ports(Fakes::new().ports())
+        .config(config.clone())
+        .build()
+        .await
+        .expect("built");
+    let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
+    let password = auth.password().expect("password sign-in");
+    let mfa = auth.mfa().expect("two-factor on");
+    assert!(mfa.webauthn());
+    let registration =
+        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
+    let signed = password
+        .register(registration, Some(SETUP), &client)
+        .await
+        .expect("registered");
+    let root = auth
+        .service()
+        .verify(signed.token.expose())
+        .await
+        .expect("verifies");
+    // What the browser sends back, as base64url text in `credential.toJSON()`.
+    let options = mfa.register_options(&root).await.expect("options");
+    let made = FakeKeys::attestation(b"key-1", b"public-1", &options.challenge);
+    let response = Attestation::decode(
+        &base64::encode(&made.credential_id),
+        &base64::encode(&made.client_data),
+        &base64::encode(&made.attestation_object),
+        vec!["usb".to_owned()],
+        Some(true),
+    )
+    .expect("valid fields");
+    let key = mfa
+        .register(&root, &response, Some("Desk key"))
+        .await
+        .expect("registers");
+    assert_eq!(key.label, "Desk key");
+    let outcome = password
+        .sign_in("root", PASSWORD.to_owned(), &client)
+        .await
+        .expect("correct password");
+    let SignIn::MfaRequired(step) = outcome else {
+        panic!("a second step");
+    };
+    let options = mfa
+        .sign_in_options(step.challenge.expose(), &client)
+        .await
+        .expect("options");
+    assert_eq!(options.allow.len(), 1);
+    let asserted = FakeKeys::assertion(b"key-1", b"public-1", &options.challenge, 1);
+    let assertion = Assertion::decode(
+        &base64::encode(&asserted.credential_id),
+        &base64::encode(&asserted.client_data),
+        &base64::encode(&asserted.authenticator_data),
+        &base64::encode(&asserted.signature),
+        None,
+    )
+    .expect("valid fields");
+    let signed = mfa
+        .verify(step.challenge.expose(), &assertion, &client)
+        .await
+        .expect("second factor");
+    assert_eq!(signed.session.assurance, crate::Assurance::Aal2);
+    let error = Assertion::decode("not base64!", "e30", "AAAA", "AAAA", None).expect_err("bad id");
+    assert_eq!(error.code(), "VALIDATION_ERROR");
+    // Without key storage the builder refuses to start; without a verifier only when the
+    // `webauthn` feature cannot supply one.
+    let mut ports = Fakes::new().ports();
+    ports.passkeys = None;
+    let error = RsAuth::builder()
+        .ports(ports)
+        .config(config.clone())
+        .build()
+        .await
+        .expect_err("no storage");
+    assert!(matches!(error, crate::BuildError::MfaUnavailable { .. }));
+    let mut ports = Fakes::new().ports();
+    ports.webauthn = None;
+    let built = RsAuth::builder().ports(ports).config(config).build().await;
+    if cfg!(feature = "webauthn") {
+        let auth = built.expect("the built-in verifier");
+        assert!(auth.mfa().expect("two-factor on").webauthn());
+    } else {
+        let error = built.expect_err("no verifier");
+        assert!(matches!(error, crate::BuildError::MfaUnavailable { .. }));
+    }
+}
+
 /// What the client library makes, the service accepts, and what the service stores, the client
 /// checks: the two halves agree on the formats, the sort order, and the proof.
 #[cfg(all(feature = "vault", feature = "crypto"))]
