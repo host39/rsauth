@@ -33,6 +33,7 @@ migrate = ["dep:rsauth-postgres", "dep:sqlx"]
 postgres = ["crypto", "migrate"]
 # In-memory fakes of every port (`rsauth::testing`), for application tests without Postgres.
 testing = ["rsauth-core/testing"]
+vault = ["dep:rsauth-vault"]
 # `ts_rs::TS` derives on the contracts, for applications that export TypeScript bindings.
 ts = ["contracts", "rsauth-contracts/ts"]
 
@@ -44,6 +45,7 @@ rsauth-crypto = { workspace = true, optional = true }
 rsauth-microsoft = { workspace = true, optional = true }
 rsauth-oidc = { workspace = true, optional = true }
 rsauth-postgres = { workspace = true, optional = true }
+rsauth-vault = { workspace = true, optional = true }
 # Names `PgPool` in the builder; the application picks the TLS backend.
 sqlx = { workspace = true, optional = true, features = ["postgres"] }
 thiserror = { workspace = true }

@@ -269,3 +269,142 @@ async fn the_vault_runs_only_while_it_is_on() {
         .expect_err("no storage");
     assert!(matches!(error, crate::BuildError::VaultUnavailable { .. }));
 }
+
+/// What the client library makes, the service accepts, and what the service stores, the client
+/// checks: the two halves agree on the formats, the sort order, and the proof.
+#[cfg(all(feature = "vault", feature = "crypto"))]
+#[tokio::test]
+async fn the_client_library_and_the_service_agree() {
+    use crate::vault::{Header, Keys, RecoveryKey, Secret, new_id, unlock};
+    use crate::{NewVault, SlotInput, VaultChange};
+
+    fn input(slot: &crate::vault::Slot) -> SlotInput {
+        let kind = serde_json::to_value(slot.kind).expect("kind");
+        let input = SlotInput::new(
+            slot.id.clone(),
+            kind.as_str().expect("text"),
+            slot.scheme.clone(),
+            slot.label.clone(),
+            slot.wrap.clone(),
+        );
+        match (&slot.prf_salt, &slot.credential_id) {
+            (Some(salt), Some(id)) => input.security_key(salt.clone(), id.clone()),
+            _ => input,
+        }
+    }
+
+    /// The stored vault as the server's response carries it.
+    fn header(vault: &crate::Vault) -> Header {
+        Header {
+            kid: vault.kid.as_str().to_owned(),
+            epoch: vault.epoch,
+            verifier: vault.verifier.as_str().to_owned(),
+            seal: vault.seal.as_str().to_owned(),
+            slots: vault
+                .slots
+                .iter()
+                .map(|slot| crate::vault::Slot {
+                    id: slot.id.to_string(),
+                    kind: serde_json::from_value(serde_json::json!(slot.kind.as_str()))
+                        .expect("kind"),
+                    scheme: slot.scheme.as_str().to_owned(),
+                    label: slot.label.as_str().to_owned(),
+                    wrap: slot.wrap.as_str().to_owned(),
+                    kdf: None,
+                    prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
+                    credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
+                })
+                .collect(),
+        }
+    }
+
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .vault(true)
+        .build()
+        .expect("valid config");
+    let fakes = Fakes::new();
+    let auth = RsAuth::builder()
+        .ports(
+            fakes
+                .ports()
+                .digest(std::sync::Arc::new(crate::ports::ShaDigest)),
+        )
+        .config(config)
+        .build()
+        .await
+        .expect("built");
+    let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
+    let password = auth.password().expect("password");
+    let registration = Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid");
+    let signed = password
+        .register(registration, Some(SETUP), &client)
+        .await
+        .expect("first account");
+    let caller = auth
+        .service()
+        .verify(signed.token.expose())
+        .await
+        .expect("verified");
+
+    let mut counter = 0u8;
+    let mut random = move |bytes: &mut [u8]| {
+        for byte in bytes {
+            counter = counter.wrapping_add(13);
+            *byte = counter;
+        }
+    };
+    let keys = Keys::generate(&mut random);
+    let recovery = RecoveryKey::generate(&mut random);
+    let (first, second) = (new_id(&mut random), new_id(&mut random));
+    let slots = vec![
+        keys.recovery(&mut random, &first, " Paper ", &recovery)
+            .expect("slot"),
+        keys.recovery(&mut random, &second, "Safe", &recovery)
+            .expect("slot"),
+    ];
+    let request = keys.create(slots).expect("request");
+    let vault = auth
+        .vault()
+        .expect("vault on")
+        .create(
+            &caller,
+            NewVault::new(
+                request.kid.clone(),
+                request.verifier.clone(),
+                request.seal.clone(),
+                request.slots.iter().map(input).collect(),
+            ),
+        )
+        .await
+        .expect("stored");
+    let stored = header(&vault);
+    keys.check(&stored).expect("the stored header checks");
+    let id = stored.slots[0].id.clone();
+    let opened = unlock(&stored, &id, &Secret::RecoveryKey(&recovery), &[]).expect("unlocks");
+    assert_eq!(opened.key(), keys.key());
+
+    // A change made by the client is accepted with its proof and checks afterwards.
+    let third = new_id(&mut random);
+    let added = keys
+        .security_key(&mut random, &third, "Key", &[4; 32], &[5; 32], &[6; 32])
+        .expect("slot");
+    let (change, expected) = keys
+        .change(&stored)
+        .remove(id)
+        .insert(added.clone())
+        .finish()
+        .expect("change");
+    let mut core = VaultChange::new(change.epoch, change.proof.clone(), change.seal.clone());
+    core.add = change.add.iter().map(input).collect();
+    core.remove = change.remove.clone();
+    let vault = auth
+        .vault()
+        .expect("vault on")
+        .change(&caller, core)
+        .await
+        .expect("accepted");
+    let stored = header(&vault);
+    assert_eq!(stored, expected);
+    keys.check(&stored).expect("checks");
+}

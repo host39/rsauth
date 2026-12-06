@@ -86,6 +86,9 @@
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
+//! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
+//!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
+//!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
 //!
 //! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
 //! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
@@ -184,6 +187,17 @@ pub mod microsoft {
 #[cfg(feature = "oidc")]
 pub mod oidc {
     pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
+}
+
+/// The client side of the end-to-end encryption vault (ADR-007), for applications' clients
+/// (native, Tauri, WebAssembly): see `docs/integration.md`, "Encrypting Application Data".
+#[cfg(feature = "vault")]
+pub mod vault {
+    pub use rsauth_vault::{
+        Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, Legacy, NewVault, Random,
+        RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, encoding, frame, new_id,
+        new_prf_salt, unlock,
+    };
 }
 
 #[cfg(test)]

@@ -1,0 +1,48 @@
+//! `VaultError`: every failure of the client library. Messages are for people; none carries a
+//! secret.
+
+/// What went wrong. New variants may appear in any release.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VaultError {
+    /// A value has the wrong shape (base64url, length, parameters out of range).
+    #[error("{0}")]
+    Invalid(String),
+
+    /// The passphrase is shorter than the minimum.
+    #[error("The passphrase must have at least {0} characters.")]
+    WeakPassphrase(usize),
+
+    /// The typed recovery key has a typo (its checksum does not match).
+    #[error("The recovery key has a typo. Check it and try again.")]
+    RecoveryTypo,
+
+    /// The secret does not open the slot: a wrong passphrase, recovery key, or security key.
+    #[error("That does not unlock the encryption key.")]
+    WrongSecret,
+
+    /// The header's seal or verifier does not match the data key: the server changed, dropped,
+    /// or rolled back slots, or serves another key.
+    #[error(
+        "The encryption keys on the server were changed without the key. Stop syncing and check the account."
+    )]
+    Seal,
+
+    /// A slot uses a scheme no registered handler opens.
+    #[error("Unknown key slot scheme {0}.")]
+    UnknownScheme(String),
+
+    /// The header has no slot with the requested id.
+    #[error("The key slot does not exist.")]
+    MissingSlot,
+
+    /// A ciphertext does not open: damaged, changed, or made for another purpose or key.
+    #[error("The encrypted data is damaged or belongs to another key.")]
+    Damaged,
+}
+
+impl VaultError {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+}

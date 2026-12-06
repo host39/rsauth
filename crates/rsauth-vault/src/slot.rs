@@ -1,0 +1,292 @@
+//! Key slots: the data key wrapped under a key derived from the slot's secret, in the scheme
+//! `rsauth/v1` (ADR-007). [`Slot`] serializes as the server's slot request and reads its slot
+//! response (extra fields such as `lastUsedAt` are ignored).
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::encoding::{decode, decode_exact, encode};
+use crate::error::VaultError;
+use crate::frame::frame;
+use crate::kdf::KdfParams;
+use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
+use crate::recovery::RecoveryKey;
+use crate::{Random, random};
+
+/// The scheme of this library.
+pub const SCHEME: &str = "rsauth/v1";
+/// Longest label, in characters.
+pub const LABEL_CHARS: usize = 64;
+/// Size of a new PRF salt.
+pub const PRF_SALT_BYTES: usize = 32;
+
+const WRAP: &str = "rsauth/vault/wrap/v1";
+
+/// A slot's way to unlock the vault.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SlotKind {
+    Passphrase,
+    RecoveryKey,
+    SecurityKey,
+}
+
+impl SlotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passphrase => "passphrase",
+            Self::RecoveryKey => "recovery_key",
+            Self::SecurityKey => "security_key",
+        }
+    }
+}
+
+/// A slot as the server stores it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Slot {
+    /// A UUID, lowercase and hyphenated, chosen by the client ([`new_id`]).
+    pub id: String,
+    pub kind: SlotKind,
+    pub scheme: String,
+    /// Trimmed, at most 64 characters (the server stores it trimmed).
+    #[serde(default)]
+    pub label: String,
+    /// `nonce.ciphertext`.
+    pub wrap: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf: Option<KdfParams>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_salt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+}
+
+/// What unlocks a slot.
+pub enum Secret<'a> {
+    /// The passphrase as typed; it is normalized to Unicode NFC.
+    Passphrase(&'a str),
+    RecoveryKey(&'a RecoveryKey),
+    /// The WebAuthn PRF output of the slot's credential, evaluated on its `prf_salt`.
+    SecurityKey(&'a [u8]),
+}
+
+/// A new slot id: a random (version 4) UUID, lowercase and hyphenated.
+pub fn new_id(source: &mut dyn Random) -> String {
+    let mut bytes: [u8; 16] = random(source);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// A new PRF salt for a security key slot.
+pub fn new_prf_salt(source: &mut dyn Random) -> [u8; PRF_SALT_BYTES] {
+    random(source)
+}
+
+/// `label` as the server stores it: trimmed, at most 64 characters, no control characters.
+pub(crate) fn label(text: &str) -> Result<String, VaultError> {
+    let text = text.trim();
+    if text.chars().count() > LABEL_CHARS || text.chars().any(char::is_control) {
+        return Err(VaultError::invalid(
+            "label must have at most 64 characters and no control characters",
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+fn check_id(id: &str) -> Result<(), VaultError> {
+    let canonical = id.len() == 36
+        && id.char_indices().all(|(index, symbol)| match index {
+            8 | 13 | 18 | 23 => symbol == '-',
+            _ => symbol.is_ascii_digit() || ('a'..='f').contains(&symbol),
+        });
+    if canonical && id != "00000000-0000-0000-0000-000000000000" {
+        Ok(())
+    } else {
+        Err(VaultError::invalid(
+            "slot id must be a UUID in lowercase hyphenated form",
+        ))
+    }
+}
+
+impl Slot {
+    /// The slot's key from its secret, for the scheme `rsauth/v1`.
+    fn kek(&self, secret: &Secret<'_>) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
+        match (self.kind, secret) {
+            (SlotKind::Passphrase, Secret::Passphrase(passphrase)) => {
+                let kdf = self
+                    .kdf
+                    .as_ref()
+                    .ok_or_else(|| VaultError::invalid("a passphrase slot needs kdf"))?;
+                let stretched = kdf.derive(passphrase)?;
+                Ok(hkdf(
+                    stretched.as_ref(),
+                    None,
+                    "rsauth/vault/kek/passphrase/v1",
+                ))
+            }
+            (SlotKind::RecoveryKey, Secret::RecoveryKey(key)) => {
+                Ok(hkdf(key.bytes(), None, "rsauth/vault/kek/recovery_key/v1"))
+            }
+            (SlotKind::SecurityKey, Secret::SecurityKey(output)) => {
+                if output.len() < KEY_BYTES {
+                    return Err(VaultError::invalid("a PRF output has at least 32 bytes"));
+                }
+                let salt = self.prf_salt_bytes()?;
+                Ok(hkdf(
+                    output,
+                    Some(&salt),
+                    "rsauth/vault/kek/security_key/v1",
+                ))
+            }
+            _ => Err(VaultError::WrongSecret),
+        }
+    }
+
+    fn prf_salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let salt = decode(
+            self.prf_salt
+                .as_deref()
+                .ok_or_else(|| VaultError::invalid("a security key slot needs prfSalt"))?,
+            "prfSalt",
+        )?;
+        if !(16..=64).contains(&salt.len()) {
+            return Err(VaultError::invalid("prfSalt must be 16 to 64 bytes"));
+        }
+        Ok(salt)
+    }
+
+    fn credential_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let credential = decode(
+            self.credential_id
+                .as_deref()
+                .ok_or_else(|| VaultError::invalid("a security key slot needs credentialId"))?,
+            "credentialId",
+        )?;
+        if credential.is_empty() || credential.len() > 1023 {
+            return Err(VaultError::invalid("credentialId must be 1 to 1023 bytes"));
+        }
+        Ok(credential)
+    }
+
+    /// The associated data of a `rsauth/v1` wrap.
+    fn aad(&self, kid: &Kid) -> Result<Vec<u8>, VaultError> {
+        let mut fields: Vec<Vec<u8>> = vec![
+            kid.bytes().to_vec(),
+            self.id.as_bytes().to_vec(),
+            self.kind.as_str().as_bytes().to_vec(),
+            self.scheme.as_bytes().to_vec(),
+        ];
+        match self.kind {
+            SlotKind::Passphrase => {
+                let kdf = self
+                    .kdf
+                    .as_ref()
+                    .ok_or_else(|| VaultError::invalid("a passphrase slot needs kdf"))?;
+                fields.extend(kdf.fields()?);
+            }
+            SlotKind::SecurityKey => {
+                fields.push(self.credential_bytes()?);
+                fields.push(self.prf_salt_bytes()?);
+            }
+            SlotKind::RecoveryKey => {}
+        }
+        let parts: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+        Ok(frame(WRAP, &parts))
+    }
+
+    /// Wraps `key` into this slot (scheme `rsauth/v1`), replacing its wrap.
+    pub(crate) fn seal(
+        mut self,
+        source: &mut dyn Random,
+        key: &DataKey,
+        kid: &Kid,
+        secret: &Secret<'_>,
+    ) -> Result<Self, VaultError> {
+        check_id(&self.id)?;
+        self.label = label(&self.label)?;
+        self.scheme = SCHEME.to_owned();
+        let kek = DataKey::new(*self.kek(secret)?);
+        let aad = self.aad(kid)?;
+        let (nonce, sealed) = kek.seal(source, key.bytes(), &aad);
+        self.wrap = format!("{}.{}", encode(&nonce), encode(&sealed));
+        Ok(self)
+    }
+
+    /// Opens a `rsauth/v1` wrap with `secret`. A wrong secret, or a wrap changed or moved to
+    /// another slot or key, is [`VaultError::WrongSecret`].
+    pub fn open(&self, kid: &Kid, secret: &Secret<'_>) -> Result<DataKey, VaultError> {
+        if self.scheme != SCHEME {
+            return Err(VaultError::UnknownScheme(self.scheme.clone()));
+        }
+        let (nonce, sealed) = self.parts()?;
+        let kek = DataKey::new(*self.kek(secret)?);
+        let aad = self.aad(kid)?;
+        let plain = kek
+            .open(&nonce, &sealed, &aad)
+            .map_err(|_| VaultError::WrongSecret)?;
+        let bytes: [u8; KEY_BYTES] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| VaultError::WrongSecret)?;
+        Ok(DataKey::new(bytes))
+    }
+
+    /// The nonce and ciphertext of the wrap.
+    pub fn parts(&self) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
+        let (nonce, sealed) = self
+            .wrap
+            .split_once('.')
+            .ok_or_else(|| VaultError::invalid("wrap must be nonce.ciphertext"))?;
+        Ok((
+            decode_exact::<NONCE_BYTES>(nonce, "wrap nonce")?,
+            decode(sealed, "wrap ciphertext")?,
+        ))
+    }
+
+    /// The slot's fields as the seal frames them.
+    pub(crate) fn sealed_fields(&self) -> Result<Vec<u8>, VaultError> {
+        use crate::frame::optional;
+        let kdf = match &self.kdf {
+            Some(kdf) => {
+                let fields = kdf.fields()?;
+                let parts: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+                Some(frame("kdf", &parts))
+            }
+            None => None,
+        };
+        let prf = self
+            .prf_salt
+            .as_deref()
+            .map(|salt| decode(salt, "prfSalt"))
+            .transpose()?;
+        let credential = self
+            .credential_id
+            .as_deref()
+            .map(|id| decode(id, "credentialId"))
+            .transpose()?;
+        Ok(frame(
+            "slot",
+            &[
+                self.id.as_bytes(),
+                self.kind.as_str().as_bytes(),
+                self.scheme.as_bytes(),
+                self.label.as_bytes(),
+                &optional(kdf.as_deref()),
+                &optional(prf.as_deref()),
+                &optional(credential.as_deref()),
+                self.wrap.as_bytes(),
+            ],
+        ))
+    }
+}

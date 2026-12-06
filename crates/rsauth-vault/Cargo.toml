@@ -1,0 +1,25 @@
+[package]
+name = "rsauth-vault"
+description = "RsAuth end-to-end encryption vault, client side (ADR-007): data key, slot keys, wraps, seal, proof, recovery keys, and record encryption. Pure Rust on RustCrypto, randomness passed in, no IO; builds for WebAssembly."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { workspace = true, features = ["alloc", "zeroize"] }
+data-encoding = { workspace = true, features = ["alloc"] }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true }
+zeroize = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true
