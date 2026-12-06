@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-crypto"
-description = "RsAuth crypto adapters: Argon2id password hasher, session token issuer, and HMAC-SHA256 keyed hasher."
+description = "RsAuth crypto adapters: Argon2id password hasher, session token issuer, HMAC-SHA256 keyed hasher, and the two-factor cipher."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,16 @@ repository.workspace = true
 argon2 = { workspace = true, features = ["default"] }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+chacha20poly1305 = { workspace = true, features = ["alloc"] }
 getrandom = { workspace = true }
 hmac = { workspace = true }
 rsauth-core = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+chrono = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
