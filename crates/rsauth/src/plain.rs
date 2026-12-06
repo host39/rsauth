@@ -238,3 +238,34 @@ async fn signs_in_by_email_without_a_framework() {
         .expect("session");
     assert_eq!(principal.method, AuthMethod::Email);
 }
+
+#[tokio::test]
+async fn the_vault_runs_only_while_it_is_on() {
+    let auth = build().await;
+    assert!(auth.vault().is_none(), "off by default");
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .vault(true)
+        .build()
+        .expect("valid config");
+    let auth = RsAuth::builder()
+        .ports(Fakes::new().ports())
+        .config(config.clone())
+        .build()
+        .await
+        .expect("built");
+    let vault = auth.vault().expect("vault on");
+    assert_eq!(
+        vault.status(crate::UserId::generate()).await.expect("read"),
+        None
+    );
+    let mut ports = Fakes::new().ports();
+    ports.vaults = None;
+    let error = RsAuth::builder()
+        .ports(ports)
+        .config(config)
+        .build()
+        .await
+        .expect_err("no storage");
+    assert!(matches!(error, crate::BuildError::VaultUnavailable { .. }));
+}

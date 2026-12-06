@@ -10,7 +10,8 @@
 //! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`, [`EmailService`] at `auth.email()`),
 //! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
 //! `auth.sessions()`), and [`AdminService`]
-//! (`auth.admin()`) hold every operation, and
+//! (`auth.admin()`) hold every operation, along with the end-to-end encryption vault
+//! ([`VaultService`] at `auth.vault()`, while `AUTH_VAULT` is on), and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
 //! adapter (routes, guard layer, extractors), the Microsoft verifier, and the OpenID Connect
@@ -106,6 +107,12 @@ pub use rsauth_core::{
     Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
+/// The end-to-end encryption vault (ADR-007): [`VaultService`] at `auth.vault()` while
+/// `AUTH_VAULT` is on, its inputs, and what it returns.
+pub use rsauth_core::{
+    KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange, VaultService,
+    VaultStatus,
+};
 
 #[cfg(feature = "axum")]
 pub use rsauth_axum::{
@@ -131,6 +138,10 @@ pub mod contracts {
         SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
         UpdateUserRequest, UserResponse, UserRole,
     };
+    pub use rsauth_contracts::{
+        ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
+        VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+    };
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes
@@ -143,8 +154,9 @@ pub mod ports {
         Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
         UserRepository,
     };
+    pub use rsauth_core::{Digest, VaultRepository};
     #[cfg(feature = "crypto")]
-    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens};
+    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens, ShaDigest};
 }
 
 /// In-memory fakes of every port, for tests without Postgres:

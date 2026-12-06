@@ -166,9 +166,5 @@ async fn invalid_values_name_their_field() {
     sent["slots"][1]["wrap"] = json!("not-a-wrap");
     let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
-    assert_eq!(
-        reply.body["field"], "slots[1].wrap",
-        "{}",
-        reply.body
-    );
+    assert_eq!(reply.body["field"], "slots[1].wrap", "{}", reply.body);
 }
