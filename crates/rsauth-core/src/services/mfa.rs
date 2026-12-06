@@ -1,10 +1,14 @@
-//! `MfaService`: two-factor authentication (ADR-008). Authenticator apps (TOTP, RFC 6238) and
-//! single-use recovery codes as a second step after a password or email sign-in, enrollment,
-//! step-up of a session, and the changes of the factors themselves.
+//! `MfaService`: two-factor authentication (ADR-008). Authenticator apps (TOTP, RFC 6238),
+//! security keys and passkeys (WebAuthn, ADR-009, in `keys`), and single-use recovery codes as
+//! a second step after a password or email sign-in, enrollment, step-up of a session, and the
+//! changes of the factors themselves.
 //!
 //! Built by `AuthService::new` only while `AUTH_MFA` is on. While it is off, nothing in this
 //! module runs: no route reaches it, its ports are never called, and sign-in answers as before.
+//! Security keys add their own switch (`AUTH_MFA_WEBAUTHN`): while it is off, their ports are
+//! never called either.
 
+mod keys;
 #[cfg(test)]
 mod tests;
 
@@ -12,17 +16,19 @@ use std::sync::Arc;
 
 use chrono::TimeDelta;
 
-use crate::config::{AuthConfig, MfaConfig};
+use crate::config::{AuthConfig, MfaConfig, WebAuthnConfig};
 use crate::entities::{
-    MfaChallenge, MfaPurpose, Principal, RECOVERY_CODES, Reservation, TotpFactor, User,
-    display_recovery, read_recovery, recovery_code,
+    Assertion, CeremonyPurpose, Factors, MfaChallenge, MfaPurpose, Passkey, Principal,
+    RECOVERY_CODES, Removal, Reservation, TotpFactor, User, display_recovery, read_recovery,
+    recovery_code,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    Clock, MfaCrypto, MfaRepository, Ports, SessionRepository, TokenIssuer, UserRepository,
+    Clock, MfaCrypto, MfaRepository, PasskeyRepository, PasskeyVerifier, Ports, SessionRepository,
+    TokenIssuer, UserRepository,
 };
 use crate::services::guard::{LoginGuard, Slot};
-use crate::services::inputs::{MfaStep, MfaSummary, SignIn, SignedIn, TotpSetup};
+use crate::services::inputs::{MfaProof, MfaStep, MfaSummary, SignIn, SignedIn, TotpSetup};
 use crate::services::sessions::SessionService;
 use crate::services::shared::seconds_until;
 use crate::services::stepup::StepUp;
@@ -36,10 +42,34 @@ const MAX_TOKEN_CHARS: usize = 128;
 /// The label the recovery code key is derived from (HMAC-SHA256 under `AUTH_MFA_KEY`).
 const RECOVERY_LABEL: &[u8] = b"rsauth.mfa.recovery";
 
+/// What started the ceremony a security key answers.
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    /// A sign-in challenge (its token hash).
+    Challenge(&'a TokenHash),
+    /// The caller's session.
+    Session(SessionId),
+}
+
+impl Binding<'_> {
+    /// The bytes a ceremony stores for it.
+    fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Challenge(hash) => hash.as_bytes().to_vec(),
+            Self::Session(session) => session.as_uuid().as_bytes().to_vec(),
+        }
+    }
+}
+
 /// What a code check accepts.
 enum Expect<'a> {
-    /// A current code of the confirmed authenticator, or an unused recovery code.
-    Any,
+    /// A current code of the confirmed authenticator, an unused recovery code, or an assertion
+    /// of one of the account's security keys answering the ceremony of `purpose` this binding
+    /// started.
+    Any {
+        purpose: CeremonyPurpose,
+        binding: Binding<'a>,
+    },
     /// A current code of this unconfirmed authenticator, which confirms it. With a challenge,
     /// the confirmation also consumes it, atomically.
     Enroll {
@@ -49,8 +79,9 @@ enum Expect<'a> {
 }
 
 /// A code check prepared before it counts against the lockout: everything that can fail for
-/// reasons other than a wrong code (reading the authenticator, opening its secret) is done.
-enum Check {
+/// reasons other than a wrong code (reading the authenticator, opening its secret, taking a
+/// ceremony) is done.
+pub(crate) enum Check<'a> {
     /// An authenticator code and the factor's opened secret; `previous` when the previous key
     /// opened it.
     Totp {
@@ -61,9 +92,22 @@ enum Check {
     },
     /// A recovery code, normalized.
     Recovery(String),
-    /// Nothing that can pass: a malformed code, or an authenticator code without an
-    /// authenticator.
+    /// An assertion of one of the account's keys, and the challenge of the ceremony it answers.
+    Key {
+        key: Box<Passkey>,
+        challenge: Vec<u8>,
+        assertion: &'a Assertion,
+    },
+    /// Nothing that can pass: a malformed code, an authenticator code without an
+    /// authenticator, or an assertion of a credential the account does not hold.
     Nothing,
+}
+
+/// The ports and relying party of security keys, while they are on.
+pub(crate) struct Keys {
+    repo: Arc<dyn PasskeyRepository>,
+    verifier: Arc<dyn PasskeyVerifier>,
+    config: WebAuthnConfig,
 }
 
 pub struct MfaService {
@@ -82,10 +126,13 @@ pub struct MfaService {
     /// The failure window the second-step lockout counts in.
     window: TimeDelta,
     config: MfaConfig,
+    /// Security keys, while `AUTH_MFA_WEBAUTHN` is on.
+    keys: Option<Keys>,
 }
 
 impl MfaService {
-    /// Needs [`Ports::mfa`] and [`Ports::mfa_crypto`].
+    /// Needs [`Ports::mfa`] and [`Ports::mfa_crypto`], and while security keys are on
+    /// [`Ports::passkeys`] and [`Ports::webauthn`].
     pub(crate) fn new(
         ports: &Ports,
         config: &AuthConfig,
@@ -97,6 +144,23 @@ impl MfaService {
                 "rsauth.mfa.ports-missing",
                 "two-factor authentication needs Ports::mfa and Ports::mfa_crypto",
             ));
+        };
+        let keys = match settings.webauthn() {
+            None => None,
+            Some(webauthn) => {
+                let (Some(repo), Some(verifier)) = (ports.passkeys.clone(), ports.webauthn.clone())
+                else {
+                    return Err(AuthError::internal(
+                        "rsauth.mfa.ports-missing",
+                        "security keys need Ports::passkeys and Ports::webauthn",
+                    ));
+                };
+                Some(Keys {
+                    repo,
+                    verifier,
+                    config: webauthn.clone(),
+                })
+            }
         };
         Ok(Self {
             repo,
@@ -111,6 +175,7 @@ impl MfaService {
             recent: config.recent_sign_in(),
             window: config.failure_window(),
             config: settings.clone(),
+            keys,
         })
     }
 
@@ -126,8 +191,8 @@ impl MfaService {
     pub async fn summary(&self, user: &User, method: AuthMethod) -> AuthResult<MfaSummary> {
         let factors = self.repo.factors(user.id).await?;
         Ok(MfaSummary {
-            factors: factors.kinds(),
-            recovery_codes: if factors.totp {
+            factors: self.kinds(&factors),
+            recovery_codes: if factors.any() {
                 factors.recovery_codes
             } else {
                 0
@@ -151,7 +216,7 @@ impl MfaService {
         }
         let factors = self.repo.factors(user.id).await?;
         let (purpose, kinds) = if factors.any() {
-            (MfaPurpose::Verify, factors.kinds())
+            (MfaPurpose::Verify, self.kinds(&factors))
         } else if self.config.requires(user.role) {
             (MfaPurpose::Enroll, Vec::new())
         } else {
@@ -191,18 +256,19 @@ impl MfaService {
         }))
     }
 
-    /// Finishes a sign-in that needs a second step: `code` is a current authenticator code or an
-    /// unused recovery code. The challenge is consumed and the answer is an `aal2` session with
+    /// Finishes a sign-in that needs a second step: `proof` is a current authenticator code, an
+    /// unused recovery code, or an assertion of a security key answering the ceremony
+    /// [`MfaService::sign_in_options`] started for this challenge. The challenge is consumed and the answer is an `aal2` session with
     /// the first method and the factor (`{password, totp}`, for example). An unknown, expired,
     /// or spent challenge and a wrong or replayed code are `InvalidCode` and count against the
     /// client's IP; wrong codes also count toward the account's second-step lockout
     /// (`MfaLocked`). A disabled account fails with `Forbidden`, and a password challenge whose
     /// password changed after it was issued with `InvalidCode`; both are checked before the
     /// code and again after it.
-    pub async fn verify(
+    pub async fn verify<'a>(
         &self,
         challenge: &str,
-        code: &str,
+        proof: impl Into<MfaProof<'a>>,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
         let slot = self.guard.admit(client)?;
@@ -210,8 +276,12 @@ impl MfaService {
             return Err(reject(slot, client));
         };
         self.vet(&challenge).await?;
+        let expect = Expect::Any {
+            purpose: CeremonyPurpose::Verify,
+            binding: Binding::Challenge(&hash),
+        };
         let kind = self
-            .prove(challenge.user_id, code, Expect::Any, slot, client)
+            .prove(challenge.user_id, proof.into(), expect, slot, client)
             .await?;
         let user = self.settle(&hash, &challenge).await?;
         let methods = vec![challenge.method, kind.method()];
@@ -272,11 +342,17 @@ impl MfaService {
             factor: &pending,
             challenge: Some(&hash),
         };
-        self.prove(challenge.user_id, code, expect, slot, client)
-            .await?;
+        self.prove(
+            challenge.user_id,
+            MfaProof::Code(code),
+            expect,
+            slot,
+            client,
+        )
+        .await?;
         // A change that landed during the check still keeps the session from being issued.
         let user = self.vet(&challenge).await?;
-        let revoked = self.session_store.delete_all(user.id, None).await?;
+        let revoked = self.revoke(user.id, None).await?;
         tracing::info!(user_id = %user.id, revoked, "rsauth.mfa.enrolled");
         let methods = vec![challenge.method, AuthMethod::Totp];
         self.sessions
@@ -284,21 +360,28 @@ impl MfaService {
             .await
     }
 
-    /// Runs the second factor on the caller's session (`code` as for [`MfaService::verify`]) and
-    /// raises it to `aal2`, so sensitive operations pass for `AUTH_RECENT_SIGNIN_MINUTES`.
+    /// Runs the second factor on the caller's session and raises it to `aal2`, so sensitive
+    /// operations pass for `AUTH_RECENT_SIGNIN_MINUTES`. `proof` is a code as for
+    /// [`MfaService::verify`], or an assertion answering [`MfaService::step_up_options`].
     /// `Forbidden` for a caller without a session or of a method MFA does not cover;
-    /// `NotFound` (`Authenticator`) without a confirmed authenticator.
-    pub async fn step_up(
+    /// `NotFound` (`Authenticator`) without a primary factor.
+    pub async fn step_up<'a>(
         &self,
         principal: &Principal,
-        code: &str,
+        proof: impl Into<MfaProof<'a>>,
         client: &ClientInfo,
     ) -> AuthResult<()> {
         let session = self.own(principal)?;
         self.require_factor(principal.user_id).await?;
         let slot = self.guard.admit(client)?;
         let kind = self
-            .prove(principal.user_id, code, Expect::Any, slot, client)
+            .prove(
+                principal.user_id,
+                proof.into(),
+                Self::fresh(session),
+                slot,
+                client,
+            )
             .await?;
         let now = self.clock.now();
         if !self
@@ -314,23 +397,13 @@ impl MfaService {
 
     /// Starts enrolling an authenticator for the caller: stores a new unconfirmed secret
     /// (replacing an earlier one) and returns it for the app. Needs a session of a covered
-    /// method (`Forbidden`) that signed in within `AUTH_RECENT_SIGNIN_MINUTES`
-    /// (`ReauthRequired`); `AccountPending` for a pending account; `FactorExists` while an
-    /// authenticator is confirmed.
+    /// method (`Forbidden`), and a step-up (`StepUpRequired`) while the account has a security
+    /// key, otherwise a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`ReauthRequired`);
+    /// `AccountPending` for a pending account; `FactorExists` while an authenticator is
+    /// confirmed.
     pub async fn begin(&self, principal: &Principal) -> AuthResult<TotpSetup> {
         self.own(principal)?;
-        if principal.pending {
-            return Err(AuthError::AccountPending);
-        }
-        if !principal.signed_in_within(self.recent, self.clock.now()) {
-            tracing::info!(user_id = %principal.user_id, "rsauth.mfa.reauth-required");
-            return Err(AuthError::ReauthRequired);
-        }
-        let user = self
-            .users
-            .get(principal.user_id)
-            .await?
-            .ok_or(AuthError::Unauthorized)?;
+        let user = self.admit(principal).await?;
         self.create(&user).await
     }
 
@@ -354,12 +427,15 @@ impl MfaService {
             factor: &pending,
             challenge: None,
         };
-        self.prove(principal.user_id, code, expect, slot, client)
-            .await?;
-        let revoked = self
-            .session_store
-            .delete_all(principal.user_id, Some(session))
-            .await?;
+        self.prove(
+            principal.user_id,
+            MfaProof::Code(code),
+            expect,
+            slot,
+            client,
+        )
+        .await?;
+        let revoked = self.revoke(principal.user_id, Some(session)).await?;
         let now = self.clock.now();
         self.repo
             .step_up(principal.user_id, session, AuthMethod::Totp, now)
@@ -368,44 +444,52 @@ impl MfaService {
         Ok(())
     }
 
-    /// Removes the caller's authenticator and its recovery codes, and revokes the caller's other
-    /// sessions. Needs a step-up (`StepUpRequired`) and a fresh `code` (a current authenticator
-    /// code or a recovery code). `LastFactor` while the caller's role requires MFA.
-    pub async fn remove(
+    /// Removes the caller's authenticator (and the recovery codes, when no security key
+    /// remains), and revokes the caller's other sessions and open challenges. Needs a step-up
+    /// (`StepUpRequired`) and a fresh `proof` (a current authenticator code, a recovery code, or
+    /// a security key's assertion answering [`MfaService::step_up_options`]). `LastFactor` while
+    /// the caller's role requires MFA and no security key remains.
+    pub async fn remove<'a>(
         &self,
         principal: &Principal,
-        code: &str,
+        proof: impl Into<MfaProof<'a>>,
         client: &ClientInfo,
     ) -> AuthResult<()> {
-        let user = self.change(principal).await?;
-        if self.config.requires(user.role) {
+        let (user, session) = self.change(principal).await?;
+        let factors = self.repo.factors(user.id).await?;
+        if !factors.totp {
+            return Err(AuthError::not_found("Authenticator"));
+        }
+        let keep = self.config.requires(user.role);
+        if keep && factors.primary() <= 1 {
             return Err(AuthError::LastFactor);
         }
         let slot = self.guard.admit(client)?;
-        self.prove(user.id, code, Expect::Any, slot, client).await?;
-        if !self.repo.remove(user.id).await? {
-            return Err(AuthError::not_found("Authenticator"));
-        }
-        let revoked = self
-            .session_store
-            .delete_all(user.id, principal.session_id)
+        self.prove(user.id, proof.into(), Self::fresh(session), slot, client)
             .await?;
-        tracing::info!(user_id = %user.id, revoked, "rsauth.mfa.removed");
+        match self.repo.remove(user.id, keep).await? {
+            Removal::Removed => {}
+            Removal::Last => return Err(AuthError::LastFactor),
+            _ => return Err(AuthError::not_found("Authenticator")),
+        }
+        let revoked = self.revoke(user.id, Some(session)).await?;
+        tracing::info!(user_id = %user.id, factor = %FactorKind::Totp, revoked, "rsauth.mfa.removed");
         Ok(())
     }
 
     /// Generates new recovery codes for the caller, replacing every earlier one, and returns
-    /// them grouped for display (`ABCDE-FGHJK`), shown once. Needs a step-up and a fresh `code`,
-    /// as [`MfaService::remove`].
-    pub async fn generate(
+    /// them grouped for display (`ABCDE-FGHJK`), shown once. Needs a step-up and a fresh
+    /// `proof`, as [`MfaService::remove`].
+    pub async fn generate<'a>(
         &self,
         principal: &Principal,
-        code: &str,
+        proof: impl Into<MfaProof<'a>>,
         client: &ClientInfo,
     ) -> AuthResult<Vec<String>> {
-        let user = self.change(principal).await?;
+        let (user, session) = self.change(principal).await?;
         let slot = self.guard.admit(client)?;
-        self.prove(user.id, code, Expect::Any, slot, client).await?;
+        self.prove(user.id, proof.into(), Self::fresh(session), slot, client)
+            .await?;
         let codes: Vec<String> = (0..RECOVERY_CODES)
             .map(|_| recovery_code(&self.crypto.random()))
             .collect();
@@ -425,17 +509,18 @@ impl MfaService {
         Ok(codes.iter().map(|code| display_recovery(code)).collect())
     }
 
-    /// Deletes the caller's recovery codes. Needs a step-up and a fresh `code`, as
+    /// Deletes the caller's recovery codes. Needs a step-up and a fresh `proof`, as
     /// [`MfaService::remove`].
-    pub async fn clear(
+    pub async fn clear<'a>(
         &self,
         principal: &Principal,
-        code: &str,
+        proof: impl Into<MfaProof<'a>>,
         client: &ClientInfo,
     ) -> AuthResult<()> {
-        let user = self.change(principal).await?;
+        let (user, session) = self.change(principal).await?;
         let slot = self.guard.admit(client)?;
-        self.prove(user.id, code, Expect::Any, slot, client).await?;
+        self.prove(user.id, proof.into(), Self::fresh(session), slot, client)
+            .await?;
         let deleted = self.repo.delete_codes(user.id).await?;
         tracing::info!(user_id = %user.id, deleted, "rsauth.mfa.recovery-cleared");
         Ok(())
@@ -462,20 +547,74 @@ impl MfaService {
     }
 
     /// The checks every change of a confirmed factor shares: a session of a covered method, a
-    /// confirmed authenticator, and a step-up. Returns the account.
-    async fn change(&self, principal: &Principal) -> AuthResult<User> {
-        self.own(principal)?;
+    /// primary factor, and a step-up. Returns the account and the session.
+    async fn change(&self, principal: &Principal) -> AuthResult<(User, SessionId)> {
+        let session = self.own(principal)?;
         self.step.check(principal).await?;
         self.require_factor(principal.user_id).await?;
+        let user = self
+            .users
+            .get(principal.user_id)
+            .await?
+            .ok_or(AuthError::Unauthorized)?;
+        Ok((user, session))
+    }
+
+    /// The check before a new factor (an authenticator or a security key) of a signed-in
+    /// caller: `AccountPending` for a pending account; while the account has a primary factor a
+    /// step-up (`StepUpRequired`), otherwise a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`
+    /// (`ReauthRequired`), so an older session someone took over cannot enroll its own factor.
+    /// Returns the account.
+    async fn admit(&self, principal: &Principal) -> AuthResult<User> {
+        if principal.pending {
+            return Err(AuthError::AccountPending);
+        }
+        if self.repo.factors(principal.user_id).await?.any() {
+            self.step.check(principal).await?;
+        } else if !principal.signed_in_within(self.recent, self.clock.now()) {
+            tracing::info!(user_id = %principal.user_id, "rsauth.mfa.reauth-required");
+            return Err(AuthError::ReauthRequired);
+        }
         self.users
             .get(principal.user_id)
             .await?
             .ok_or(AuthError::Unauthorized)
     }
 
-    /// `NotFound` (`Authenticator`) unless the account has a confirmed authenticator.
+    /// What a fresh second factor of the caller accepts: a code, or a key answering the
+    /// session's step-up ceremony.
+    fn fresh(session: SessionId) -> Expect<'static> {
+        Expect::Any {
+            purpose: CeremonyPurpose::StepUp,
+            binding: Binding::Session(session),
+        }
+    }
+
+    /// Revokes the account's sessions (but `keep`) and its open challenges and ceremonies, after
+    /// a factor was enrolled or removed; returns how many sessions.
+    async fn revoke(&self, user: UserId, keep: Option<SessionId>) -> AuthResult<u64> {
+        let revoked = self.session_store.delete_all(user, keep).await?;
+        let challenges = self.repo.revoke_challenges(user).await?;
+        if challenges > 0 {
+            tracing::info!(user_id = %user, revoked = challenges, "rsauth.mfa.challenges-revoked");
+        }
+        Ok(revoked)
+    }
+
+    /// The kinds a client can use: security keys only while they are on (an account whose keys
+    /// remain after they were turned off still needs its second step, and finishes it with an
+    /// authenticator or a recovery code).
+    fn kinds(&self, factors: &Factors) -> Vec<FactorKind> {
+        factors
+            .kinds()
+            .into_iter()
+            .filter(|kind| *kind != FactorKind::WebAuthn || self.keys.is_some())
+            .collect()
+    }
+
+    /// `NotFound` (`Authenticator`) unless the account has a primary factor.
     async fn require_factor(&self, user: UserId) -> AuthResult<()> {
-        if self.repo.factors(user).await?.totp {
+        if self.repo.factors(user).await?.any() {
             Ok(())
         } else {
             Err(AuthError::not_found("Authenticator"))
@@ -578,12 +717,15 @@ impl MfaService {
     async fn prove(
         &self,
         user: UserId,
-        code: &str,
+        proof: MfaProof<'_>,
         expect: Expect<'_>,
         slot: Slot<'_>,
         client: &ClientInfo,
     ) -> AuthResult<FactorKind> {
-        let check = self.prepare(user, code, &expect).await?;
+        let Some(check) = self.prepare(user, proof, &expect).await? else {
+            // No open ceremony: like an unknown challenge, counted against the client only.
+            return Err(reject(slot, client));
+        };
         let now = self.clock.now();
         let threshold = self.config.max_failures();
         let seen = match self
@@ -631,37 +773,52 @@ impl MfaService {
         })
     }
 
-    /// Reads what a code check needs. An authenticator secret that opens with no configured key
-    /// is an `Internal` error (`rsauth.mfa.secret-unreadable`), not a wrong code: the person
-    /// typed nothing wrong, so it must not count toward their lockout.
-    async fn prepare(&self, user: UserId, code: &str, expect: &Expect<'_>) -> AuthResult<Check> {
+    /// Reads what a check needs; `None` when a key's ceremony is not open (spent, expired, or
+    /// never started). An authenticator secret that opens with no configured key is an
+    /// `Internal` error (`rsauth.mfa.secret-unreadable`), not a wrong code: the person typed
+    /// nothing wrong, so it must not count toward their lockout.
+    async fn prepare<'a>(
+        &self,
+        user: UserId,
+        proof: MfaProof<'a>,
+        expect: &Expect<'_>,
+    ) -> AuthResult<Option<Check<'a>>> {
+        let code = match proof {
+            MfaProof::Code(code) => code,
+            MfaProof::Key(assertion) => {
+                let Expect::Any { purpose, binding } = expect else {
+                    return Ok(Some(Check::Nothing));
+                };
+                return self.prepare_key(user, assertion, *purpose, *binding).await;
+            }
+        };
         let Some(digits) = totp::read(code) else {
-            return Ok(match expect {
-                Expect::Any => read_recovery(code).map_or(Check::Nothing, Check::Recovery),
+            return Ok(Some(match expect {
+                Expect::Any { .. } => read_recovery(code).map_or(Check::Nothing, Check::Recovery),
                 Expect::Enroll { .. } => Check::Nothing,
-            });
+            }));
         };
         let factor = match expect {
             Expect::Enroll { factor, .. } => (*factor).clone(),
-            Expect::Any => {
+            Expect::Any { .. } => {
                 let confirmed = self
                     .repo
                     .totp(user)
                     .await?
                     .filter(|factor| factor.confirmed_at.is_some());
                 let Some(factor) = confirmed else {
-                    return Ok(Check::Nothing);
+                    return Ok(Some(Check::Nothing));
                 };
                 factor
             }
         };
         let (secret, previous) = self.unseal(&factor)?;
-        Ok(Check::Totp {
+        Ok(Some(Check::Totp {
             factor,
             secret,
             previous,
             code: digits,
-        })
+        }))
     }
 
     /// Opens an authenticator secret with the current key, or else the previous one (then
@@ -684,11 +841,19 @@ impl MfaService {
     async fn attempt(
         &self,
         user: UserId,
-        check: Check,
+        check: Check<'_>,
         expect: &Expect<'_>,
     ) -> AuthResult<Option<FactorKind>> {
         match check {
             Check::Nothing => Ok(None),
+            Check::Key {
+                key,
+                challenge,
+                assertion,
+            } => Ok(self
+                .assert_key(&key, &challenge, assertion)
+                .await?
+                .then_some(FactorKind::WebAuthn)),
             Check::Totp {
                 factor,
                 secret,
@@ -697,7 +862,7 @@ impl MfaService {
             } => {
                 let challenge = match expect {
                     Expect::Enroll { challenge, .. } => Some(*challenge),
-                    Expect::Any => None,
+                    Expect::Any { .. } => None,
                 };
                 Ok(self
                     .totp(&factor, &secret, previous, code, challenge)

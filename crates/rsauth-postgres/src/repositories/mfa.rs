@@ -1,14 +1,15 @@
 //! `SqlxMfaRepository`: two-factor authentication in `auth.totp_factors`,
 //! `auth.recovery_codes`, `auth.mfa_challenges`, and `auth.mfa_failures` (ADR-008), plus the
-//! step-up column of `auth.sessions`.
+//! step-up column of `auth.sessions`. Security keys (`auth.passkeys`, ADR-009) count as primary
+//! factors here; `SqlxPasskeyRepository` stores them.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
     AuthError, AuthMethod, AuthResult, BoxError, Factors, Lockout, MfaChallenge, MfaPurpose,
-    MfaRepository, Reservation, SessionId, TokenHash, TotpFactor, UserId,
+    MfaRepository, Removal, Reservation, SessionId, TokenHash, TotpFactor, UserId,
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::repositories::rows::LockoutRow;
@@ -101,6 +102,30 @@ impl TryFrom<ChallengeRow> for MfaChallenge {
     }
 }
 
+/// Takes the account's factor lock until the transaction on `conn` ends: a row lock on its
+/// `auth.users` row that orders every change of the set of primary factors (enrolling, removing,
+/// replacing recovery codes), so a check that one factor remains holds until the commit. `FOR
+/// NO KEY UPDATE` leaves inserts that reference the account alone.
+pub(crate) async fn lock_factors(
+    conn: &mut PgConnection,
+    user: UserId,
+    key: &'static str,
+) -> AuthResult<()> {
+    sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user.as_uuid())
+        .execute(conn)
+        .await
+        .map_err(internal(key))?;
+    Ok(())
+}
+
+/// Whether the account `$1` has a primary factor: a confirmed authenticator or a security key.
+pub(crate) const HAS_PRIMARY: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM auth.totp_factors ",
+    "WHERE user_id = $1 AND confirmed_at IS NOT NULL) ",
+    "OR EXISTS (SELECT 1 FROM auth.passkeys WHERE user_id = $1)"
+);
+
 fn to_bytes(values: &[TokenHash]) -> Vec<Vec<u8>> {
     values.iter().map(|hash| hash.as_bytes().to_vec()).collect()
 }
@@ -108,10 +133,11 @@ fn to_bytes(values: &[TokenHash]) -> Vec<Vec<u8>> {
 #[async_trait]
 impl MfaRepository for SqlxMfaRepository {
     async fn factors(&self, user: UserId) -> AuthResult<Factors> {
-        let (totp, codes): (bool, i64) = sqlx::query_as(concat!(
+        let (totp, codes, passkeys): (bool, i64, i64) = sqlx::query_as(concat!(
             "SELECT EXISTS (SELECT 1 FROM auth.totp_factors ",
             "WHERE user_id = $1 AND confirmed_at IS NOT NULL), ",
-            "(SELECT count(*) FROM auth.recovery_codes WHERE user_id = $1 AND used_at IS NULL)"
+            "(SELECT count(*) FROM auth.recovery_codes WHERE user_id = $1 AND used_at IS NULL), ",
+            "(SELECT count(*) FROM auth.passkeys WHERE user_id = $1)"
         ))
         .bind(user.as_uuid())
         .fetch_one(&self.pool)
@@ -120,6 +146,7 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(Factors {
             totp,
             recovery_codes: u32::try_from(count(codes)).unwrap_or(u32::MAX),
+            passkeys: u32::try_from(count(passkeys)).unwrap_or(u32::MAX),
         })
     }
 
@@ -158,8 +185,9 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
-    /// With a challenge, one transaction: the challenge is deleted first (its row lock orders
-    /// two requests with the same challenge), and the confirmation rolls back with it.
+    /// With a challenge, one transaction under the account's factor lock: the challenge is
+    /// deleted first (its row lock orders two requests with the same challenge), a security key
+    /// enrolled meanwhile refuses it, and the confirmation rolls back with it.
     async fn confirm(
         &self,
         seen: &TotpFactor,
@@ -171,6 +199,7 @@ impl MfaRepository for SqlxMfaRepository {
         const KEY: &str = "rsauth.mfa.confirm.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         if let Some(hash) = challenge {
+            lock_factors(&mut tx, seen.user_id, KEY).await?;
             let consumed = sqlx::query(concat!(
                 "DELETE FROM auth.mfa_challenges WHERE token_hash = $1 AND user_id = $2 ",
                 "AND expires_at > $3"
@@ -183,6 +212,16 @@ impl MfaRepository for SqlxMfaRepository {
             .map_err(internal(KEY))?
             .rows_affected();
             if consumed == 0 {
+                return Ok(false);
+            }
+            let keyed: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM auth.passkeys WHERE user_id = $1)",
+            )
+            .bind(seen.user_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal(KEY))?;
+            if keyed {
                 return Ok(false);
             }
         }
@@ -227,23 +266,38 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
-    async fn remove(&self, user: UserId) -> AuthResult<bool> {
+    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal> {
         const KEY: &str = "rsauth.mfa.remove.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        // The factor first: its row lock orders this after a running `replace_codes`.
+        lock_factors(&mut tx, user, KEY).await?;
         let removed = sqlx::query("DELETE FROM auth.totp_factors WHERE user_id = $1")
             .bind(user.as_uuid())
             .execute(&mut *tx)
             .await
             .map_err(internal(KEY))?
             .rows_affected();
-        sqlx::query("DELETE FROM auth.recovery_codes WHERE user_id = $1")
-            .bind(user.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal(KEY))?;
+        if removed == 0 {
+            return Ok(Removal::Missing);
+        }
+        let keyed: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth.passkeys WHERE user_id = $1)")
+                .bind(user.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal(KEY))?;
+        if keep && !keyed {
+            // Dropping the transaction rolls the delete back.
+            return Ok(Removal::Last);
+        }
+        if !keyed {
+            sqlx::query("DELETE FROM auth.recovery_codes WHERE user_id = $1")
+                .bind(user.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .map_err(internal(KEY))?;
+        }
         tx.commit().await.map_err(internal(KEY))?;
-        Ok(removed > 0)
+        Ok(Removal::Removed)
     }
 
     async fn replace_codes(
@@ -254,15 +308,13 @@ impl MfaRepository for SqlxMfaRepository {
     ) -> AuthResult<bool> {
         const KEY: &str = "rsauth.mfa.replace-codes.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        let confirmed: Option<i32> = sqlx::query_scalar(concat!(
-            "SELECT 1 FROM auth.totp_factors WHERE user_id = $1 AND confirmed_at IS NOT NULL ",
-            "FOR UPDATE"
-        ))
-        .bind(user.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(internal(KEY))?;
-        if confirmed.is_none() {
+        lock_factors(&mut tx, user, KEY).await?;
+        let primary: bool = sqlx::query_scalar(HAS_PRIMARY)
+            .bind(user.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal(KEY))?;
+        if !primary {
             return Ok(false);
         }
         sqlx::query("DELETE FROM auth.recovery_codes WHERE user_id = $1")
@@ -296,8 +348,9 @@ impl MfaRepository for SqlxMfaRepository {
             "UPDATE auth.recovery_codes SET used_at = $3 WHERE user_id = $1 AND used_at IS NULL ",
             "AND code_hash = (SELECT code_hash FROM auth.recovery_codes WHERE user_id = $1 ",
             "AND used_at IS NULL AND code_hash = ANY($2) LIMIT 1) ",
-            "AND EXISTS (SELECT 1 FROM auth.totp_factors ",
-            "WHERE user_id = $1 AND confirmed_at IS NOT NULL)"
+            "AND (EXISTS (SELECT 1 FROM auth.totp_factors ",
+            "WHERE user_id = $1 AND confirmed_at IS NOT NULL) ",
+            "OR EXISTS (SELECT 1 FROM auth.passkeys WHERE user_id = $1))"
         ))
         .bind(user.as_uuid())
         .bind(to_bytes(hashes))
@@ -372,11 +425,17 @@ impl MfaRepository for SqlxMfaRepository {
     }
 
     async fn revoke_challenges(&self, user: UserId) -> AuthResult<u64> {
+        const KEY: &str = "rsauth.mfa.revoke-challenges.failed";
         let done = sqlx::query("DELETE FROM auth.mfa_challenges WHERE user_id = $1")
             .bind(user.as_uuid())
             .execute(&self.pool)
             .await
-            .map_err(internal("rsauth.mfa.revoke-challenges.failed"))?;
+            .map_err(internal(KEY))?;
+        sqlx::query("DELETE FROM auth.webauthn_challenges WHERE user_id = $1")
+            .bind(user.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(internal(KEY))?;
         Ok(done.rows_affected())
     }
 
@@ -494,6 +553,12 @@ impl MfaRepository for SqlxMfaRepository {
             .await
             .map_err(internal(KEY))?
             .rows_affected();
+        let ceremonies = sqlx::query("DELETE FROM auth.webauthn_challenges WHERE expires_at <= $1")
+            .bind(expired)
+            .execute(&self.pool)
+            .await
+            .map_err(internal(KEY))?
+            .rows_affected();
         let unconfirmed = sqlx::query(
             "DELETE FROM auth.totp_factors WHERE confirmed_at IS NULL AND created_at <= $1",
         )
@@ -513,6 +578,6 @@ impl MfaRepository for SqlxMfaRepository {
         .await
         .map_err(internal(KEY))?
         .rows_affected();
-        Ok(challenges + unconfirmed + failures)
+        Ok(challenges + ceremonies + unconfirmed + failures)
     }
 }

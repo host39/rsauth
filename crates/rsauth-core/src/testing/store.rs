@@ -11,18 +11,19 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
-    Attempt, Challenge, ChallengeKey, Factors, IdentityKey, Lockout, MfaChallenge, NewPassword,
-    NewUser, PasswordCredential, Purpose, RegisterPolicy, Reservation, Session, Subject,
-    TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
+    Lockout, MfaChallenge, NewPassword, NewUser, Passkey, PasswordCredential, Purpose,
+    RegisterPolicy, Removal, Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault,
+    VaultStatus,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    EmailRepository, IdentityRepository, ReplayRepository, SessionRepository, UserRepository,
-    VaultRepository,
+    EmailRepository, IdentityRepository, PasskeyRepository, ReplayRepository, SessionRepository,
+    UserRepository, VaultRepository,
 };
 use crate::values::{
-    Assurance, AuthMethod, ChallengeId, Email, Page, Role, SessionId, SlotId, TokenHash, UserId,
-    Username,
+    Assurance, AuthMethod, ChallengeId, Email, Page, PasskeyId, Role, SessionId, SlotId, TokenHash,
+    UserId, Username,
 };
 
 #[derive(Debug, Default)]
@@ -48,6 +49,10 @@ struct State {
     mfa_challenges: HashMap<TokenHash, MfaChallenge>,
     /// Second-step lockout state, by account.
     mfa_failures: HashMap<UserId, Lockout>,
+    /// Security keys, in the order they were added.
+    passkeys: Vec<Passkey>,
+    /// Security key ceremonies, by account and purpose.
+    ceremonies: HashMap<(UserId, CeremonyPurpose), Ceremony>,
 }
 
 impl State {
@@ -176,6 +181,16 @@ impl MemoryStore {
         self.state().mfa_challenges.values().cloned().collect()
     }
 
+    /// Every stored security key, for assertions.
+    pub fn all_passkeys(&self) -> Vec<Passkey> {
+        self.state().passkeys.clone()
+    }
+
+    /// Every open or expired security key ceremony, for assertions.
+    pub fn all_ceremonies(&self) -> Vec<Ceremony> {
+        self.state().ceremonies.values().cloned().collect()
+    }
+
     /// Every stored account, for assertions.
     pub fn all_users(&self) -> Vec<User> {
         self.state().users.values().cloned().collect()
@@ -285,6 +300,8 @@ impl UserRepository for MemoryStore {
             .mfa_challenges
             .retain(|_, challenge| challenge.user_id != id);
         state.mfa_failures.remove(&id);
+        state.passkeys.retain(|key| key.user_id != id);
+        state.ceremonies.retain(|(user, _), _| *user != id);
         Ok(true)
     }
 
@@ -749,6 +766,18 @@ impl State {
             .get(&user)
             .is_some_and(|factor| factor.confirmed_at.is_some())
     }
+
+    fn passkeys(&self, user: UserId) -> usize {
+        self.passkeys
+            .iter()
+            .filter(|key| key.user_id == user)
+            .count()
+    }
+
+    /// Whether the account has a primary factor (an authenticator or a security key).
+    fn primary(&self, user: UserId) -> bool {
+        self.confirmed(user) || self.passkeys(user) > 0
+    }
 }
 
 #[async_trait]
@@ -764,6 +793,7 @@ impl crate::ports::MfaRepository for MemoryStore {
         Ok(Factors {
             totp: state.confirmed(user),
             recovery_codes: u32::try_from(recovery_codes).unwrap_or(u32::MAX),
+            passkeys: u32::try_from(state.passkeys(user)).unwrap_or(u32::MAX),
         })
     }
 
@@ -796,7 +826,8 @@ impl crate::ports::MfaRepository for MemoryStore {
                 .get(hash)
                 .is_some_and(|stored| stored.is_open(at))
         });
-        if !open {
+        // Through a challenge, a security key enrolled meanwhile wins.
+        if !open || (challenge.is_some() && state.passkeys(seen.user_id) > 0) {
             return Ok(false);
         }
         let confirmed = match state.totp.get_mut(&seen.user_id) {
@@ -843,10 +874,20 @@ impl crate::ports::MfaRepository for MemoryStore {
         }
     }
 
-    async fn remove(&self, user: UserId) -> AuthResult<bool> {
+    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal> {
         let mut state = self.open()?;
-        state.codes.retain(|(owner, _, _)| *owner != user);
-        Ok(state.totp.remove(&user).is_some())
+        if !state.totp.contains_key(&user) {
+            return Ok(Removal::Missing);
+        }
+        let others = state.passkeys(user) > 0;
+        if keep && !others {
+            return Ok(Removal::Last);
+        }
+        state.totp.remove(&user);
+        if !others {
+            state.codes.retain(|(owner, _, _)| *owner != user);
+        }
+        Ok(Removal::Removed)
     }
 
     async fn replace_codes(
@@ -856,7 +897,7 @@ impl crate::ports::MfaRepository for MemoryStore {
         _at: DateTime<Utc>,
     ) -> AuthResult<bool> {
         let mut state = self.open()?;
-        if !state.confirmed(user) {
+        if !state.primary(user) {
             return Ok(false);
         }
         state.codes.retain(|(owner, _, _)| *owner != user);
@@ -873,7 +914,7 @@ impl crate::ports::MfaRepository for MemoryStore {
         at: DateTime<Utc>,
     ) -> AuthResult<bool> {
         let mut state = self.open()?;
-        if !state.confirmed(user) {
+        if !state.primary(user) {
             return Ok(false);
         }
         let found = state
@@ -935,7 +976,9 @@ impl crate::ports::MfaRepository for MemoryStore {
         state
             .mfa_challenges
             .retain(|_, challenge| challenge.user_id != user);
-        Ok((before - state.mfa_challenges.len()) as u64)
+        let revoked = (before - state.mfa_challenges.len()) as u64;
+        state.ceremonies.retain(|(owner, _), _| *owner != user);
+        Ok(revoked)
     }
 
     async fn reserve(
@@ -1010,7 +1053,148 @@ impl crate::ports::MfaRepository for MemoryStore {
             .mfa_failures
             .retain(|_, lockout| lockout.locked(expired).is_some() || !lockout.is_stale(stale));
         let after = state.mfa_challenges.len() + state.totp.len() + state.mfa_failures.len();
-        Ok((before - after) as u64)
+        let ceremonies = state.ceremonies.len();
+        state
+            .ceremonies
+            .retain(|_, ceremony| ceremony.expires_at > expired);
+        Ok((before - after + ceremonies - state.ceremonies.len()) as u64)
+    }
+}
+
+#[async_trait]
+impl PasskeyRepository for MemoryStore {
+    async fn list(&self, user: UserId) -> AuthResult<Vec<Passkey>> {
+        Ok(self
+            .open()?
+            .passkeys
+            .iter()
+            .filter(|key| key.user_id == user)
+            .cloned()
+            .collect())
+    }
+
+    async fn add(
+        &self,
+        key: &Passkey,
+        max: usize,
+        enrollment: Option<&TokenHash>,
+    ) -> AuthResult<Added> {
+        let mut state = self.open()?;
+        state.user(key.user_id)?;
+        if let Some(hash) = enrollment {
+            let open = state.mfa_challenges.get(hash).is_some_and(|challenge| {
+                challenge.user_id == key.user_id && challenge.is_open(key.created_at)
+            });
+            if !open {
+                return Ok(Added::Spent);
+            }
+            if state.primary(key.user_id) {
+                return Ok(Added::Enrolled);
+            }
+        }
+        if state.passkeys(key.user_id) >= max {
+            return Ok(Added::Full);
+        }
+        if state
+            .passkeys
+            .iter()
+            .any(|stored| stored.credential_id == key.credential_id)
+        {
+            return Ok(Added::Taken);
+        }
+        if let Some(hash) = enrollment {
+            state.mfa_challenges.remove(hash);
+        }
+        state.passkeys.push(key.clone());
+        Ok(Added::Added)
+    }
+
+    async fn rename(&self, user: UserId, id: PasskeyId, label: &str) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state
+            .passkeys
+            .iter_mut()
+            .find(|key| key.user_id == user && key.id == id)
+        {
+            Some(key) => {
+                label.clone_into(&mut key.label);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn remove(&self, user: UserId, id: PasskeyId, keep: bool) -> AuthResult<Removal> {
+        let mut state = self.open()?;
+        if !state
+            .passkeys
+            .iter()
+            .any(|key| key.user_id == user && key.id == id)
+        {
+            return Ok(Removal::Missing);
+        }
+        let others = state.confirmed(user) || state.passkeys(user) > 1;
+        if keep && !others {
+            return Ok(Removal::Last);
+        }
+        state
+            .passkeys
+            .retain(|key| !(key.user_id == user && key.id == id));
+        if !others {
+            state.codes.retain(|(owner, _, _)| *owner != user);
+        }
+        Ok(Removal::Removed)
+    }
+
+    async fn used(
+        &self,
+        seen: &Passkey,
+        sign_count: u32,
+        backup_state: bool,
+        at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        match state
+            .passkeys
+            .iter_mut()
+            .find(|key| key.id == seen.id && key.sign_count == seen.sign_count)
+        {
+            Some(key) => {
+                key.sign_count = sign_count;
+                key.backup_state = backup_state;
+                key.last_used_at = Some(at);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn start(&self, ceremony: &Ceremony) -> AuthResult<()> {
+        let mut state = self.open()?;
+        state.user(ceremony.user_id)?;
+        state
+            .ceremonies
+            .insert((ceremony.user_id, ceremony.purpose), ceremony.clone());
+        Ok(())
+    }
+
+    async fn take(
+        &self,
+        user: UserId,
+        purpose: CeremonyPurpose,
+        binding: &[u8],
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<Ceremony>> {
+        let mut state = self.open()?;
+        let matches = state
+            .ceremonies
+            .get(&(user, purpose))
+            .is_some_and(|ceremony| ceremony.binding == binding && ceremony.is_open(at));
+        Ok(if matches {
+            state.ceremonies.remove(&(user, purpose))
+        } else {
+            None
+        })
     }
 }
 

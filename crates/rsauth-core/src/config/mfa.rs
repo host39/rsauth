@@ -5,7 +5,8 @@ use std::fmt;
 
 use chrono::TimeDelta;
 
-use crate::config::{ConfigError, Reader};
+use crate::config::webauthn::WEBAUTHN;
+use crate::config::{ConfigError, Reader, WebAuthnConfig};
 use crate::values::{AuthMethod, Role, base64};
 
 pub(crate) const MFA: &str = "AUTH_MFA";
@@ -76,6 +77,9 @@ pub struct MfaConfig {
     skew: u32,
     max_failures: u32,
     lock: TimeDelta,
+    /// Security keys and passkeys as a second factor (`AUTH_MFA_WEBAUTHN`), with their relying
+    /// party; `None` while they are off.
+    webauthn: Option<WebAuthnConfig>,
 }
 
 impl MfaConfig {
@@ -97,6 +101,7 @@ impl MfaConfig {
                 skew: DEFAULT_SKEW,
                 max_failures: DEFAULT_MAX_FAILURES,
                 lock: TimeDelta::minutes(DEFAULT_LOCK_MINUTES.into()),
+                webauthn: None,
             },
         }
     }
@@ -157,6 +162,12 @@ impl MfaConfig {
         self.lock
     }
 
+    /// The relying party of security keys and passkeys while they are a second factor
+    /// (`AUTH_MFA_WEBAUTHN`); `None` while they are off, and then no WebAuthn port is called.
+    pub fn webauthn(&self) -> Option<&WebAuthnConfig> {
+        self.webauthn.as_ref()
+    }
+
     /// Length of the lock that follows `lockouts` earlier consecutive ones (since the last
     /// correct second factor): [`MfaConfig::lock`], doubled each time, capped at one day.
     pub fn lock_length(&self, lockouts: u32) -> TimeDelta {
@@ -191,6 +202,10 @@ impl MfaConfig {
         let skew = reader.count(TOTP_SKEW, DEFAULT_SKEW, MAX_SKEW);
         let failures = reader.number(MAX_FAILURES, DEFAULT_MAX_FAILURES, MAX_FAILURES_LIMIT);
         let lock = reader.number(LOCK_MINUTES, DEFAULT_LOCK_MINUTES, MAX_LOCK_MINUTES);
+        // The relying party is read only while security keys are on.
+        let webauthn = reader
+            .flag(WEBAUTHN, false)
+            .then(|| WebAuthnConfig::parse(reader, issuer.as_deref()));
         let mut builder = Self::builder(key?)
             .required_roles(required)
             .challenge_ttl(TimeDelta::minutes(challenge.into()))
@@ -202,6 +217,20 @@ impl MfaConfig {
         }
         if let Some(issuer) = issuer {
             builder = builder.issuer(issuer);
+        }
+        match webauthn {
+            Some(Some(webauthn)) => builder = builder.webauthn(webauthn),
+            // The relying party is invalid (already reported): the other settings still are
+            // checked, so every offending variable is named at once.
+            Some(None) => {
+                if let Err(error) = builder.build() {
+                    for field in error.fields {
+                        reader.reject(field);
+                    }
+                }
+                return None;
+            }
+            None => {}
         }
         match builder.build() {
             Ok(config) => Some(config),
@@ -277,6 +306,13 @@ impl MfaBuilder {
     #[must_use]
     pub fn lock(mut self, lock: TimeDelta) -> Self {
         self.config.lock = lock;
+        self
+    }
+
+    /// Turns on security keys and passkeys as a second factor, for this relying party.
+    #[must_use]
+    pub fn webauthn(mut self, webauthn: WebAuthnConfig) -> Self {
+        self.config.webauthn = Some(webauthn);
         self
     }
 

@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::entities::{Factors, Lockout, MfaChallenge, Reservation, TotpFactor};
+use crate::entities::{Factors, Lockout, MfaChallenge, Removal, Reservation, TotpFactor};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, SessionId, TokenHash, UserId};
 
@@ -14,7 +14,9 @@ use crate::values::{AuthMethod, SessionId, TokenHash, UserId};
 /// with the same code or challenge cannot both pass.
 #[async_trait]
 pub trait MfaRepository: Send + Sync {
-    /// What the account has enrolled: a confirmed authenticator and its unused recovery codes.
+    /// What the account has enrolled: a confirmed authenticator, its security keys (counted
+    /// whether or not security keys are on, so turning them off downgrades no account), and its
+    /// unused recovery codes.
     async fn factors(&self, user: UserId) -> AuthResult<Factors>;
 
     /// The account's authenticator, confirmed or not.
@@ -29,7 +31,7 @@ pub trait MfaRepository: Send + Sync {
     /// With `challenge`, also consumes (deletes) that challenge while it is open at `at`, in the
     /// same transaction: either both happen or neither does. `false` when the authenticator
     /// changed, was confirmed meanwhile, or its last step is not below `step`, or when the
-    /// challenge is gone.
+    /// challenge is gone, or (with a challenge) when the account has a security key by now.
     async fn confirm(
         &self,
         seen: &TotpFactor,
@@ -49,12 +51,12 @@ pub trait MfaRepository: Send + Sync {
         secret: Option<&[u8]>,
     ) -> AuthResult<bool>;
 
-    /// Deletes the authenticator and every recovery code of the account, in one transaction;
-    /// `false` when there was no authenticator.
-    async fn remove(&self, user: UserId) -> AuthResult<bool>;
+    /// Deletes the authenticator, and the recovery codes when no security key remains, in one
+    /// transaction. With `keep`, refuses ([`Removal::Last`]) when no security key remains.
+    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal>;
 
     /// Replaces every recovery code of the account with `hashes`; `false` (and nothing changes)
-    /// without a confirmed authenticator.
+    /// without a primary factor (a confirmed authenticator or a security key).
     async fn replace_codes(
         &self,
         user: UserId,
@@ -63,7 +65,7 @@ pub trait MfaRepository: Send + Sync {
     ) -> AuthResult<bool>;
 
     /// Marks one unused recovery code that matches any of `hashes` used; `false` when none
-    /// matches or the account has no confirmed authenticator.
+    /// matches or the account has no primary factor.
     async fn redeem_code(
         &self,
         user: UserId,
@@ -88,7 +90,8 @@ pub trait MfaRepository: Send + Sync {
     /// first or it expired.
     async fn consume(&self, hash: &TokenHash, at: DateTime<Utc>) -> AuthResult<bool>;
 
-    /// Deletes every challenge of the account, open or not; returns how many. Called when the
+    /// Deletes every challenge of the account, open or not, and its security key ceremonies;
+    /// returns how many challenges. Called when the
     /// account's sessions are revoked for security reasons (a password change or reset, an
     /// administrator's change, signing out the other sessions), so a first step that passed
     /// before cannot finish afterwards.
@@ -121,7 +124,8 @@ pub trait MfaRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> AuthResult<bool>;
 
-    /// Deletes challenges that expired at or before `expired`, unconfirmed authenticators created
+    /// Deletes challenges and security key ceremonies that expired at or before `expired`,
+    /// unconfirmed authenticators created
     /// at or before `stale`, and failure records that never locked and whose last failure is
     /// before `stale` ([`Lockout::is_stale`]); returns how many rows. A record that locked keeps
     /// its lockout count, which doubles the next lock, until a correct factor clears it.

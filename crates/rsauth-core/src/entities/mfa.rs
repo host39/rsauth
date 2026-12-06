@@ -108,12 +108,19 @@ pub struct Factors {
     pub totp: bool,
     /// Unused recovery codes.
     pub recovery_codes: u32,
+    /// Registered security keys and passkeys (ADR-009).
+    pub passkeys: u32,
 }
 
 impl Factors {
-    /// Whether the account has a primary factor (an authenticator app; security keys later).
+    /// Whether the account has a primary factor (an authenticator app or a security key).
     pub fn any(&self) -> bool {
-        self.totp
+        self.totp || self.passkeys > 0
+    }
+
+    /// How many primary factors the account has (the authenticator counts once, each key once).
+    pub fn primary(&self) -> u32 {
+        u32::from(self.totp).saturating_add(self.passkeys)
     }
 
     /// The kinds the account can verify with, primary ones first. Recovery codes count only
@@ -122,9 +129,12 @@ impl Factors {
         let mut kinds = Vec::new();
         if self.totp {
             kinds.push(FactorKind::Totp);
-            if self.recovery_codes > 0 {
-                kinds.push(FactorKind::RecoveryCode);
-            }
+        }
+        if self.passkeys > 0 {
+            kinds.push(FactorKind::WebAuthn);
+        }
+        if self.any() && self.recovery_codes > 0 {
+            kinds.push(FactorKind::RecoveryCode);
         }
         kinds
     }
@@ -199,19 +209,43 @@ mod tests {
         let none = Factors {
             totp: false,
             recovery_codes: 3,
+            passkeys: 0,
         };
         assert!(none.kinds().is_empty());
         assert!(!none.any());
         let both = Factors {
             totp: true,
             recovery_codes: 3,
+            passkeys: 0,
         };
         assert_eq!(both.kinds(), [FactorKind::Totp, FactorKind::RecoveryCode]);
         let used = Factors {
             totp: true,
             recovery_codes: 0,
+            passkeys: 0,
         };
         assert_eq!(used.kinds(), [FactorKind::Totp]);
+        let keys = Factors {
+            totp: false,
+            recovery_codes: 2,
+            passkeys: 2,
+        };
+        assert!(keys.any());
+        assert_eq!(keys.primary(), 2);
+        assert_eq!(
+            keys.kinds(),
+            [FactorKind::WebAuthn, FactorKind::RecoveryCode]
+        );
+        let all = Factors { totp: true, ..keys };
+        assert_eq!(all.primary(), 3);
+        assert_eq!(
+            all.kinds(),
+            [
+                FactorKind::Totp,
+                FactorKind::WebAuthn,
+                FactorKind::RecoveryCode
+            ]
+        );
     }
 
     #[test]

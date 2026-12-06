@@ -33,7 +33,12 @@ pub mod values;
 pub use crate::config::{
     AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
     MfaBuilder, MfaConfig, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
-    OIDC_ALGORITHMS, OidcBuilder, OidcConfig,
+    OIDC_ALGORITHMS, OidcBuilder, OidcConfig, WebAuthnBuilder, WebAuthnConfig,
+};
+pub use crate::entities::{
+    ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
+    ES256, Expectation, KeyDescriptor, MAX_PASSKEYS, NewCredential, Passkey, RS256, Rejection,
+    Removal, RequestOptions, Verified,
 };
 pub use crate::entities::{
     Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
@@ -44,18 +49,18 @@ pub use crate::entities::{
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
     Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
-    Mailer, MfaCrypto, MfaRepository, PasswordHasher, Ports, ReplayRepository, SessionRepository,
-    SystemClock, TokenIssuer, UserRepository, VaultRepository,
+    Mailer, MfaCrypto, MfaRepository, PasskeyRepository, PasskeyVerifier, PasswordHasher, Ports,
+    ReplayRepository, SessionRepository, SystemClock, TokenIssuer, UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MfaService, MfaStep,
-    MfaSummary, MicrosoftService, NewAccount, NewVault, OidcProvider, OidcService, PasswordService,
-    RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn, SignedIn, Slot,
-    SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
+    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MfaProof, MfaService,
+    MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault, OidcProvider, OidcService,
+    PasswordService, RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn,
+    SignedIn, Slot, SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,
-    IpRange, KdfParams, Kid, Label, Page, Password, PrfSalt, Proof, Role, Salt, Scheme, Seal,
-    SessionId, SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier, Wrap,
+    IpRange, KdfParams, Kid, Label, Page, PasskeyId, Password, PrfSalt, Proof, Role, Salt, Scheme,
+    Seal, SessionId, SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier, Wrap,
 };
