@@ -1,6 +1,6 @@
 # RsAuth Design
 
-Status: draft v2 (2026-11-30). Working spec for `0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)), the rename, functions first ([ADR-004](../adr/004-functions-first.md)), and OpenID Connect sign-in ([ADR-005](../adr/005-openid-connect.md)).
+Status: draft v2 (2026-11-30). Working spec for `0.1.0` plus the unreleased sign-in methods (see [Sign-In Methods](#sign-in-methods) and [ADR-003](../adr/003-sign-in-methods.md)), the rename, functions first ([ADR-004](../adr/004-functions-first.md)), OpenID Connect sign-in ([ADR-005](../adr/005-openid-connect.md)), and two-factor authentication ([ADR-008](../adr/008-two-factor-authentication.md)).
 
 ## Goal
 
@@ -21,6 +21,7 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 - OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the client runs the code flow with PKCE and exchanges the ID token once for an RsAuth session; accounts linked by issuer and subject, with the same pending accounts.
 - Passwordless email sign-in ([ADR-006](../adr/006-email-sign-in.md)): one mailed challenge redeemed by an 8-character code or a link, through a `Mailer` port the application implements; accounts selected only by a verified address.
 - An optional end-to-end encryption key vault ([ADR-007](../adr/007-e2ee-vault.md)), chosen at startup with `AUTH_VAULT` (off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records with the data key. See [Key Vault](#key-vault).
+- Optional two-factor authentication ([ADR-008](../adr/008-two-factor-authentication.md)), chosen at startup with `AUTH_MFA` (off by default): authenticator app codes (TOTP) and single-use recovery codes as the second step of password and email sign-in, per-role enforcement, step-up for sensitive changes, and a lockout of its own. See [Two-Factor Authentication](#two-factor-authentication).
 - Username and password sign-in.
 - Opaque bearer session tokens stored as SHA-256 hashes (immediately revocable, no signing keys to manage).
 - First-run setup: the first account becomes an administrator and needs a setup token.
@@ -35,8 +36,10 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 
 | Feature | Extension point |
 | --- | --- |
-| TOTP two-factor | `auth.totp_factors` table; sessions already record `methods` and `assurance` |
-| Passkeys (WebAuthn) | `auth.passkeys` table; a `Credential` port per method |
+| Security keys and passkeys as a second factor (WebAuthn) | `auth.passkeys` table, `FactorKind::Webauthn`, an adapter crate `rsauth-webauthn` behind a core port; the sign-in states, lockout, and step-up of [Two-Factor Authentication](#two-factor-authentication) stay |
+| Passkey sign-in | A `passkey` method in `AUTH_METHODS` over the same `auth.passkeys` (discoverable credentials, `aal2` sessions) |
+| Second factor for provider sign-in | RsAuth's factor on top of Microsoft or OpenID Connect sign-in, or the provider's `amr` / `acr` claims read as `aal2` ([ADR-008](../adr/008-two-factor-authentication.md)) |
+| Administrator reset of factors | Opt-in `AUTH_MFA_ADMIN_RESET`: clears another account's factors, revokes its sessions, logged as `rsauth.mfa.admin-reset` |
 | Several OpenID Connect providers at once | A list of `OidcConfig`s keyed by issuer; `auth.identities` already keys by (provider, issuer, subject) |
 | Forward-auth headers from a trusted proxy | A method that reads `Remote-User` only from `AUTH_TRUSTED_PROXIES`; needs its own threat model ([ADR-005](../adr/005-openid-connect.md)) |
 | Microsoft sign-in with RsAuth sessions | A route that exchanges a verified Microsoft token for a session (`methods` `{microsoft}`) through `SessionService`, as OpenID Connect does |
@@ -54,7 +57,7 @@ rsauth/
   Cargo.toml                  workspace (resolver 3, edition 2024)
   crates/
     rsauth-core/              domain: entities, value objects, ports, services, AuthError, request helpers
-    rsauth-crypto/            Argon2id hasher, token issuer, HMAC keyed hasher (implements core ports)
+    rsauth-crypto/            Argon2id hasher, token issuer, HMAC keyed hasher, MFA cipher (implements core ports)
     rsauth-microsoft/         opt-in: Microsoft access token verifier + HTTPS fetch of the tenant's keys
     rsauth-oidc/              opt-in: OpenID Connect ID token verifier + HTTPS fetch of discovery and keys
     rsauth-vault/             opt-in client crate of the key vault: data key, slots, seal, proof, recovery keys, record encryption (pure, no IO, builds for wasm32)
@@ -71,7 +74,7 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 
 | Crate | Must not depend on |
 | --- | --- |
-| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, any other rsauth crate |
+| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, `chacha20poly1305`, `hmac`, `sha1`, `sha2`, any other rsauth crate |
 | `rsauth-crypto` | `axum`, `sqlx`, `rsauth-postgres`, `rsauth-axum` |
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
 | `rsauth-oidc` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
@@ -98,10 +101,11 @@ Versions match the RustInit template so applications get one copy of each crate:
 | `TokenHash` | SHA-256 of the token string |
 | `ClientInfo` | client IP (after trusted-proxy resolution) and the first 256 characters of the user agent |
 | `Email` | ASCII email address, stored lowercase, at most 254 characters; `Debug` and `Display` mask it (`j***@example.com`) |
-| `AuthMethod` | `password`, `microsoft`, `oidc`, `email`; `totp`, `passkey` later. The enabled ones come from `AUTH_METHODS` |
+| `AuthMethod` | Sign-in methods `password`, `microsoft`, `oidc`, `email` (the enabled ones come from `AUTH_METHODS`; `passkey` later), and the second factors `totp` and `recovery_code`, which appear only in a session's `methods` after the sign-in method (`AuthMethod::is_factor`; never accepted in `AUTH_METHODS`) |
 | `Provider` | Identity provider of a linked identity: `microsoft`, `oidc` |
 | `IdentityKey` | (provider, tenant, subject): for Microsoft the tenant id (`tid`) and object id (`oid`); for OpenID Connect the issuer URL and `sub`; never the email |
-| `Assurance` | `aal1` now; `aal2` once a second factor exists |
+| `Assurance` | `aal1` (one factor) or `aal2` (a second factor verified at sign-in or by step-up) |
+| `FactorKind` | `totp`, `recovery_code`; `webauthn` later (`#[non_exhaustive]`) |
 | Vault values (`Kid`, `SlotId`, `Label`, `Scheme`, `Wrap`, `Seal`, `Verifier`, `Proof`, `Salt`, `PrfSalt`, `CredentialId`, `KdfParams`) | Binary values are base64url without padding and checked for size: `Kid` 16 bytes, `Verifier` and `Proof` 32, `Wrap` a 24-byte nonce then 16 to 256 bytes, `Seal` 16 to 64, salts 16 to 64, `CredentialId` 1 to 1023. `SlotId` is a lowercase hyphenated UUID chosen by the client; `Label` at most 64 characters, trimmed, no control characters (refused, never trimmed, since the seal covers it); `Scheme` 1 to 64 characters of `a-z 0-9 . _ / -`. `KdfParams`: `argon2id`, m 19456 to 131072 KiB, t 1 to 16, p 1 to 4 |
 
 ### Entities
@@ -120,7 +124,11 @@ struct Session {
     id: SessionId, user_id: UserId, token_hash: TokenHash,
     methods: Vec<AuthMethod>, assurance: Assurance,
     created_at, last_used_at, expires_at, user_agent: String, ip: Option<IpAddr>,
+    stepped_up_at: Option<DateTime<Utc>>, // the last step-up to aal2 on this session
 }
+struct TotpFactor { user_id: UserId, secret: Vec<u8> /* sealed */, last_step: i64, created_at, confirmed_at: Option<DateTime<Utc>> }
+struct MfaChallenge { token_hash: TokenHash, user_id: UserId, purpose: MfaPurpose /* verify, enroll */, method: AuthMethod, created_at, expires_at }
+struct Factors { totp: bool, recovery_codes: u32 } // what an account has enrolled
 struct Challenge {   // a mailed email sign-in or address confirmation
     id: ChallengeId, email: Email, purpose: Purpose /* sign_in, change */, user_id: Option<UserId>,
     code_hash: TokenHash, token_hash: TokenHash, attempts: u32,
@@ -150,9 +158,10 @@ struct Principal {
     session_id: Option<SessionId>,   // None for a caller verified by a provider token
     assurance: Assurance, method: AuthMethod, pending: bool,
     signed_in_at: Option<DateTime<Utc>>, // the session's creation; None without a session
+    stepped_up_at: Option<DateTime<Utc>>, // the session's last step-up, while MFA is on
 }
 impl Principal {
-    fn signed_in_within(&self, window: TimeDelta, now) -> bool; // false without a sign-in time
+    fn signed_in_within(&self, window: TimeDelta, now) -> bool; // signed in or stepped up within; false without a sign-in time
     fn has_role(&self, minimum: Role) -> bool;   // role >= minimum
     fn require(&self, minimum: Role) -> Result<(), AuthError>; // Forbidden otherwise
 }
@@ -253,6 +262,33 @@ trait VaultRepository {
     async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> Result<bool>; // last_used_at; the epoch stays
 }
 trait Digest { fn sha256(&self, data: &[u8]) -> [u8; 32]; }                           // SHA-256 in rsauth-crypto (`ShaDigest`); the core compares the proof's hash with the verifier in constant time
+// Two-factor authentication only (optional fields `mfa` and `mfa_crypto` of `Ports`, both required while `AUTH_MFA` is on; the facade fills them with `SqlxMfaRepository` and `MfaCipher`).
+trait MfaRepository {
+    async fn factors(&self, user) -> Result<Factors>;                                 // confirmed authenticator, unused recovery codes
+    async fn totp(&self, user) -> Result<Option<TotpFactor>>;                          // confirmed or not
+    async fn begin(&self, factor: &TotpFactor) -> Result<bool>;                       // insert or replace an unconfirmed one; false while one is confirmed
+    async fn confirm(&self, user, step: i64, secret: Option<&[u8]>, at) -> Result<bool>; // only while unconfirmed and `last_step < step`
+    async fn advance(&self, user, step: i64, secret: Option<&[u8]>) -> Result<bool>;  // only while confirmed and `last_step < step` (one statement: no replay)
+    async fn remove(&self, user) -> Result<bool>;                                     // the authenticator and every recovery code, one transaction
+    async fn replace_codes(&self, user, hashes: &[TokenHash], at) -> Result<bool>;    // only while a confirmed authenticator exists
+    async fn redeem_code(&self, user, hashes: &[TokenHash], at) -> Result<bool>;      // one unused match, only while a confirmed authenticator exists
+    async fn delete_codes(&self, user) -> Result<u64>;
+    async fn issue(&self, challenge: &MfaChallenge) -> Result<()>;
+    async fn challenge(&self, hash: &TokenHash, at) -> Result<Option<MfaChallenge>>;  // unexpired only
+    async fn consume(&self, hash: &TokenHash, at) -> Result<bool>;                    // deletes an unexpired challenge; false if gone
+    async fn reserve(&self, user, at, since, threshold) -> Result<Reservation>;       // the lockout steps of `UserRepository`, in `auth.mfa_failures`
+    async fn lock(&self, user, seen: Lockout, until) -> Result<bool>;
+    async fn clear(&self, user, at) -> Result<Option<Lockout>>;
+    async fn step_up(&self, user, session: SessionId, method: AuthMethod, at) -> Result<bool>; // aal2, stepped_up_at, the factor added to methods
+    async fn purge(&self, before) -> Result<u64>;                                     // expired challenges, stale unconfirmed authenticators
+}
+trait MfaCrypto {                                                                     // `MfaCipher` in rsauth-crypto
+    fn seal(&self, key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Vec<u8>;          // XChaCha20-Poly1305, random nonce first
+    fn open(&self, key: &[u8; 32], sealed: &[u8], aad: &[u8]) -> Option<Vec<u8>>;
+    fn hmac_sha1(&self, key: &[u8], message: &[u8]) -> [u8; 20];                       // TOTP; the core truncates (RFC 4226)
+    fn hmac_sha256(&self, key: &[u8], message: &[u8]) -> [u8; 32];                     // recovery code hashes
+    fn random(&self) -> [u8; 32];
+}
 ```
 
 `RegisterPolicy` holds what the service decided before the lock (`registration_open`, the setup token check result); the repository repeats the count of active administrators inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed. `UserPatch::approve` clears `pending_since`. `administrators()` has a default (any account counts as one) so implementations written for 0.1 keep compiling.
@@ -265,11 +301,12 @@ The rules the repositories apply inside their transactions are defined in core s
 | --- | --- |
 | `AuthService` | Holds the services of the enabled methods (`password()`, `microsoft()`, `oidc()`, `email()`, and `session_service()` while `password`, `oidc`, or `email` is on) and what they share: `setup_status()` (needs setup, registration open, methods), `identify(bearer)` (a token with `.` goes to Microsoft sign-in, any other to the session lookup, each only while its method is on; pending accounts included) and `verify(bearer)` (the same, refusing pending accounts), `me`, `update_profile(display_name)`, `approve(id)` (the application's approval of a pending account), `user(id)` and `users(ids)` (account reads without a caller, for background work), `purge`. The 0.1 password operations remain as deprecated delegates |
 | `SessionService` | Built while `password`, `oidc`, or `email` is enabled; the sessions these methods issue: `verify(token)` (hash, load session plus user, reject expired, disabled, or deleted, and sessions established with a method that is now off; slide `last_used_at` at most hourly), `logout(principal)`, `list`, `revoke(session_id)`, `revoke_others`, `purge` (expired sessions) |
-| `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)`, `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `purge` (expired sessions and the failure records of unknown usernames that no longer count); `logout`, `verify`, `sessions`, `revoke`, and `revoke_others` delegate to `SessionService` |
+| `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)` (fails with `MFA_REQUIRED` or `MFA_ENROLLMENT_REQUIRED` where a second step is due), `sign_in(username, password, client)` (the same check, returning a `SignIn` outcome), `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `purge` (expired sessions and the failure records of unknown usernames that no longer count); `logout`, `verify`, `sessions`, `revoke`, and `revoke_others` delegate to `SessionService` |
 | `MicrosoftService` | Built only while `microsoft` is enabled: `verify(token)` (the verifier checks the token; the linked account is loaded, or created on the first sign-in; a disabled account is refused), `setup(principal, setup_token)` (first administrator) |
 | `OidcService` | Built only while `oidc` is enabled: `sign_in(id_token, nonce, client)` (the verifier checks the ID token; its `nonce` must equal the one given; the token's hash is recorded in `ReplayRepository`, refused if already there; the linked account is loaded, or created on the first sign-in; a disabled account is refused; then a session with `methods` `{oidc}`; a failed exchange releases the record), `setup(principal, setup_token)` (first administrator, for callers signed in with `oidc`), `purge` (records of exchanged tokens past their lifetime), `config()` |
 | `EmailService` | Built only while `email` is enabled: `start(email, client)` and `change(principal, email, client)` (validate and check the per-IP start limit, then return a `Delivery` whose `send()` stores the challenge and calls the `Mailer` after the client got its answer; `change` also needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise, and an approved account), `verify_code(email, code, client)` and `verify_token(token, client)` (redeem a sign-in challenge; the account with the verified address, or a new one by `AUTH_EMAIL_NEW_ACCOUNTS`; then a session with `methods` `{email}`), `confirm(principal, code, client)` (the address becomes the caller's verified email), `setup(principal, setup_token)` (first administrator), `purge` |
 | `VaultService` | Built only while `AUTH_VAULT` is on ([Key Vault](#key-vault)): `status(user)` (key id and epoch, for application servers), `get(principal)`, `create(principal, input)` (needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise), `change(principal, change)` (adds, replaces, removes slots), `rotate(principal, rotation)`, `disable(principal, epoch, proof)`, `used(principal, id)`; every write but `used` checks the proof, then the epoch; pending accounts are refused |
+| `MfaService` | Built only while `AUTH_MFA` is on ([Two-Factor Authentication](#two-factor-authentication)): `verify(challenge, code, client)` (second step of a sign-in: a session with `aal2`), `step_up(principal, code, client)`, `begin(principal)` and `confirm(principal, code, client)` (enroll an authenticator), `enroll(challenge)` and `finish(challenge, code, client)` (enrollment a required role must do before its session), `remove(principal, code, client)`, `generate(principal, code, client)` and `clear(principal, code, client)` (recovery codes), `summary(user)`, `purge`; `PasswordService::sign_in` and `EmailService::redeem_code` / `redeem_token` return the `SignIn` outcome (`Session`, `MfaRequired`, `EnrollmentRequired`) |
 | `AdminService` | `list`, `get`, `update` (role, disabled, display name, password reset; every change revokes that user's sessions while `password` or `oidc` is on), `approve`, `delete`, and while password sign-in is on `create` (temporary password, role) and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
 | `LoginGuard` | Brute-force protection; see [Brute-Force Protection](#brute-force-protection) |
 | `RateLimiter` | In-memory token buckets per client IP for the public routes |
@@ -310,6 +347,8 @@ The locked response is `429` with `Retry-After` and the code `ACCOUNT_LOCKED`, m
 
 Tradeoff: lockout lets an attacker who knows a username lock that person out temporarily. The capped, doubling duration, the per-IP limits, and the administrator unlock keep this bounded; the alternative (no lockout) allows unlimited slow guessing.
 
+While `AUTH_MFA` is on, the second step has a lockout of its own (`auth.mfa_failures`, `AUTH_MFA_MAX_FAILURES` within the failure window lock it for `AUTH_MFA_LOCK_MINUTES`, `429 MFA_LOCKED`), with the same atomic reservation; see [Two-Factor Authentication](#two-factor-authentication).
+
 ### Errors
 
 `AuthError` variants carry human-readable messages and stable codes (dotted keys only for `Internal`). `AuthError::status` gives the HTTP status as a plain number, and `AuthError::public_message` the message clients see (the generic "An unexpected error occurred." for `Internal`, whose key and source belong in the log only), so applications on any framework answer the way the axum adapter does. The core depends on no HTTP crate for this:
@@ -331,6 +370,11 @@ Tradeoff: lockout lets an attacker who knows a username lock that person out tem
 | `InvalidCode` (an email code or link that is wrong, expired, used, or superseded) | 401 | `INVALID_CODE` |
 | `EmailTaken` (another account verified the address) | 409 | `EMAIL_TAKEN` |
 | `ReauthRequired` (the operation needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`) | 401 | `REAUTH_REQUIRED` |
+| `MfaRequired`, `MfaEnrollmentRequired` (a sign-in call without the outcome enum met an account that needs a second step) | 401 | `MFA_REQUIRED`, `MFA_ENROLLMENT_REQUIRED` |
+| `MfaLocked { retry_after_secs }` (too many wrong second factors) | 429 + `Retry-After` | `MFA_LOCKED` |
+| `StepUpRequired` (a sensitive operation needs a recent `aal2` session) | 401 | `STEP_UP_REQUIRED` |
+| `LastFactor` (the role requires two-factor authentication) | 422 | `LAST_FACTOR` |
+| `FactorExists` (an authenticator is already confirmed) | 409 | `FACTOR_EXISTS` |
 | `MethodDisabled { method }` (Rust calls into a method that is off) | 403 | `METHOD_DISABLED` |
 | `VaultExists` (the account already has a vault) | 409 | `VAULT_EXISTS` |
 | `VaultMissing` (the account has no vault) | 404 | `VAULT_MISSING` |
@@ -454,6 +498,52 @@ The OpenID Connect ID tokens already exchanged for a session, shared by every in
 | `user_agent` | `text` | not null, default `''` |
 | `methods` | `text[]` | not null; for example `{password}`, `{oidc}`, or `{email}` |
 
+### `auth.totp_factors`
+
+One authenticator per account ([ADR-008](../adr/008-two-factor-authentication.md)); migration `20261209120000_create_mfa`.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `confirmed_at` | `timestamptz` | null until a code confirms it; only confirmed rows are factors |
+| `last_step` | `bigint` | not null, default 0; the newest accepted time step (no replay) |
+| `user_id` | `uuid` | primary key, references `auth.users` on delete cascade |
+| `secret` | `bytea` | not null; XChaCha20-Poly1305 nonce and ciphertext under `AUTH_MFA_KEY`, the account id as associated data |
+
+### `auth.recovery_codes`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `used_at` | `timestamptz` | null until redeemed |
+| `user_id` | `uuid` | not null, references `auth.users` on delete cascade; primary key with `code_hash` |
+| `code_hash` | `bytea` | HMAC-SHA256 of the code under a key derived from `AUTH_MFA_KEY` |
+
+### `auth.mfa_challenges`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `expires_at` | `timestamptz` | not null; index for purging |
+| `user_id` | `uuid` | not null, references `auth.users` on delete cascade |
+| `token_hash` | `bytea` | primary key; SHA-256 of the challenge token |
+| `purpose` | `text` | not null, `CHECK (purpose IN ('verify','enroll'))` |
+| `method` | `text` | not null; the first factor (`password`, `email`) |
+
+### `auth.mfa_failures`
+
+The lockout of the second step, with the columns of `auth.login_failures`.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `last_failed_at` | `timestamptz` | null |
+| `locked_until` | `timestamptz` | null |
+| `failed_count` | `integer` | not null, default 0 |
+| `lockout_count` | `integer` | not null, default 0 |
+| `user_id` | `uuid` | primary key, references `auth.users` on delete cascade |
+
+The same migration adds `auth.sessions.stepped_up_at` (`timestamptz`, null). All four tables and the column exist whether or not `AUTH_MFA` is on; the migration is expand only.
+
 ### `auth.vaults`
 
 One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); binary values are stored as the base64url text clients send, and the server never reads them.
@@ -525,7 +615,7 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 
 Relative to where the application mounts the router (for example `/api`):
 
-Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`).
+Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`, `mfa` means `AUTH_MFA=true`).
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -560,6 +650,15 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/vault/rotate` | vault | user, proof | `epoch`, `proof`, new `kid`, `verifier`, `seal`, `slots`; returns the vault under the new key |
 | `POST /auth/vault/disable` | vault | user, proof | `epoch`, `proof`; deletes the vault; `204` |
 | `POST /auth/vault/slots/{id}/used` | vault | user | sets the slot's `last_used_at`; `204`; no proof |
+| `POST /auth/mfa/verify` | mfa | public; rate limited | `challenge`, `code` (authenticator or recovery code); returns token, expiry, and user like login |
+| `POST /auth/mfa/step-up` | mfa | user | `code`; raises the current session to `aal2`; `204` |
+| `POST /auth/mfa/totp/begin` | mfa | user, or public with `challenge`; rate limited | `{}` or `{ challenge }`; `{ secret, uri }` |
+| `POST /auth/mfa/totp/confirm` | mfa | user, or public with `challenge`; rate limited | `code` (and `challenge`); `204` signed in, or token, expiry, and user with a challenge |
+| `DELETE /auth/mfa/totp` | mfa | user, step-up | `code`; `204`; `LAST_FACTOR` |
+| `POST /auth/mfa/recovery-codes` | mfa | user, step-up | `code`; `201` `{ codes }`, replacing earlier ones |
+| `DELETE /auth/mfa/recovery-codes` | mfa | user, step-up | `code`; `204` |
+
+While `AUTH_MFA` is on, `POST /auth/login` and `POST /auth/email/verify` answer `202` `{ status, challenge, factors, expiresAt }` for an account that needs a second step (`mfa_required`) or must enroll first (`mfa_enrollment_required`), and `GET /auth/me` carries `mfa` `{ factors, recoveryCodes, required }`.
 
 Bodies use the same envelopes as the RustInit template so applications parse one shape: `{ "data": ... }` for single results (`201` for register and admin create), `{ "items": [...], "total": n }` for lists, an empty `204` for revocations, unlock, and delete. Error bodies: `{ "error": "<message>", "code": "<CODE>", "field": "<name>", "details": {...}, "requestId": "<id>" }`, where `field` names the invalid input on `400`, `details.retryAfterSecs` repeats `Retry-After` on `429` (browsers cannot read that header across origins unless it is exposed), `details.entityName` names what was not found on `404`, and `401` responses carry `WWW-Authenticate: Bearer`. `requestId` comes from the `X-Request-Id` request header when present, in the auth routes, the guard, and the handlers behind the guard (and behind `rsauth::request_scope`); an application middleware that generates ids writes them into that header. Tags are `rsauth.auth` and `rsauth.admin`, so they never merge with an application's own tags. Malformed JSON answers `400 VALIDATION_ERROR` (field `body`), an oversized body `413 PAYLOAD_TOO_LARGE`, and a missing JSON content type `415 UNSUPPORTED_MEDIA_TYPE`.
 
@@ -593,6 +692,15 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per mailbox (plus-addressed variants together) per hour, and address changes per account per hour, 1 to 100 |
 | `AUTH_EMAIL_IP_PER_HOUR` | `30` | Starts per client IP per hour |
 | `AUTH_VAULT` | `false` | Turns on the end-to-end encryption key vault ([Key Vault](#key-vault)): `VaultService`, the `/auth/vault` routes, and storage access. Off means none of them exist |
+| `AUTH_MFA` | `false` | Turns on two-factor authentication ([Two-Factor Authentication](#two-factor-authentication)): `MfaService`, the `/auth/mfa` routes, the second sign-in step, step-up, and storage access. Off means none of them exist |
+| `AUTH_MFA_KEY` | required for `AUTH_MFA` | 32 random bytes, base64url (with or without padding): encrypts authenticator secrets and keys recovery code hashes; the same on every instance |
+| `AUTH_MFA_KEY_PREVIOUS` | empty | The key before a rotation: still opens secrets and verifies recovery codes; different from `AUTH_MFA_KEY` |
+| `AUTH_MFA_ISSUER` | `RsAuth` | The issuer name authenticator apps show: 1 to 64 characters, no `:` or control characters |
+| `AUTH_MFA_REQUIRED_ROLES` | empty | Comma-separated roles that must use a second factor (`administrator`, `manager`, `user`) |
+| `AUTH_MFA_CHALLENGE_MINUTES` | `5` | Lifetime of a sign-in challenge, 1 to 30 |
+| `AUTH_MFA_TOTP_SKEW` | `1` | Time steps accepted either side of now, 0 to 5 |
+| `AUTH_MFA_MAX_FAILURES` | `5` | Wrong second factors within the failure window before the second step locks, 1 to 100 |
+| `AUTH_MFA_LOCK_MINUTES` | `15` | Length of that lock, 1 to 1440 |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -603,7 +711,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_LOCKOUT_MAX_MINUTES` | `1440` | Longest lockout |
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
-| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for an address change (`POST /auth/email/change`) or to create a vault (`POST /auth/vault`), 1 to 1440 |
+| `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in (or, while `AUTH_MFA` is on, a step-up) must be for an address change (`POST /auth/email/change`), to create a vault (`POST /auth/vault`), and for the step-up window of sensitive operations, 1 to 1440 |
 
 Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled, the `AUTH_OIDC_*` variables only while `oidc` is, and the `AUTH_EMAIL_*` variables only while `email` is (`max_attempts`, five wrong codes per challenge, exists only on `EmailConfig::builder`); `max_age` (ten minutes, how old an ID token may be at the exchange) exists only on `OidcConfig::builder`. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
 
@@ -618,6 +726,18 @@ Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAUL
 - **Limits.** One to 24 slots; at most one `passphrase`, 10 `recovery_key`, and 10 `security_key` slots, one slot per security key credential. Removing a slot does not revoke a wrap someone already copied; only rotation does.
 - **Client crate.** `rsauth-vault` (facade feature `vault`, `rsauth::vault`) holds everything a client does, on plain types with randomness passed in. The byte formats, seal layout, and trust limits are in the ADR.
 - Logs: `rsauth.vault.created`, `rsauth.vault.changed`, `rsauth.vault.rotated`, `rsauth.vault.disabled`, `rsauth.vault.reauth-required`, `rsauth.vault.proof-invalid`; infrastructure keys `rsauth.vault.ports-missing`, `rsauth.vault.epoch-overflow`, `rsauth.vault.kind-unknown`, and `rsauth.vaults.*` in storage. Proofs, wraps, and keys are never logged.
+
+## Two-Factor Authentication
+
+Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-factor-authentication.md)); `AUTH_MFA=true` turns it on (default off).
+
+- **Isolation.** While it is off, `RsAuth::mfa()` is `None`, the router has no MFA routes, `GET /auth/me` has no `mfa` field, the sign-in calls answer as before, and the MFA ports are never called (a sealed-port test keeps it so). Turning it on needs `Ports::mfa` and `Ports::mfa_crypto` (`build()` fails with `BuildError::MfaUnavailable` otherwise; the facade supplies both with its `postgres` and `crypto` features) and `AUTH_MFA_KEY`.
+- **Factors.** An authenticator app (TOTP, RFC 6238: HMAC-SHA1, 6 digits, 30 seconds, `AUTH_MFA_TOTP_SKEW` steps either side, a step at or below `last_step` refused in one atomic statement) with its 20-byte secret encrypted under `AUTH_MFA_KEY`, and 10 single-use recovery codes (10 Crockford base32 characters, `ABCDE-FGHJK`, read leniently; HMAC-SHA256 under a key derived from `AUTH_MFA_KEY`) that work only while the authenticator exists.
+- **Sign-in states.** After a correct password or email code, an account with a confirmed factor gets `MfaRequired` (a 256-bit challenge token, stored hashed, single use, `AUTH_MFA_CHALLENGE_MINUTES`) and no session; one whose role is in `AUTH_MFA_REQUIRED_ROLES` with nothing enrolled gets `EnrollmentRequired` (a challenge that only allows authenticator enrollment, then the session). The second step answers a session with `methods` `{password, totp}` (or `recovery_code`) and `aal2`. Microsoft and OpenID Connect sign-in are not affected.
+- **Lockout.** `AUTH_MFA_MAX_FAILURES` wrong factors within the failure window lock the second step for `AUTH_MFA_LOCK_MINUTES` (`429 MFA_LOCKED`), counted per account in `auth.mfa_failures` with the atomic reservation of the password lockout; failures also count per client IP.
+- **Step-up.** While an account has a factor, changing the password, starting an address change, every MFA change, administrator writes, and vault create, change, rotate, and disable need an `aal2` session that signed in or stepped up within `AUTH_RECENT_SIGNIN_MINUTES` (`401 STEP_UP_REQUIRED`). `MfaService::step_up` raises the current session. MFA changes also need a fresh code in the request.
+- **Changes.** Confirming or removing an authenticator revokes the account's other sessions; removing it deletes the recovery codes and is refused (`LAST_FACTOR`) while the role requires MFA. No administrator reset yet.
+- Logs: `rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`; infrastructure keys `rsauth.mfa.ports-missing`, `rsauth.mfa.secret-unreadable`, and `rsauth.mfa.*` in storage. Secrets, codes, and challenge tokens are never logged.
 
 ## Contracts
 
@@ -634,10 +754,11 @@ Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAUL
 - OpenID Connect sign-in: the algorithm allow list never holds `none` or an HMAC algorithm; keys fetched from the issuer's origin only (or the pinned `AUTH_OIDC_KEYS_URL`) after an exact issuer match in the discovery document, with the Microsoft fetch limits; ID tokens are accepted once across every instance (recorded by hash in `auth.oidc_exchanges` for `max_age` plus twice the clock skew, atomically before the session is created), within ten minutes of `iat`, and only with the nonce the client sent; accounts selected by issuer and subject only; tokens and nonces never logged.
 - Email sign-in: codes of 40 bits and link tokens of 256 bits, stored as HMAC-SHA256 hashes keyed by a server secret that is not in the database (so a database copy alone does not reveal codes) and compared in constant time; five wrong codes, one redemption, and 15 minutes per challenge; per-mailbox, per-account (address changes), and per-IP sending limits; address changes only within a recent sign-in; the same answer and timing for every address at `start` and the same error for every failed redemption; links redeemed only by `POST`; codes, tokens, links, and full addresses never logged. Whoever controls a mailbox controls the accounts verified with it.
 - A disabled sign-in method's code never runs: no service, no routes, no token parsing, and its sessions do not verify.
+- Two-factor authentication: authenticator secrets encrypted with XChaCha20-Poly1305 under a key outside the database (bound to the account id); recovery codes and challenge tokens stored only as hashes; codes compared in constant time; replayed time steps refused atomically; second-step lockout per account and failures per client IP; challenges single use and short-lived; secrets, codes, and tokens never logged.
 
 ## Testing
 
-- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test). The fakes include `FakeVerifier` for Microsoft tokens and OpenID Connect ID tokens (`Fakes::oidc`).
+- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test), and every two-factor rule (replayed steps, skew edges, parallel use of one code, lockout and unlock, last factor, recovery codes, challenge expiry and single use, enrollment-required sign-in, step-up, session revocation, and MFA off). The fakes include `FakeVerifier` for Microsoft tokens and OpenID Connect ID tokens (`Fakes::oidc`).
 - Microsoft: the verifier against tokens signed with a test key (every claim rule, the pinned algorithm, tampering), the key cache with paused time (refresh, cooldown, single fetch, stale keys), and an ignored live test of the key fetch.
 - OpenID Connect: the verifier against a local hyper provider (discovery and key set) with RSA and P-256 test keys: every claim rule, `alg` `none`, HMAC with the public key as secret, pinned algorithms, foreign `jwks_uri`, issuer mismatch, an unknown `kid` refetching once, and oversized documents.
 - Postgres: `#[sqlx::test]` tests (ignored unless Postgres is available, `make test-db`) for the repositories, including two concurrent first registrations where exactly one becomes administrator.
