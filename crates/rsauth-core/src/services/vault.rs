@@ -17,6 +17,7 @@ use crate::config::AuthConfig;
 use crate::entities::{KeySlot, MAX_SLOTS, Principal, Vault, VaultStatus};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Digest, Ports, VaultRepository};
+use crate::services::stepup::StepUp;
 use crate::values::{
     CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, Scheme, Seal, SlotId, SlotKind, UserId,
     Verifier, Wrap,
@@ -306,6 +307,8 @@ pub struct VaultService {
     clock: Arc<dyn Clock>,
     /// How recent the sign-in of a caller who creates a vault must be.
     recent: TimeDelta,
+    /// The step-up check of vault writes while `AUTH_MFA` is on.
+    step: StepUp,
 }
 
 impl VaultService {
@@ -322,6 +325,7 @@ impl VaultService {
             digest,
             clock: ports.clock.clone(),
             recent: config.recent_sign_in(),
+            step: StepUp::new(ports, config),
         })
     }
 
@@ -351,6 +355,7 @@ impl VaultService {
             tracing::info!(user_id = %principal.user_id, "rsauth.vault.reauth-required");
             return Err(AuthError::ReauthRequired);
         }
+        self.step.check(principal).await?;
         let vault = build(principal.user_id, &input, "", now)?;
         if !self.vaults.insert(&vault).await? {
             return Err(AuthError::VaultExists);
@@ -369,6 +374,7 @@ impl VaultService {
     /// would remain; `Validation` for bad values or a slot set over its limits.
     pub async fn change(&self, principal: &Principal, change: VaultChange) -> AuthResult<Vault> {
         approved(principal)?;
+        self.step.check(principal).await?;
         let current = self
             .unlocked(principal, &change.proof, change.epoch)
             .await?;
@@ -395,6 +401,7 @@ impl VaultService {
     /// Errors as for [`VaultService::change`]; a key id equal to the old one is `Validation`.
     pub async fn rotate(&self, principal: &Principal, rotation: Rotation) -> AuthResult<Vault> {
         approved(principal)?;
+        self.step.check(principal).await?;
         let current = self
             .unlocked(principal, &rotation.proof, rotation.epoch)
             .await?;
@@ -416,6 +423,7 @@ impl VaultService {
     /// [`VaultService::change`].
     pub async fn disable(&self, principal: &Principal, epoch: i64, proof: &str) -> AuthResult<()> {
         approved(principal)?;
+        self.step.check(principal).await?;
         self.unlocked(principal, proof, epoch).await?;
         if !self.vaults.delete(principal.user_id, epoch).await? {
             return Err(AuthError::VaultConflict);

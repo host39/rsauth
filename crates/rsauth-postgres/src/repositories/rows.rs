@@ -41,7 +41,7 @@ macro_rules! session_columns {
     () => {
         "s.id AS session_id, s.user_id AS session_user_id, s.token_hash, s.methods, \
          s.assurance, s.created_at AS session_created_at, s.last_used_at, s.expires_at, \
-         s.user_agent, host(s.ip) AS ip"
+         s.user_agent, host(s.ip) AS ip, s.stepped_up_at"
     };
 }
 pub(crate) use session_columns;
@@ -154,6 +154,7 @@ pub(crate) struct SessionRow {
     user_agent: String,
     /// `host(ip)`: the address as text, without a prefix length.
     ip: Option<String>,
+    stepped_up_at: Option<DateTime<Utc>>,
 }
 
 impl TryFrom<SessionRow> for Session {
@@ -182,6 +183,7 @@ impl TryFrom<SessionRow> for Session {
             expires_at: row.expires_at,
             user_agent: row.user_agent,
             ip,
+            stepped_up_at: row.stepped_up_at,
         })
     }
 }

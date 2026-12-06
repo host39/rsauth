@@ -110,6 +110,11 @@ pub use rsauth_core::{
     Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
+/// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
+/// its configuration, the sign-in outcome with a second step, and what it returns.
+pub use rsauth_core::{
+    FactorKind, MfaBuilder, MfaConfig, MfaService, MfaStep, MfaSummary, SignIn, TotpSetup,
+};
 /// The end-to-end encryption vault (ADR-007): [`VaultService`] at `auth.vault()` while
 /// `AUTH_VAULT` is on, its inputs, and what it returns.
 pub use rsauth_core::{
@@ -145,6 +150,11 @@ pub mod contracts {
         ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
         VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
     };
+    pub use rsauth_contracts::{
+        MfaChallengeResponse, MfaCodeRequest, MfaFactor, MfaStatus, MfaSummaryResponse,
+        MfaVerifyRequest, RecoveryCodesResponse, TotpBeginRequest, TotpConfirmRequest,
+        TotpSetupResponse,
+    };
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes
@@ -161,8 +171,11 @@ pub mod ports {
         CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, Salt, Scheme, Seal, SlotId,
         VaultRepository, Verifier, Wrap,
     };
+    pub use rsauth_core::{
+        Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,
+    };
     #[cfg(feature = "crypto")]
-    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, RandomTokens, ShaDigest};
+    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, MfaCipher, RandomTokens, ShaDigest};
 }
 
 /// In-memory fakes of every port, for tests without Postgres:

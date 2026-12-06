@@ -4,6 +4,7 @@
 //! are not even read.
 
 mod email;
+mod mfa;
 mod microsoft;
 mod oidc;
 
@@ -18,6 +19,7 @@ use chrono::TimeDelta;
 use crate::values::{AuthMethod, IpRange};
 
 pub use crate::config::email::{EmailAccounts, EmailBuilder, EmailConfig};
+pub use crate::config::mfa::{DEFAULT_ISSUER, MfaBuilder, MfaConfig};
 pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
 };
@@ -40,7 +42,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 39] = [
+const ORDER: [&str; 48] = [
     METHODS,
     REGISTRATION_OPEN,
     VAULT,
@@ -78,6 +80,15 @@ const ORDER: [&str; 39] = [
     email::PER_HOUR,
     email::IP_PER_HOUR,
     email::MAX_ATTEMPTS,
+    mfa::MFA,
+    mfa::KEY,
+    mfa::KEY_PREVIOUS,
+    mfa::ISSUER,
+    mfa::REQUIRED_ROLES,
+    mfa::CHALLENGE_MINUTES,
+    mfa::TOTP_SKEW,
+    mfa::MAX_FAILURES,
+    mfa::LOCK_MINUTES,
     FAILURE_WINDOW,
     TOUCH_INTERVAL,
 ];
@@ -106,6 +117,7 @@ pub struct AuthConfig {
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
     email: Option<EmailConfig>,
+    mfa: Option<MfaConfig>,
     registration_open: bool,
     vault: bool,
     setup_token: Option<String>,
@@ -129,6 +141,7 @@ impl Default for AuthConfig {
             microsoft: None,
             oidc: None,
             email: None,
+            mfa: None,
             registration_open: false,
             vault: false,
             setup_token: None,
@@ -188,6 +201,12 @@ impl AuthConfig {
         };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
         let vault = reader.flag(VAULT, defaults.vault);
+        // Two-factor settings are read only while it is on.
+        let mfa = if reader.flag(mfa::MFA, false) {
+            MfaConfig::parse(&mut reader)
+        } else {
+            None
+        };
         let setup_token = reader.text(SETUP_TOKEN);
         let session_ttl = reader.number(SESSION_TTL_DAYS, 30, MAX_SESSION_DAYS);
         let session_max = reader.number(SESSION_MAX_DAYS, 90, MAX_SESSION_DAYS);
@@ -223,6 +242,9 @@ impl AuthConfig {
         }
         if let Some(email) = email {
             builder = builder.email(email);
+        }
+        if let Some(mfa) = mfa {
+            builder = builder.mfa(mfa);
         }
         let mut fields = reader.invalid;
         match builder.build() {
@@ -305,6 +327,13 @@ impl AuthConfig {
         self.vault
     }
 
+    /// The two-factor settings while two-factor authentication is on (`AUTH_MFA`, ADR-008).
+    /// `None` (the default): no MFA service, routes, second sign-in step, step-up, or storage
+    /// access.
+    pub fn mfa(&self) -> Option<&MfaConfig> {
+        self.mfa.as_ref()
+    }
+
     /// The token the first registration must present. When `None`, the service generates one
     /// at startup and logs it once (`rsauth.setup.token-issued`).
     pub fn setup_token(&self) -> Option<&str> {
@@ -379,6 +408,7 @@ impl fmt::Debug for AuthConfig {
             .field("email", &self.email())
             .field("registration_open", &self.registration_open)
             .field("vault", &self.vault)
+            .field("mfa", &self.mfa)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
             .field("session_ttl", &self.session_ttl)
             .field("session_max", &self.session_max)
@@ -439,6 +469,12 @@ impl AuthConfigBuilder {
 
     pub fn registration_open(mut self, open: bool) -> Self {
         self.config.registration_open = open;
+        self
+    }
+
+    /// Turns two-factor authentication on with these settings (ADR-008).
+    pub fn mfa(mut self, mfa: MfaConfig) -> Self {
+        self.config.mfa = Some(mfa);
         self
     }
 
@@ -521,7 +557,10 @@ impl AuthConfigBuilder {
         let oidc = !config.enabled(AuthMethod::Oidc) || config.oidc.is_some();
         let email = !config.enabled(AuthMethod::Email) || config.email.is_some();
         let checks = [
-            (METHODS, !config.methods.is_empty()),
+            (
+                METHODS,
+                !config.methods.is_empty() && !config.methods.iter().any(AuthMethod::is_factor),
+            ),
             (microsoft::TENANT_ID, microsoft),
             (microsoft::CLIENT_ID, microsoft),
             (oidc::ISSUER, oidc),
@@ -629,6 +668,18 @@ impl Reader<'_> {
             _ => {
                 self.reject(name);
                 default.to_vec()
+            }
+        }
+    }
+
+    /// A whole number from 0 to `max`.
+    fn count(&mut self, name: &'static str, default: u32, max: u32) -> u32 {
+        match self.get(name).map(str::parse::<u32>) {
+            None => default,
+            Some(Ok(value)) if value <= max => value,
+            Some(_) => {
+                self.reject(name);
+                default
             }
         }
     }
@@ -751,6 +802,84 @@ mod tests {
         assert_eq!(config.ip_failure_limit(), 10);
         assert_eq!(config.rate_limit_per_minute(), 120);
         assert_eq!(config.recent_sign_in(), TimeDelta::minutes(5));
+    }
+
+    const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    #[test]
+    fn reads_the_two_factor_settings_only_while_on() {
+        let off = AuthConfig::parse(&env(&[("AUTH_MFA_KEY", "not a key")])).expect("valid");
+        assert!(off.mfa().is_none());
+        let on = AuthConfig::parse(&env(&[
+            ("AUTH_MFA", "true"),
+            ("AUTH_MFA_KEY", MFA_KEY),
+            ("AUTH_MFA_ISSUER", "Example"),
+            ("AUTH_MFA_REQUIRED_ROLES", "Administrator, manager"),
+            ("AUTH_MFA_CHALLENGE_MINUTES", "3"),
+            ("AUTH_MFA_TOTP_SKEW", "0"),
+            ("AUTH_MFA_MAX_FAILURES", "3"),
+            ("AUTH_MFA_LOCK_MINUTES", "30"),
+        ]))
+        .expect("valid");
+        let mfa = on.mfa().expect("on");
+        assert_eq!(mfa.issuer(), "Example");
+        assert_eq!(
+            mfa.required_roles(),
+            [
+                crate::values::Role::Administrator,
+                crate::values::Role::Manager
+            ]
+        );
+        assert_eq!(mfa.challenge_ttl(), TimeDelta::minutes(3));
+        assert_eq!(mfa.skew(), 0);
+        assert_eq!(mfa.max_failures(), 3);
+        assert_eq!(mfa.lock(), TimeDelta::minutes(30));
+    }
+
+    #[test]
+    fn two_factor_needs_a_valid_key() {
+        assert_eq!(fields(&[("AUTH_MFA", "true")]), ["AUTH_MFA_KEY"]);
+        assert_eq!(
+            fields(&[
+                ("AUTH_MFA", "true"),
+                ("AUTH_MFA_KEY", "short"),
+                ("AUTH_MFA_REQUIRED_ROLES", "owner"),
+                ("AUTH_MFA_TOTP_SKEW", "6"),
+            ]),
+            [
+                "AUTH_MFA_KEY",
+                "AUTH_MFA_REQUIRED_ROLES",
+                "AUTH_MFA_TOTP_SKEW"
+            ]
+        );
+        assert_eq!(fields(&[("AUTH_MFA", "maybe")]), ["AUTH_MFA"]);
+        assert_eq!(
+            fields(&[
+                ("AUTH_MFA", "true"),
+                ("AUTH_MFA_KEY", MFA_KEY),
+                ("AUTH_MFA_TOTP_SKEW", "3"),
+                ("AUTH_MFA_MAX_FAILURES", "2"),
+                ("AUTH_MFA_LOCK_MINUTES", "4"),
+            ]),
+            [
+                "AUTH_MFA_TOTP_SKEW",
+                "AUTH_MFA_MAX_FAILURES",
+                "AUTH_MFA_LOCK_MINUTES"
+            ]
+        );
+    }
+
+    #[test]
+    fn factors_are_not_sign_in_methods() {
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "password,totp")]),
+            ["AUTH_METHODS"]
+        );
+        let error = AuthConfig::builder()
+            .methods(vec![AuthMethod::Password, AuthMethod::Totp])
+            .build()
+            .expect_err("factor");
+        assert_eq!(error.fields, ["AUTH_METHODS"]);
     }
 
     #[test]

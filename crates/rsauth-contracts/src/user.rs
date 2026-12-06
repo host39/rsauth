@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::mfa::MfaSummaryResponse;
+
 /// Roles, from highest to lowest. More roles may appear in a later release, so clients should
 /// treat an unknown value like the lowest role.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema)]
@@ -65,6 +67,10 @@ pub struct UserResponse {
     pub email: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The caller's two-factor state: only in `GET /auth/me`, and only while two-factor
+    /// authentication is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa: Option<MfaSummaryResponse>,
 }
 
 #[cfg(test)]
@@ -108,6 +114,7 @@ mod tests {
             email: None,
             created_at: at,
             updated_at: at,
+            mfa: None,
         };
         assert_eq!(
             serde_json::to_value(user).expect("serializes"),

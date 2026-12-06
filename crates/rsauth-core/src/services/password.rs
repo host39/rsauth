@@ -16,9 +16,11 @@ use crate::entities::{
 use crate::error::{AuthError, AuthResult};
 use crate::ports::Ports;
 use crate::services::guard::{LoginGuard, Slot};
-use crate::services::inputs::{Registration, SignedIn};
+use crate::services::inputs::{Registration, SignIn, SignedIn};
+use crate::services::mfa::MfaService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::stepup::StepUp;
 use crate::values::{AuthMethod, ClientInfo, Password, Role, SessionId, UserId, Username};
 
 pub struct PasswordService {
@@ -29,6 +31,10 @@ pub struct PasswordService {
     setup: Arc<Setup>,
     /// The sessions it issues, shared with the other methods that issue sessions.
     sessions: Arc<SessionService>,
+    /// The second step of sign-in, while `AUTH_MFA` is on.
+    mfa: Option<Arc<MfaService>>,
+    /// The step-up check of password changes.
+    step: StepUp,
     /// A real hash of a random password: unknown usernames are verified against it so they cost
     /// the same hashing time as real accounts.
     dummy: String,
@@ -41,6 +47,7 @@ impl PasswordService {
         config: AuthConfig,
         setup: Arc<Setup>,
         sessions: Arc<SessionService>,
+        mfa: Option<Arc<MfaService>>,
     ) -> AuthResult<Self> {
         let (filler, _) = ports.tokens.issue();
         let dummy = ports
@@ -48,12 +55,15 @@ impl PasswordService {
             .hash(&Password::candidate(filler.expose().to_owned()))
             .await?;
         let guard = LoginGuard::new(ports.users.clone(), ports.clock.clone(), &config);
+        let step = StepUp::new(&ports, &config);
         Ok(Self {
             ports,
             config,
             guard,
             setup,
             sessions,
+            mfa,
+            step,
             dummy,
         })
     }
@@ -103,12 +113,42 @@ impl PasswordService {
     /// before the password is checked. A disabled account fails with `Forbidden` only after the
     /// correct password. A password changed or reset while the check ran fails it with
     /// `InvalidCredentials`.
+    ///
+    /// While two-factor authentication is on (`AUTH_MFA`), an account that needs a second step
+    /// fails with `MfaRequired` or `MfaEnrollmentRequired` after the correct password, without
+    /// a session; use [`PasswordService::sign_in`] to get its challenge instead.
     pub async fn login(
         &self,
         username: &str,
         password: String,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
+        match self.authenticate(username, password, client, false).await? {
+            SignIn::Session(signed) => Ok(*signed),
+            // `authenticate` without a challenge fails instead of returning a second step.
+            _ => Err(AuthError::MfaRequired),
+        }
+    }
+
+    /// Signs in as [`PasswordService::login`], but answers a second step as a value: a session,
+    /// or (while `AUTH_MFA` is on) a challenge to finish with `MfaService::verify`, or one to
+    /// enroll an authenticator with when the account's role requires one.
+    pub async fn sign_in(
+        &self,
+        username: &str,
+        password: String,
+        client: &ClientInfo,
+    ) -> AuthResult<SignIn> {
+        self.authenticate(username, password, client, true).await
+    }
+
+    async fn authenticate(
+        &self,
+        username: &str,
+        password: String,
+        client: &ClientInfo,
+        issue: bool,
+    ) -> AuthResult<SignIn> {
         let slot = self.guard.admit(client)?;
         let password = Password::candidate(password);
         let Ok(username) = Username::new(username) else {
@@ -135,35 +175,43 @@ impl PasswordService {
             slot.keep();
             return Err(self.guard.fail(client, &subject, seen).await);
         }
-        let signed = match self
-            .complete(&subject, user, credential.as_ref(), client)
+        let outcome = match self
+            .complete(&subject, user, credential.as_ref(), client, issue)
             .await
         {
             // Deleted during the check: answer as for any unknown username.
             Err(AuthError::NotFound { .. }) => Err(AuthError::InvalidCredentials),
             other => other,
         }?;
-        tracing::info!(user_id = %signed.user.id, ip = ?client.ip(), "rsauth.login.succeeded");
-        Ok(signed)
+        if let SignIn::Session(signed) = &outcome {
+            tracing::info!(user_id = %signed.user.id, ip = ?client.ip(), "rsauth.login.succeeded");
+        }
+        Ok(outcome)
     }
 
     /// The rest of a sign-in after the correct password: clears the failures (a lock set during
     /// the check wins), refuses a disabled account, and issues the session, unless the verified
-    /// password was replaced in the meantime.
+    /// password was replaced in the meantime, or the second step the account needs.
     async fn complete(
         &self,
         subject: &Subject,
         user: User,
         verified: Option<&PasswordCredential>,
         client: &ClientInfo,
-    ) -> AuthResult<SignedIn> {
+        issue: bool,
+    ) -> AuthResult<SignIn> {
         self.guard.succeed(subject).await?;
         if user.is_disabled() {
             return Err(AuthError::forbidden("This account is disabled."));
         }
+        if let Some(mfa) = &self.mfa
+            && let Some(step) = mfa.screen(&user, AuthMethod::Password, issue).await?
+        {
+            return Ok(step);
+        }
         let signed = self.start(user, client).await?;
         self.confirm(&signed, verified).await?;
-        Ok(signed)
+        Ok(SignIn::Session(Box::new(signed)))
     }
 
     /// Withdraws a new session whose password was changed or reset while the sign-in checked
@@ -214,9 +262,11 @@ impl PasswordService {
     }
 
     /// Changes the caller's password after checking the current one, and revokes the caller's
-    /// other sessions (the current one stays; a caller without a session keeps none). A wrong current password counts toward the
-    /// account lockout and fails as a validation error on `current`, so clients do not mistake
-    /// it for an expired session.
+    /// other sessions (the current one stays; a caller without a session keeps none) and, while
+    /// `AUTH_MFA` is on, the account's open second-step challenges. A wrong current password
+    /// counts toward the account lockout and fails as a validation error on `current`, so
+    /// clients do not mistake it for an expired session. While the account has a second factor,
+    /// the caller needs a recent `aal2` session (`StepUpRequired`); see `StepUp::check`.
     pub async fn change_password(
         &self,
         principal: &Principal,
@@ -224,6 +274,7 @@ impl PasswordService {
         new: Password,
         client: &ClientInfo,
     ) -> AuthResult<()> {
+        self.step.check(principal).await?;
         let slot = self.guard.admit(client)?;
         let Some((user, credential)) = self
             .ports
@@ -260,6 +311,7 @@ impl PasswordService {
             .sessions
             .delete_all(user.id, principal.session_id)
             .await?;
+        self.step.revoke(user.id).await?;
         tracing::info!(user_id = %user.id, revoked, "rsauth.password.changed");
         Ok(())
     }

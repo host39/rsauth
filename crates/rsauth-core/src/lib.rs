@@ -27,33 +27,35 @@ pub mod request;
 pub mod services;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod totp;
 pub mod values;
 
 pub use crate::config::{
     AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
-    MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
-    OidcConfig,
+    MfaBuilder, MfaConfig, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
+    OIDC_ALGORITHMS, OidcBuilder, OidcConfig,
 };
 pub use crate::entities::{
-    Attempt, Challenge, ChallengeKey, Identity, IdentityKey, KeySlot, Lockout, NewPassword,
-    NewUser, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy, Reservation,
-    Session, Subject, User, UserPatch, Vault, VaultStatus,
+    Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
+    MfaChallenge, MfaPurpose, NewPassword, NewUser, PasswordCredential, Principal, Provider,
+    Purpose, RegisterPolicy, Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault,
+    VaultStatus,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
     Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
-    Mailer, PasswordHasher, Ports, ReplayRepository, SessionRepository, SystemClock, TokenIssuer,
-    UserRepository, VaultRepository,
+    Mailer, MfaCrypto, MfaRepository, PasswordHasher, Ports, ReplayRepository, SessionRepository,
+    SystemClock, TokenIssuer, UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MicrosoftService,
-    NewAccount, NewVault, OidcProvider, OidcService, PasswordService, RateLimiter, Registration,
-    Rotation, SessionService, SetupStatus, SignedIn, Slot, SlotInput, UserChanges, VaultChange,
-    VaultService,
+    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MfaService, MfaStep,
+    MfaSummary, MicrosoftService, NewAccount, NewVault, OidcProvider, OidcService, PasswordService,
+    RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn, SignedIn, Slot,
+    SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
-    Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, IpRange,
-    KdfParams, Kid, Label, Page, Password, PrfSalt, Proof, Role, Salt, Scheme, Seal, SessionId,
-    SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier, Wrap,
+    Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,
+    IpRange, KdfParams, Kid, Label, Page, Password, PrfSalt, Proof, Role, Salt, Scheme, Seal,
+    SessionId, SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier, Wrap,
 };

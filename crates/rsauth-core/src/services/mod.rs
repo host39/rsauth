@@ -7,7 +7,7 @@
 //! share (token dispatch, setup status, the caller's account, approval); `AdminService` administers accounts with the last-administrator guard;
 //! `LoginGuard` is the account lockout and per-IP failure limit of password sign-in; and
 //! `RateLimiter` limits the public routes. `VaultService` keeps end-to-end encryption keys while
-//! `AUTH_VAULT` is on.
+//! `AUTH_VAULT` is on, and `MfaService` the second factors while `AUTH_MFA` is on.
 
 mod admin;
 mod auth;
@@ -17,12 +17,14 @@ mod fixture;
 mod guard;
 mod inputs;
 mod limiter;
+mod mfa;
 mod microsoft;
 mod oidc;
 mod password;
 mod sessions;
 mod setup;
 mod shared;
+mod stepup;
 mod vault;
 
 pub use crate::services::admin::AdminService;
@@ -30,9 +32,11 @@ pub use crate::services::auth::AuthService;
 pub use crate::services::email::{Delivery, EmailService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
-    NewAccount, OidcProvider, Registration, SetupStatus, SignedIn, UserChanges,
+    MfaStep, MfaSummary, NewAccount, OidcProvider, Registration, SetupStatus, SignIn, SignedIn,
+    TotpSetup, UserChanges,
 };
 pub use crate::services::limiter::RateLimiter;
+pub use crate::services::mfa::MfaService;
 pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
 pub use crate::services::password::PasswordService;

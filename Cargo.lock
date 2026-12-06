@@ -1291,9 +1291,12 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.23.1",
+ "chacha20poly1305",
+ "chrono",
  "getrandom 0.4.3",
  "hmac",
  "rsauth-core",
+ "sha1",
  "sha2",
  "tokio",
 ]

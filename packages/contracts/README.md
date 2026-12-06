@@ -30,4 +30,6 @@ if (!response.ok) throw errorResponseSchema.parse(await response.json());
 const { data } = signInBodySchema.parse(await response.json());
 ```
 
+While the server turns on two-factor authentication, a sign-in may answer `202` instead: parse it with `mfaChallengeBodySchema` and continue at `authRoutes.mfaVerify` (or `authRoutes.totpBegin` for `mfa_enrollment_required`) with its `challenge`.
+
 See [docs/integration.md](../../docs/integration.md) for the whole integration, server and web.

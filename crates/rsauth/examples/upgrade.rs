@@ -10,7 +10,8 @@
 //!   facade, that everything the manifest lists still works, and that email sign-in works on the
 //!   upgraded schema (an administrator confirms an address and signs in with it), and that the
 //!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
-//!   and still accepts a change.
+//!   and still accepts a change, and that the account `seed` gave an authenticator app still
+//!   takes the second step (with a recovery code).
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -31,12 +32,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, Provider};
+use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, MfaCipher, MfaCrypto, Provider};
 use rsauth::vault::{Header, KdfParams, Keys, RecoveryKey, Secret, Slot, new_id, unlock};
 use rsauth::{
-    AuthConfig, AuthError, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount, NewVault,
-    Page, PasswordService, Principal, Registration, Role, RsAuth, SlotInput, UserChanges, UserId,
-    Vault, VaultChange,
+    AuthConfig, AuthError, AuthMethod, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount,
+    NewVault, Page, PasswordService, Principal, Registration, Role, RsAuth, SignIn, SlotInput,
+    UserChanges, UserId, Vault, VaultChange,
 };
 use serde_json::{Value, json};
 use sqlx::migrate::MigrateDatabase;
@@ -52,8 +53,15 @@ const MANIFEST_VAR: &str = "RSAUTH_UPGRADE_MANIFEST";
 const DATABASE_PREFIX: &str = "rsauth_upgrade";
 
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
-/// added `microsoft`, format 3 added `vault`.
-const FORMAT: u64 = 3;
+/// added `microsoft`, format 3 added `vault`, format 4 added `mfa`.
+const FORMAT: u64 = 4;
+
+/// The two-factor key of the harness (`AUTH_MFA_KEY`, test data): `seed` and `check` must use the
+/// same one, since it encrypts the authenticator secrets.
+const MFA_KEY: &str = "dXBncmFkZS1oYXJuZXNzLW1mYS1rZXktMzItYnl0ZSE";
+
+/// The account `seed` gives an authenticator app and recovery codes.
+const MFA_ACCOUNT: &str = "guarded";
 
 const SETUP_TOKEN: &str = "upgrade-setup-token-0123456789";
 const WRONG_PASSWORD: &str = "not the right password";
@@ -152,6 +160,8 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
     env.insert("AUTH_VAULT", "true");
+    env.insert("AUTH_MFA", "true");
+    env.insert("AUTH_MFA_KEY", MFA_KEY);
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
     Ok(RsAuth::builder()
@@ -245,9 +255,32 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     let admin = service.verify(registered.token.expose()).await?;
     let mut ids = HashMap::from([(first, registered.user.id)]);
     let mut sessions = vec![json!({ "username": first, "token": registered.token.expose() })];
+    seed_accounts(&auth, &admin, &mut ids, &mut sessions).await?;
+    lock_unknown(password_service, &client).await?;
+    let microsoft = seed_microsoft(service).await?;
+    let vault = seed_vault(&auth, &admin, first).await?;
+    let mfa = seed_mfa(&auth, &admin).await?;
+    seed_widgets(&pool, &ids).await?;
+
+    write(manifest, sessions, microsoft, vault, mfa)?;
+    pool.close().await;
+    tracing::info!(version = rsauth::VERSION, "upgrade.seed.done");
+    Ok(())
+}
+
+/// Creates the sample accounts after the first one and leaves each in its state, adding their
+/// ids and the sessions of the active ones.
+async fn seed_accounts(
+    auth: &RsAuth,
+    admin: &Principal,
+    ids: &mut HashMap<&'static str, UserId>,
+    sessions: &mut Vec<Value>,
+) -> Result {
+    let password_service = passwords(auth)?;
+    let client = client();
     for (username, role, state) in &ACCOUNTS[1..] {
         let account = NewAccount::new(username, "Sample account", password(username), *role)?;
-        let user = auth.admin().create(&admin, account).await?;
+        let user = auth.admin().create(admin, account).await?;
         ids.insert(*username, user.id);
         match *state {
             "active" => {
@@ -258,20 +291,12 @@ async fn seed(url: &str, manifest: &Path) -> Result {
             }
             "disabled" => {
                 let changes = UserChanges::new().disabled(true);
-                auth.admin().update(&admin, user.id, changes).await?;
+                auth.admin().update(admin, user.id, changes).await?;
             }
             "locked" => lock(password_service, username, &client).await?,
             other => return Err(format!("upgrade.seed.failed unknown state {other}").into()),
         }
     }
-    lock_unknown(password_service, &client).await?;
-    let microsoft = seed_microsoft(service).await?;
-    let vault = seed_vault(&auth, &admin, first).await?;
-    seed_widgets(&pool, &ids).await?;
-
-    write(manifest, sessions, microsoft, vault)?;
-    pool.close().await;
-    tracing::info!(version = rsauth::VERSION, "upgrade.seed.done");
     Ok(())
 }
 
@@ -293,6 +318,7 @@ fn write(
     sessions: Vec<Value>,
     microsoft: Vec<Value>,
     vault: Vec<Value>,
+    mfa: Vec<Value>,
 ) -> Result {
     let accounts: Vec<Value> = ACCOUNTS
         .iter()
@@ -313,6 +339,7 @@ fn write(
         "unknownLocked": UNKNOWN_LOCKED,
         "microsoft": microsoft,
         "vault": vault,
+        "mfa": mfa,
         "widgets": WIDGETS.len(),
     });
     std::fs::write(manifest, serde_json::to_string_pretty(&written)?)?;
@@ -449,6 +476,67 @@ async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result
     })])
 }
 
+/// RFC 4648 base32 without padding, as `MfaService::begin` returns the secret.
+fn base32(text: &str) -> Result<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let (mut bits, mut count, mut bytes) = (0u32, 0, Vec::new());
+    for char in text.bytes() {
+        let value = ALPHABET
+            .iter()
+            .position(|symbol| *symbol == char)
+            .ok_or("upgrade.seed.failed the secret is not base32")?;
+        bits = (bits << 5) | u32::try_from(value)?;
+        count += 5;
+        if count >= 8 {
+            count -= 8;
+            bytes.push(u8::try_from((bits >> count) & 0xff)?);
+        }
+    }
+    Ok(bytes)
+}
+
+/// The authenticator code of `secret` `offset` time steps from now (RFC 6238: HMAC-SHA1, six
+/// digits, 30 seconds), as an authenticator app shows it.
+fn totp(secret: &[u8], offset: i64) -> Result<String> {
+    let step = Utc::now().timestamp().div_euclid(30) + offset;
+    let mac = MfaCipher.hmac_sha1(secret, &step.to_be_bytes());
+    let index = usize::from(mac[19] & 0x0f);
+    let value = u32::from_be_bytes([mac[index], mac[index + 1], mac[index + 2], mac[index + 3]])
+        & 0x7fff_ffff;
+    Ok(format!("{:06}", value % 1_000_000))
+}
+
+/// Gives [`MFA_ACCOUNT`] an authenticator app and recovery codes. Returns its manifest entry.
+async fn seed_mfa(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    let client = client();
+    let account = NewAccount::new(
+        MFA_ACCOUNT,
+        "Sample account",
+        password(MFA_ACCOUNT),
+        Role::User,
+    )?;
+    auth.admin().create(admin, account).await?;
+    let signed = passwords(auth)?
+        .login(MFA_ACCOUNT, password(MFA_ACCOUNT), &client)
+        .await?;
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let setup = mfa.begin(&caller).await?;
+    let secret = base32(&setup.secret)?;
+    mfa.confirm(&caller, &totp(&secret, 0)?, &client).await?;
+    // The next step's code (inside the skew) proves the change right away.
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let codes = mfa.generate(&caller, &totp(&secret, 1)?, &client).await?;
+    Ok(vec![json!({
+        "username": MFA_ACCOUNT,
+        "password": password(MFA_ACCOUNT),
+        "id": caller.user_id.to_string(),
+        "recoveryCodes": codes,
+    })])
+}
+
 /// Locks the usernames without an account.
 async fn lock_unknown(service: &PasswordService, client: &ClientInfo) -> Result {
     for username in UNKNOWN_LOCKED {
@@ -513,8 +601,11 @@ async fn check(url: &str, manifest: &Path) -> Result {
     }
     check_microsoft(service, &manifest).await?;
     check_vault(&auth, &manifest).await?;
+    check_mfa(&auth, &manifest).await?;
     let (_, total) = auth.admin().list(&admin, Page::default()).await?;
-    let accounts = entries(&manifest, "accounts").len() + entries(&manifest, "microsoft").len();
+    let accounts = entries(&manifest, "accounts").len()
+        + entries(&manifest, "microsoft").len()
+        + entries(&manifest, "mfa").len();
     assert_eq!(
         total,
         u64::try_from(accounts)?,
@@ -650,6 +741,56 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
+/// The account with an authenticator app (format 4 and later) still needs its second step: the
+/// one-factor call refuses it, the two-step call answers a challenge, and an unused recovery
+/// code finishes the sign-in with an `aal2` session.
+async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    let password_service = passwords(auth)?;
+    let client = client();
+    for entry in entries(manifest, "mfa") {
+        let username = text(&entry, "username")?;
+        let password = text(&entry, "password")?;
+        let refused = password_service
+            .login(username, password.to_owned(), &client)
+            .await;
+        expect_code(&refused, "MFA_REQUIRED", username)?;
+        let outcome = password_service
+            .sign_in(username, password.to_owned(), &client)
+            .await
+            .map_err(|error| format!("upgrade.check.failed sign-in of {username}: {error}"))?;
+        let SignIn::MfaRequired(step) = outcome else {
+            return Err(
+                format!("upgrade.check.failed {username} signed in with one factor").into(),
+            );
+        };
+        let codes = entries(&entry, "recoveryCodes");
+        let code = codes
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("upgrade.check.failed no recovery code of {username}"))?;
+        let signed = mfa
+            .verify(step.challenge.expose(), code, &client)
+            .await
+            .map_err(|error| format!("upgrade.check.failed second step of {username}: {error}"))?;
+        assert_eq!(signed.user.id.to_string(), text(&entry, "id")?, "account");
+        assert_eq!(
+            signed.session.methods,
+            [AuthMethod::Password, AuthMethod::RecoveryCode],
+            "methods of the second step"
+        );
+        let summary = mfa.summary(&signed.user, AuthMethod::Password).await?;
+        assert_eq!(
+            usize::try_from(summary.recovery_codes)?,
+            codes.len() - 1,
+            "recovery codes left for {username}"
+        );
+    }
+    Ok(())
+}
+
 /// Signs in to every account and checks its role and state. Returns an administrator.
 async fn check_accounts(
     service: &AuthService,
@@ -706,7 +847,7 @@ async fn check_email(pool: &PgPool, admin: &Principal) -> Result {
         .ok_or("upgrade.config.invalid email sign-in is off")?;
     let address = "upgrade-admin+check@example.com";
     let client = client();
-    email.change(admin, address, &client)?.send().await?;
+    email.change(admin, address, &client).await?.send().await?;
     let mail = mailer
         .last(address)
         .ok_or("upgrade.check.failed no change mail")?;

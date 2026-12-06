@@ -9,6 +9,7 @@ mod challenge;
 mod credential;
 mod identity;
 mod lockout;
+mod mfa;
 mod principal;
 mod session;
 mod user;
@@ -22,6 +23,10 @@ pub use crate::entities::credential::{NewPassword, PasswordCredential};
 pub(crate) use crate::entities::identity::derive_username;
 pub use crate::entities::identity::{Identity, IdentityKey, Provider};
 pub use crate::entities::lockout::{Lockout, Reservation, Subject};
+pub use crate::entities::mfa::{
+    Factors, MfaChallenge, MfaPurpose, RECOVERY_CHARS, RECOVERY_CODES, TotpFactor,
+    display_recovery, read_recovery, recovery_code,
+};
 pub use crate::entities::principal::Principal;
 pub use crate::entities::session::Session;
 pub use crate::entities::user::{NewUser, RegisterPolicy, User, UserPatch};

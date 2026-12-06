@@ -11,6 +11,7 @@ mod hasher;
 mod identities;
 mod keyed;
 mod mailer;
+mod mfa;
 mod replays;
 mod sessions;
 mod tokens;
@@ -25,6 +26,7 @@ pub use crate::ports::hasher::PasswordHasher;
 pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
 pub use crate::ports::keyed::KeyedHasher;
 pub use crate::ports::mailer::{Mail, Mailer};
+pub use crate::ports::mfa::{MfaCrypto, MfaRepository};
 pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
 pub use crate::ports::tokens::TokenIssuer;
@@ -36,7 +38,8 @@ pub use crate::ports::vaults::{Digest, VaultRepository};
 ///
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
-/// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`]),
+/// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`], [`Ports::mfa`],
+/// [`Ports::mfa_crypto`]),
 /// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
@@ -69,6 +72,11 @@ pub struct Ports {
     pub vaults: Option<Arc<dyn VaultRepository>>,
     /// The hash of proofs of key possession; needed while the vault is on.
     pub digest: Option<Arc<dyn Digest>>,
+    /// Authenticators, recovery codes, and challenges; needed while two-factor authentication is
+    /// on (`AUTH_MFA`).
+    pub mfa: Option<Arc<dyn MfaRepository>>,
+    /// The cipher and MACs of two-factor authentication; needed while it is on.
+    pub mfa_crypto: Option<Arc<dyn MfaCrypto>>,
 }
 
 impl Ports {
@@ -94,6 +102,8 @@ impl Ports {
             replays: None,
             vaults: None,
             digest: None,
+            mfa: None,
+            mfa_crypto: None,
         }
     }
 
@@ -150,6 +160,20 @@ impl Ports {
     #[must_use]
     pub fn digest(mut self, digest: Arc<dyn Digest>) -> Self {
         self.digest = Some(digest);
+        self
+    }
+
+    /// The storage of two-factor authentication.
+    #[must_use]
+    pub fn mfa(mut self, mfa: Arc<dyn MfaRepository>) -> Self {
+        self.mfa = Some(mfa);
+        self
+    }
+
+    /// The cipher and MACs of two-factor authentication.
+    #[must_use]
+    pub fn mfa_crypto(mut self, crypto: Arc<dyn MfaCrypto>) -> Self {
+        self.mfa_crypto = Some(crypto);
         self
     }
 

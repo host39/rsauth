@@ -244,6 +244,17 @@ mod tests {
                 },
                 429,
             ),
+            (AuthError::MfaRequired, 401),
+            (AuthError::MfaEnrollmentRequired, 401),
+            (AuthError::StepUpRequired, 401),
+            (AuthError::FactorExists, 409),
+            (AuthError::LastFactor, 422),
+            (
+                AuthError::MfaLocked {
+                    retry_after_secs: 900,
+                },
+                429,
+            ),
             (AuthError::internal("rsauth.users.get.failed", "boom"), 500),
         ];
         for (error, code) in cases {

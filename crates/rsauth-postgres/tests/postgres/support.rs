@@ -57,6 +57,7 @@ pub fn session(user: UserId, seed: u8) -> Session {
         expires_at: at(60),
         user_agent: "example-agent/1.0".to_owned(),
         ip: Some("203.0.113.7".parse().expect("valid address")),
+        stepped_up_at: None,
     }
 }
 

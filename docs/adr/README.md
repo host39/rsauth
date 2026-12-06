@@ -17,3 +17,4 @@ To add a new ADR:
 - [005 - OpenID Connect Sign-In by Issuer URL](./005-openid-connect.md)
 - [006 - Passwordless Email Sign-In with a Code and a Link](./006-email-sign-in.md)
 - [007 - End-to-End Encryption Key Vault](./007-e2ee-vault.md)
+- [008 - Two-Factor Authentication with Authenticator Apps and Recovery Codes](./008-two-factor-authentication.md)

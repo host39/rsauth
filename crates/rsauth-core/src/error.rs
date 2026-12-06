@@ -115,6 +115,37 @@ pub enum AuthError {
     #[error("At least one way to unlock the encryption key must remain.")]
     LastSlot,
 
+    /// The first factor was right and the account has a second factor, but the call cannot
+    /// continue to it: use the call that returns a `SignIn` outcome (`PasswordService::sign_in`,
+    /// `EmailService::redeem_code`, `EmailService::redeem_token`). Maps to 401.
+    #[error("Enter the code from your authenticator app to finish signing in.")]
+    MfaRequired,
+
+    /// The first factor was right and the account's role requires two-factor authentication,
+    /// which it has not set up, but the call cannot continue to enrollment: use the call that
+    /// returns a `SignIn` outcome. Maps to 401.
+    #[error("Set up two-factor authentication to finish signing in.")]
+    MfaEnrollmentRequired,
+
+    /// Too many wrong second factors: the second step is locked for a while. Maps to 429.
+    #[error("Too many wrong codes. Try again in {}.", minutes(.retry_after_secs))]
+    MfaLocked { retry_after_secs: u64 },
+
+    /// The operation is sensitive and the account has a second factor: it needs a session that
+    /// verified the second factor (`aal2`) at sign-in or by a step-up within
+    /// `AUTH_RECENT_SIGNIN_MINUTES`. Step up, then retry. Maps to 401.
+    #[error("Confirm it is you with your second factor to continue.")]
+    StepUpRequired,
+
+    /// The change would remove the account's last primary second factor while its role
+    /// requires two-factor authentication. Maps to 422.
+    #[error("Your role requires two-factor authentication, so the last factor must stay.")]
+    LastFactor,
+
+    /// An authenticator app is already set up for the account; remove it first. Maps to 409.
+    #[error("An authenticator app is already set up for this account.")]
+    FactorExists,
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -191,6 +222,12 @@ impl AuthError {
             Self::VaultConflict => "VAULT_CONFLICT",
             Self::ProofInvalid => "PROOF_INVALID",
             Self::LastSlot => "LAST_SLOT",
+            Self::MfaRequired => "MFA_REQUIRED",
+            Self::MfaEnrollmentRequired => "MFA_ENROLLMENT_REQUIRED",
+            Self::MfaLocked { .. } => "MFA_LOCKED",
+            Self::StepUpRequired => "STEP_UP_REQUIRED",
+            Self::LastFactor => "LAST_FACTOR",
+            Self::FactorExists => "FACTOR_EXISTS",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -198,9 +235,9 @@ impl AuthError {
     /// Seconds the client should wait (`Retry-After`) for the variants that limit retries.
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
-            Self::RateLimited { retry_after_secs } | Self::AccountLocked { retry_after_secs } => {
-                Some(*retry_after_secs)
-            }
+            Self::RateLimited { retry_after_secs }
+            | Self::AccountLocked { retry_after_secs }
+            | Self::MfaLocked { retry_after_secs } => Some(*retry_after_secs),
             _ => None,
         }
     }
@@ -212,7 +249,10 @@ impl AuthError {
             Self::InvalidCredentials
             | Self::Unauthorized
             | Self::InvalidCode
-            | Self::ReauthRequired => 401,
+            | Self::ReauthRequired
+            | Self::MfaRequired
+            | Self::MfaEnrollmentRequired
+            | Self::StepUpRequired => 401,
             Self::Forbidden { .. }
             | Self::SetupRequired
             | Self::RegistrationClosed
@@ -225,9 +265,10 @@ impl AuthError {
             | Self::UserInUse
             | Self::EmailTaken
             | Self::VaultExists
-            | Self::VaultConflict => 409,
-            Self::LastAdministrator | Self::LastSlot => 422,
-            Self::RateLimited { .. } | Self::AccountLocked { .. } => 429,
+            | Self::VaultConflict
+            | Self::FactorExists => 409,
+            Self::LastAdministrator | Self::LastSlot | Self::LastFactor => 422,
+            Self::RateLimited { .. } | Self::AccountLocked { .. } | Self::MfaLocked { .. } => 429,
             Self::Internal { .. } => 500,
         }
     }
@@ -289,6 +330,17 @@ mod tests {
             (AuthError::VaultConflict, "VAULT_CONFLICT"),
             (AuthError::ProofInvalid, "PROOF_INVALID"),
             (AuthError::LastSlot, "LAST_SLOT"),
+            (AuthError::MfaRequired, "MFA_REQUIRED"),
+            (AuthError::MfaEnrollmentRequired, "MFA_ENROLLMENT_REQUIRED"),
+            (
+                AuthError::MfaLocked {
+                    retry_after_secs: 1,
+                },
+                "MFA_LOCKED",
+            ),
+            (AuthError::StepUpRequired, "STEP_UP_REQUIRED"),
+            (AuthError::LastFactor, "LAST_FACTOR"),
+            (AuthError::FactorExists, "FACTOR_EXISTS"),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,
@@ -359,6 +411,18 @@ mod tests {
     }
 
     #[test]
+    fn mfa_locks_name_the_wait() {
+        let error = AuthError::MfaLocked {
+            retry_after_secs: 900,
+        };
+        assert_eq!(
+            error.to_string(),
+            "Too many wrong codes. Try again in 15 minutes."
+        );
+        assert_eq!(error.retry_after_secs(), Some(900));
+    }
+
+    #[test]
     fn rate_limited_message_counts_seconds() {
         let error = AuthError::RateLimited {
             retry_after_secs: 1,
@@ -402,6 +466,17 @@ mod tests {
             (AuthError::ProofInvalid, 403),
             (AuthError::LastSlot, 422),
             (AuthError::LastAdministrator, 422),
+            (AuthError::MfaRequired, 401),
+            (AuthError::MfaEnrollmentRequired, 401),
+            (
+                AuthError::MfaLocked {
+                    retry_after_secs: 60,
+                },
+                429,
+            ),
+            (AuthError::StepUpRequired, 401),
+            (AuthError::LastFactor, 422),
+            (AuthError::FactorExists, 409),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,

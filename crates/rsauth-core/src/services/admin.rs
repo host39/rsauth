@@ -15,6 +15,7 @@ use crate::entities::{Lockout, NewPassword, NewUser, Principal, User, UserPatch}
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, PasswordHasher, Ports, SessionRepository, UserRepository};
 use crate::services::inputs::{NewAccount, UserChanges};
+use crate::services::stepup::StepUp;
 use crate::values::{AuthMethod, Page, Role, UserId};
 
 pub struct AdminService {
@@ -24,14 +25,19 @@ pub struct AdminService {
     hasher: Option<Arc<dyn PasswordHasher>>,
     /// Present only while a method that issues sessions (password, OpenID Connect) is enabled.
     sessions: Option<Arc<dyn SessionRepository>>,
+    /// The step-up check of administrator writes while `AUTH_MFA` is on.
+    step: StepUp,
 }
 
 impl AdminService {
     /// Administration over `ports`, with the password operations only while `config` enables
-    /// password sign-in.
+    /// password sign-in. While two-factor authentication is on, writes (create, update,
+    /// approve, delete, unlock) need a step-up from an administrator with a second factor.
     pub fn new(ports: Ports, config: &AuthConfig) -> Self {
         let password = config.enabled(AuthMethod::Password);
+        let step = StepUp::new(&ports, config);
         Self {
+            step,
             hasher: password.then_some(ports.hasher),
             sessions: config.sessions().then_some(ports.sessions),
             users: ports.users,
@@ -54,6 +60,7 @@ impl AdminService {
     /// password sign-in is off.
     pub async fn create(&self, actor: &Principal, account: NewAccount) -> AuthResult<User> {
         actor.require(Role::Administrator)?;
+        self.step.check(actor).await?;
         let hasher = self.hasher()?;
         let now = self.clock.now();
         let hash = hasher.hash(&account.password).await?;
@@ -83,8 +90,9 @@ impl AdminService {
     }
 
     /// Changes display name, role, disabled state, or password. Any change revokes every session
-    /// of that user (the actor's own included, when they change themselves), and a password reset
-    /// also unlocks the account. Refuses to demote or disable the last enabled administrator
+    /// of that user (the actor's own included, when they change themselves) and, while
+    /// `AUTH_MFA` is on, its open second-step challenges, and a password reset also unlocks the
+    /// account. Refuses to demote or disable the last enabled administrator
     /// (`LastAdministrator`). Without changes, returns the user untouched. A password reset while
     /// password sign-in is off fails validation on `password` before anything changes.
     pub async fn update(
@@ -94,6 +102,7 @@ impl AdminService {
         changes: UserChanges,
     ) -> AuthResult<User> {
         actor.require(Role::Administrator)?;
+        self.step.check(actor).await?;
         if changes.is_empty() {
             return self.fetch(id).await;
         }
@@ -123,6 +132,7 @@ impl AdminService {
             Some(sessions) => sessions.delete_all(id, None).await?,
             None => 0,
         };
+        self.step.revoke(id).await?;
         tracing::info!(
             actor_id = %actor.user_id,
             user_id = %id,
@@ -154,6 +164,7 @@ impl AdminService {
     /// while password sign-in (whose brute-force protection locks accounts) is off.
     pub async fn unlock(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
         actor.require(Role::Administrator)?;
+        self.step.check(actor).await?;
         self.hasher()?;
         self.fetch(id).await?;
         self.users.unlock(id).await?;
@@ -165,6 +176,7 @@ impl AdminService {
     /// pending is returned unchanged.
     pub async fn approve(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
         actor.require(Role::Administrator)?;
+        self.step.check(actor).await?;
         let user = self.fetch(id).await?;
         if !user.is_pending() {
             return Ok(user);
@@ -182,6 +194,7 @@ impl AdminService {
     /// administrator (`LastAdministrator`).
     pub async fn delete(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
         actor.require(Role::Administrator)?;
+        self.step.check(actor).await?;
         if !self.users.delete(id).await? {
             return Err(AuthError::not_found("User"));
         }

@@ -8,15 +8,16 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::Response;
 use rsauth_contracts::{
     DetailsResponse, EmailConfirmRequest, EmailSetupRequest, EmailStartRequest, EmailStartResponse,
-    EmailVerifyRequest, ErrorResponse, SignInResponse, UserResponse,
+    EmailVerifyRequest, ErrorResponse, MfaChallengeResponse, SignInResponse, UserResponse,
 };
 use rsauth_core::{AuthError, Delivery};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, JsonBody};
-use crate::routes::convert::{to_sign_in, to_user};
+use crate::routes::convert::{to_outcome, to_user};
 use crate::state::AuthState;
 
 /// Runs a delivery after the answer, detached from the request. Its failures are logged by
@@ -69,6 +70,7 @@ pub(crate) async fn start(
     request_body = EmailVerifyRequest,
     responses(
         (status = 200, description = "Signed in; `user.pending` tells whether the account waits for approval", body = DetailsResponse<SignInResponse>),
+        (status = 202, description = "Correct code or link; a second step follows (`mfa_required` or `mfa_enrollment_required`)", body = DetailsResponse<MfaChallengeResponse>),
         (status = 400, description = "Neither or both forms, an invalid address, or a malformed body (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 401, description = "Wrong, expired, used, or superseded code or link (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "The account is disabled (`FORBIDDEN`), or the address has no account and sign-ups are off (`REGISTRATION_CLOSED`)", body = ErrorResponse),
@@ -80,19 +82,19 @@ pub(crate) async fn verify(
     State(state): State<AuthState>,
     Client(client): Client,
     JsonBody(body): JsonBody<EmailVerifyRequest>,
-) -> Result<Json<DetailsResponse<SignInResponse>>, HttpError> {
+) -> Result<Response, HttpError> {
     let email = state.email()?;
-    let signed = match body {
+    let outcome = match body {
         EmailVerifyRequest {
             email: None,
             code: None,
             token: Some(token),
-        } => email.verify_token(&token, &client).await?,
+        } => email.redeem_token(&token, &client).await?,
         EmailVerifyRequest {
             email: Some(address),
             code: Some(code),
             token: None,
-        } => email.verify_code(&address, &code, &client).await?,
+        } => email.redeem_code(&address, &code, &client).await?,
         EmailVerifyRequest { token: Some(_), .. } => {
             return Err(AuthError::validation(
                 "token",
@@ -107,9 +109,7 @@ pub(crate) async fn verify(
             return Err(AuthError::validation("code", "Code is missing.").into());
         }
     };
-    Ok(Json(DetailsResponse {
-        data: to_sign_in(&signed),
-    }))
+    Ok(to_outcome(outcome)?)
 }
 
 /// Mails a code to a new address of the caller, to confirm it with `POST /auth/email/confirm`.
@@ -125,7 +125,7 @@ pub(crate) async fn verify(
     responses(
         (status = 202, description = "A code is on its way to the address", body = DetailsResponse<EmailStartResponse>),
         (status = 400, description = "Not a valid email address, or a malformed body (`VALIDATION_ERROR`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or a sign-in older than `AUTH_RECENT_SIGNIN_MINUTES` or without a session (`REAUTH_REQUIRED`): sign in again", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), a sign-in older than `AUTH_RECENT_SIGNIN_MINUTES` or without a session (`REAUTH_REQUIRED`): sign in again, or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
         (status = 403, description = "The account waits for approval (`ACCOUNT_PENDING`)", body = ErrorResponse),
         (status = 429, description = "Too many requests from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
@@ -137,7 +137,7 @@ pub(crate) async fn change(
     Client(client): Client,
     JsonBody(body): JsonBody<EmailStartRequest>,
 ) -> Result<(StatusCode, Json<DetailsResponse<EmailStartResponse>>), HttpError> {
-    let delivery = state.email()?.change(&user, &body.email, &client)?;
+    let delivery = state.email()?.change(&user, &body.email, &client).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(DetailsResponse {

@@ -35,8 +35,8 @@ Run `make check` before considering work done. If a check needs infrastructure t
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService` for what every method shares, `SessionService` for the sessions of password and OpenID Connect sign-in, `PasswordService`, `MicrosoftService`, `OidcService`, `AdminService`, `VaultService` (while `AUTH_VAULT` is on), `LoginGuard`, `RateLimiter`), `AuthError` (with `status` and `public_message`), framework-free request helpers (`bearer`, `client_ip`); in-memory fakes under the `testing` feature |
-| `crates/rsauth-crypto` | Argon2id `PasswordHasher`, session `TokenIssuer`, and SHA-256 `Digest` (implements core ports) |
+| `crates/rsauth-core` | Domain: value objects, entities, `Principal`, ports, services (`AuthService` for what every method shares, `SessionService` for the sessions of password and OpenID Connect sign-in, `PasswordService`, `MicrosoftService`, `OidcService`, `AdminService`, `VaultService` (while `AUTH_VAULT` is on), `MfaService` (while `AUTH_MFA` is on: TOTP, recovery codes, the second sign-in step, step-up), `LoginGuard`, `RateLimiter`), `AuthError` (with `status` and `public_message`), framework-free request helpers (`bearer`, `client_ip`); in-memory fakes under the `testing` feature |
+| `crates/rsauth-crypto` | Argon2id `PasswordHasher`, session `TokenIssuer`, SHA-256 `Digest`, and `MfaCipher` (XChaCha20-Poly1305 for authenticator secrets, HMAC-SHA1 and HMAC-SHA256 for codes) (implements core ports) |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier (implements the core `IdentityVerifier` port) and the HTTPS fetch of the tenant's signing keys (hyper, rustls on ring) |
 | `crates/rsauth-oidc` | OpenID Connect ID token verifier (implements the core `IdentityVerifier` port) and the HTTPS fetch of the provider's discovery document and keys (hyper, rustls on ring) |
 | `crates/rsauth-vault` | Opt-in client side of the end-to-end encryption key vault ([ADR-007](./docs/adr/007-e2ee-vault.md)): data key, slot wraps, seal, proof, recovery keys, record encryption; pure Rust on RustCrypto, no IO, no other rsauth crate, builds for wasm32; the facade exposes it as `rsauth::vault` (feature `vault`) |
@@ -79,6 +79,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Sign-in methods and Microsoft sign-in: [docs/adr/003-sign-in-methods.md](./docs/adr/003-sign-in-methods.md)
 - OpenID Connect sign-in: [docs/adr/005-openid-connect.md](./docs/adr/005-openid-connect.md)
 - End-to-end encryption key vault (`AUTH_VAULT`, `rsauth-vault`): [docs/adr/007-e2ee-vault.md](./docs/adr/007-e2ee-vault.md)
+- Two-factor authentication (`AUTH_MFA`, TOTP, recovery codes, step-up): [docs/adr/008-two-factor-authentication.md](./docs/adr/008-two-factor-authentication.md)
 - Release contents and upgrade notes: [CHANGELOG.md](./CHANGELOG.md)
 - Dependency boundaries: [boundaries.config.mjs](./boundaries.config.mjs)
 

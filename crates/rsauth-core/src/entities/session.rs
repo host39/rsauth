@@ -12,7 +12,8 @@ pub struct Session {
     pub id: SessionId,
     pub user_id: UserId,
     pub token_hash: TokenHash,
-    /// How the session was established (`password` in v0.1).
+    /// How the session was established: the sign-in method first, then any second factor
+    /// verified at sign-in or by a step-up (`totp`, `recovery_code`).
     pub methods: Vec<AuthMethod>,
     pub assurance: Assurance,
     pub created_at: DateTime<Utc>,
@@ -22,6 +23,9 @@ pub struct Session {
     pub expires_at: DateTime<Utc>,
     pub user_agent: String,
     pub ip: Option<IpAddr>,
+    /// The last time a second factor raised the session to `aal2` (a step-up); `None` before
+    /// any.
+    pub stepped_up_at: Option<DateTime<Utc>>,
 }
 
 impl Session {

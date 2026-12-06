@@ -27,16 +27,26 @@ import type { EmailVerifyRequest } from "#generated/EmailVerifyRequest";
 import type { ErrorResponse } from "#generated/ErrorResponse";
 import type { ListUsersQuery } from "#generated/ListUsersQuery";
 import type { LoginRequest } from "#generated/LoginRequest";
+import type { MfaChallengeResponse } from "#generated/MfaChallengeResponse";
+import type { MfaCodeRequest } from "#generated/MfaCodeRequest";
+import type { MfaFactor } from "#generated/MfaFactor";
+import type { MfaStatus } from "#generated/MfaStatus";
+import type { MfaSummaryResponse } from "#generated/MfaSummaryResponse";
+import type { MfaVerifyRequest } from "#generated/MfaVerifyRequest";
 import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+import type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 import type { SignInMethod } from "#generated/SignInMethod";
 import type { SignInResponse } from "#generated/SignInResponse";
+import type { TotpBeginRequest } from "#generated/TotpBeginRequest";
+import type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
+import type { TotpSetupResponse } from "#generated/TotpSetupResponse";
 import type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 import type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 import type { UserResponse } from "#generated/UserResponse";
@@ -62,16 +72,26 @@ export type { ErrorResponse } from "#generated/ErrorResponse";
 export type { ListResponse } from "#generated/ListResponse";
 export type { ListUsersQuery } from "#generated/ListUsersQuery";
 export type { LoginRequest } from "#generated/LoginRequest";
+export type { MfaChallengeResponse } from "#generated/MfaChallengeResponse";
+export type { MfaCodeRequest } from "#generated/MfaCodeRequest";
+export type { MfaFactor } from "#generated/MfaFactor";
+export type { MfaStatus } from "#generated/MfaStatus";
+export type { MfaSummaryResponse } from "#generated/MfaSummaryResponse";
+export type { MfaVerifyRequest } from "#generated/MfaVerifyRequest";
 export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+export type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 export type { SignInMethod } from "#generated/SignInMethod";
 export type { SignInResponse } from "#generated/SignInResponse";
+export type { TotpBeginRequest } from "#generated/TotpBeginRequest";
+export type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
+export type { TotpSetupResponse } from "#generated/TotpSetupResponse";
 export type { UpdateProfileRequest } from "#generated/UpdateProfileRequest";
 export type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 export type { UserResponse } from "#generated/UserResponse";
@@ -87,7 +107,9 @@ export const REQUEST_ID_HEADER = "X-Request-Id";
 
 /**
  * Routes relative to where the application mounts the auth router (for example `/api`). Only the
- * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`).
+ * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`), and the
+ * `mfa*`, `totp*`, and `recoveryCodes` routes only while the server turns on two-factor
+ * authentication.
  */
 export const authRoutes = {
   setup: "/auth/setup",
@@ -115,6 +137,12 @@ export const authRoutes = {
   rotateVault: "/auth/vault/rotate",
   disableVault: "/auth/vault/disable",
   vaultSlotUsed: (id: string) => `/auth/vault/slots/${encodeURIComponent(id)}/used`,
+  mfaVerify: "/auth/mfa/verify",
+  mfaStepUp: "/auth/mfa/step-up",
+  totpBegin: "/auth/mfa/totp/begin",
+  totpConfirm: "/auth/mfa/totp/confirm",
+  totp: "/auth/mfa/totp",
+  recoveryCodes: "/auth/mfa/recovery-codes",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -141,6 +169,12 @@ export const AUTH_ERROR_CODES = [
   "VAULT_CONFLICT",
   "PROOF_INVALID",
   "LAST_SLOT",
+  "MFA_REQUIRED",
+  "MFA_ENROLLMENT_REQUIRED",
+  "MFA_LOCKED",
+  "STEP_UP_REQUIRED",
+  "LAST_FACTOR",
+  "FACTOR_EXISTS",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -164,6 +198,9 @@ export const SIGN_IN_METHODS = [
   "email",
 ] as const satisfies readonly SignInMethod[];
 
+/** Every kind of second factor this release knows. */
+export const MFA_FACTORS = ["totp", "recovery_code"] as const satisfies readonly MfaFactor[];
+
 /** Position in {@link USER_ROLES} (0 is the highest), or -1 for a value that is not a known role. */
 function rank(role: unknown): number {
   return USER_ROLES.indexOf(role as UserRole);
@@ -185,8 +222,8 @@ export function hasRole(role: UserRole, minimum: UserRole): boolean {
 
 /**
  * Seconds to wait before retrying, from `details.retryAfterSecs` of a `429` body
- * (`RATE_LIMITED` or `ACCOUNT_LOCKED`). Browsers cannot read `Retry-After` across origins unless
- * the server exposes it, so the body repeats it.
+ * (`RATE_LIMITED`, `ACCOUNT_LOCKED`, or `MFA_LOCKED`). Browsers cannot read `Retry-After` across
+ * origins unless the server exposes it, so the body repeats it.
  */
 export function retryAfterSecs(error: ErrorResponse): number | undefined {
   const { retryAfterSecs: value } = error.details ?? {};
@@ -261,6 +298,22 @@ const responseRole = z
   .string()
   .transform((value): UserRole => userRoleSchema.safeParse(value).data ?? "user");
 
+/** A known kind of second factor. */
+export const mfaFactorSchema = z.enum(MFA_FACTORS) satisfies z.ZodType<MfaFactor>;
+
+/** Factor kinds in a response: a kind added by a newer server (such as `webauthn`) is skipped. */
+const responseFactors = z
+  .array(z.string())
+  .transform((values): MfaFactor[] =>
+    values.flatMap((value) => mfaFactorSchema.safeParse(value).data ?? [])
+  );
+
+export const mfaSummaryResponseSchema = z.object({
+  factors: responseFactors,
+  recoveryCodes: z.number().int().nonnegative(),
+  required: z.boolean(),
+}) satisfies z.ZodType<MfaSummaryResponse>;
+
 export const userResponseSchema = z.object({
   id: z.uuid(),
   username: z.string(),
@@ -274,6 +327,8 @@ export const userResponseSchema = z.object({
   email: z.string().optional(),
   createdAt: timestamp,
   updatedAt: timestamp,
+  /** The caller's two-factor state, in `GET /auth/me` while two-factor authentication is on. */
+  mfa: mfaSummaryResponseSchema.optional(),
 }) satisfies z.ZodType<UserResponse>;
 
 /** A known sign-in method. */
@@ -377,6 +432,77 @@ export const signInResponseSchema = z.object({
   expiresAt: timestamp,
   user: userResponseSchema,
 }) satisfies z.ZodType<SignInResponse>;
+
+/** Which second step a sign-in needs. */
+export const mfaStatusSchema = z.enum([
+  "mfa_required",
+  "mfa_enrollment_required",
+]) satisfies z.ZodType<MfaStatus>;
+
+/**
+ * The `202` answer of `POST /auth/login` and `POST /auth/email/verify` while the account needs a
+ * second step: no session yet. `mfa_required` continues with `POST /auth/mfa/verify`;
+ * `mfa_enrollment_required` with `POST /auth/mfa/totp/begin` and `POST /auth/mfa/totp/confirm`.
+ */
+export const mfaChallengeResponseSchema = z.object({
+  status: mfaStatusSchema,
+  challenge: z.string(),
+  factors: responseFactors,
+  expiresAt: timestamp,
+}) satisfies z.ZodType<MfaChallengeResponse>;
+
+/**
+ * Whether the `data` of a `POST /auth/login` or `POST /auth/email/verify` answer is a second
+ * step (`202`, no session yet) rather than a session (`200`). The HTTP status tells the same;
+ * this narrows the type where only the body is at hand.
+ */
+export function isMfaChallenge(
+  data: SignInResponse | MfaChallengeResponse
+): data is MfaChallengeResponse {
+  return "challenge" in data && "status" in data && !("token" in data);
+}
+
+/** The challenge of a second step, as the server accepts it. */
+const challenge = z.string().min(1).max(128);
+
+/** A six-digit authenticator code or a recovery code, as typed. */
+const factorCode = z.string().trim().min(1, "Enter a code.").max(32);
+
+/** `POST /auth/mfa/verify` */
+export const mfaVerifyRequestSchema = z.object({
+  challenge,
+  code: factorCode,
+}) satisfies z.ZodType<MfaVerifyRequest>;
+
+/**
+ * `POST /auth/mfa/step-up`, `DELETE /auth/mfa/totp`, and `POST` and
+ * `DELETE /auth/mfa/recovery-codes`
+ */
+export const mfaCodeRequestSchema = z.object({
+  code: factorCode,
+}) satisfies z.ZodType<MfaCodeRequest>;
+
+/** `POST /auth/mfa/totp/begin`: signed in, or with the challenge of an enrollment step. */
+export const totpBeginRequestSchema = z.object({
+  challenge: challenge.optional(),
+}) satisfies z.ZodType<TotpBeginRequest>;
+
+/** `POST /auth/mfa/totp/confirm`: signed in, or with the challenge of an enrollment step. */
+export const totpConfirmRequestSchema = z.object({
+  code: factorCode,
+  challenge: challenge.optional(),
+}) satisfies z.ZodType<TotpConfirmRequest>;
+
+/** A new authenticator secret, shown once. */
+export const totpSetupResponseSchema = z.object({
+  secret: z.string(),
+  uri: z.string(),
+}) satisfies z.ZodType<TotpSetupResponse>;
+
+/** New recovery codes, shown once. */
+export const recoveryCodesResponseSchema = z.object({
+  codes: z.array(z.string()),
+}) satisfies z.ZodType<RecoveryCodesResponse>;
 
 export const updateProfileRequestSchema = z.object({
   displayName,
@@ -516,7 +642,10 @@ export const disableVaultRequestSchema = z.strictObject({
 
 /** `GET /auth/setup` */
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
-/** `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, and `POST /auth/email/verify` */
+/**
+ * `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, `POST /auth/email/verify`,
+ * `POST /auth/mfa/verify`, and `POST /auth/mfa/totp/confirm` with a challenge
+ */
 export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
 /**
  * `GET` and `PATCH /auth/me`, `GET`, `POST`, and `PATCH /admin/users[/{id}]`,
@@ -532,3 +661,9 @@ export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
 export const userListBodySchema = listResponseSchema(userResponseSchema);
 /** `GET`, `POST`, and `PATCH /auth/vault`, and `POST /auth/vault/rotate` */
 export const vaultBodySchema = detailsResponseSchema(vaultResponseSchema);
+/** `POST /auth/login` and `POST /auth/email/verify` (`202`, while a second step is needed) */
+export const mfaChallengeBodySchema = detailsResponseSchema(mfaChallengeResponseSchema);
+/** `POST /auth/mfa/totp/begin` */
+export const totpSetupBodySchema = detailsResponseSchema(totpSetupResponseSchema);
+/** `POST /auth/mfa/recovery-codes` */
+export const recoveryCodesBodySchema = detailsResponseSchema(recoveryCodesResponseSchema);

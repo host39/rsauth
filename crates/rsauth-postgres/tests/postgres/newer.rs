@@ -50,8 +50,18 @@ async fn reads_sessions_with_unknown_methods_and_assurance(pool: PgPool) {
         .insert(&session(user.id, 2))
         .await
         .expect("inserted");
+    // `totp` and `aal2` are known since two-factor authentication; a newer release may add
+    // more, so widen the check the way it would.
+    sqlx::raw_sql(
+        "ALTER TABLE auth.sessions DROP CONSTRAINT sessions_assurance_check; \
+         ALTER TABLE auth.sessions ADD CONSTRAINT sessions_assurance_check \
+         CHECK (assurance IN ('aal1', 'aal2', 'aal3'))",
+    )
+    .execute(&pool)
+    .await
+    .expect("widened the assurance check");
     sqlx::query(
-        "UPDATE auth.sessions SET assurance = 'aal2', methods = '{password,totp}' WHERE id = $1",
+        "UPDATE auth.sessions SET assurance = 'aal3', methods = '{password,passkey}' WHERE id = $1",
     )
     .bind(newer.id.as_uuid())
     .execute(&pool)

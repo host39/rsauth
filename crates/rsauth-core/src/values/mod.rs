@@ -1,6 +1,6 @@
 //! Value objects that validate on construction: `UserId`, `SessionId`, `Username`, `DisplayName`,
 //! `Password`, `Role`, `Email`, `SessionToken`, `TokenHash`, `ClientInfo`, `AuthMethod`, `Assurance`,
-//! `IpRange`, and `Page`, and the opaque values of the end-to-end encryption vault (`Kid`, `Wrap`,
+//! `IpRange`, `Page`, and `FactorKind`, and the opaque values of the end-to-end encryption vault (`Kid`, `Wrap`,
 //! `Seal`, `SlotKind`, ...).
 //!
 //! Secrets (`Password`, `SessionToken`, `TokenHash`) redact themselves in `Debug` and are never
@@ -10,6 +10,7 @@ pub mod base64;
 mod client;
 mod display_name;
 mod email;
+mod factor;
 mod ids;
 mod ip_range;
 mod method;
@@ -23,6 +24,7 @@ mod vault;
 pub use crate::values::client::ClientInfo;
 pub use crate::values::display_name::DisplayName;
 pub use crate::values::email::Email;
+pub use crate::values::factor::FactorKind;
 pub use crate::values::ids::{ChallengeId, SessionId, UserId};
 pub use crate::values::ip_range::IpRange;
 pub use crate::values::method::{Assurance, AuthMethod};
