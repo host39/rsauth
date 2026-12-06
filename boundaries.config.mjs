@@ -17,6 +17,7 @@ const LIBRARY_CRATES = [
   "rsauth-oidc",
   "rsauth-postgres",
   "rsauth-vault",
+  "rsauth-webauthn",
 ];
 
 /** The adapters that fetch an identity provider's signing keys, the only outbound requests. */
@@ -42,6 +43,7 @@ export default {
         "rsauth-microsoft",
         "rsauth-oidc",
         "rsauth-postgres",
+        "rsauth-webauthn",
         "argon2",
         "axum",
         "chacha20poly1305",
@@ -153,11 +155,43 @@ export default {
       ],
     },
     {
+      name: "webauthn-no-infrastructure",
+      severity: "error",
+      comment:
+        "rsauth-webauthn implements the core passkey verifier only: pure checks on bytes, no database, HTTP, OpenAPI, or other adapter crates",
+      from: "rsauth-webauthn",
+      to: [
+        "rsauth",
+        "rsauth-axum",
+        "rsauth-contracts",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-oidc",
+        "rsauth-postgres",
+        "rsauth-vault",
+        "axum",
+        "http",
+        "hyper",
+        "rustls",
+        "sqlx",
+        "tokio",
+        "utoipa",
+      ],
+    },
+    {
       name: "postgres-no-http",
       severity: "error",
       comment: "rsauth-postgres implements core ports only: no HTTP, OpenAPI, or crypto crates",
       from: "rsauth-postgres",
-      to: ["rsauth-axum", "rsauth-crypto", "rsauth-microsoft", "rsauth-oidc", "axum", "utoipa"],
+      to: [
+        "rsauth-axum",
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-oidc",
+        "rsauth-webauthn",
+        "axum",
+        "utoipa",
+      ],
     },
     {
       name: "contracts-transport-only",
@@ -172,7 +206,14 @@ export default {
       comment:
         "rsauth-axum talks to core services only; the facade wires the storage and crypto adapters",
       from: "rsauth-axum",
-      to: ["rsauth-crypto", "rsauth-microsoft", "rsauth-oidc", "rsauth-postgres", "sqlx"],
+      to: [
+        "rsauth-crypto",
+        "rsauth-microsoft",
+        "rsauth-oidc",
+        "rsauth-postgres",
+        "rsauth-webauthn",
+        "sqlx",
+      ],
     },
     {
       name: "example-uses-facade",
@@ -188,6 +229,7 @@ export default {
         "rsauth-microsoft",
         "rsauth-oidc",
         "rsauth-postgres",
+        "rsauth-webauthn",
       ],
     },
     ...LIBRARY_CRATES.filter((from) => !KEY_FETCHERS.includes(from)).map((from) => ({
