@@ -581,14 +581,14 @@ impl Delivery {
     }
 }
 
-/// What a code's keyed hash covers: a label, the challenge's key, and the code. The labels keep
-/// code and token hashes apart under one secret.
 /// The session of an outcome without a second step (`screen` without a challenge fails
 /// instead of returning one).
 fn session(outcome: SignIn) -> AuthResult<SignedIn> {
     outcome.session().ok_or(AuthError::MfaRequired)
 }
 
+/// What a code's keyed hash covers: a label, the challenge's key, and the code. The labels keep
+/// code and token hashes apart under one secret.
 fn code_message(key: &ChallengeKey, code: &str) -> String {
     format!("rsauth.email.code:{}:{code}", key.salt())
 }

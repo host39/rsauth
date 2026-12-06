@@ -787,9 +787,19 @@ impl crate::ports::MfaRepository for MemoryStore {
         step: i64,
         secret: Option<&[u8]>,
         at: DateTime<Utc>,
+        challenge: Option<&TokenHash>,
     ) -> AuthResult<bool> {
         let mut state = self.open()?;
-        match state.totp.get_mut(&seen.user_id) {
+        let open = challenge.is_none_or(|hash| {
+            state
+                .mfa_challenges
+                .get(hash)
+                .is_some_and(|stored| stored.is_open(at))
+        });
+        if !open {
+            return Ok(false);
+        }
+        let confirmed = match state.totp.get_mut(&seen.user_id) {
             Some(factor)
                 if factor.confirmed_at.is_none()
                     && factor.secret == seen.secret
@@ -800,16 +810,29 @@ impl crate::ports::MfaRepository for MemoryStore {
                 if let Some(secret) = secret {
                     factor.secret = secret.to_vec();
                 }
-                Ok(true)
+                true
             }
-            _ => Ok(false),
+            _ => false,
+        };
+        if confirmed && let Some(hash) = challenge {
+            state.mfa_challenges.remove(hash);
         }
+        Ok(confirmed)
     }
 
-    async fn advance(&self, user: UserId, step: i64, secret: Option<&[u8]>) -> AuthResult<bool> {
+    async fn advance(
+        &self,
+        seen: &TotpFactor,
+        step: i64,
+        secret: Option<&[u8]>,
+    ) -> AuthResult<bool> {
         let mut state = self.open()?;
-        match state.totp.get_mut(&user) {
-            Some(factor) if factor.confirmed_at.is_some() && factor.last_step < step => {
+        match state.totp.get_mut(&seen.user_id) {
+            Some(factor)
+                if factor.confirmed_at.is_some()
+                    && factor.secret == seen.secret
+                    && factor.last_step < step =>
+            {
                 factor.last_step = step;
                 if let Some(secret) = secret {
                     factor.secret = secret.to_vec();
@@ -904,6 +927,15 @@ impl crate::ports::MfaRepository for MemoryStore {
             }
             _ => Ok(false),
         }
+    }
+
+    async fn revoke_challenges(&self, user: UserId) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let before = state.mfa_challenges.len();
+        state
+            .mfa_challenges
+            .retain(|_, challenge| challenge.user_id != user);
+        Ok((before - state.mfa_challenges.len()) as u64)
     }
 
     async fn reserve(

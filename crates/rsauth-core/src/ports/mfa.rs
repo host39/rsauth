@@ -26,18 +26,28 @@ pub trait MfaRepository: Send + Sync {
 
     /// Confirms the unconfirmed authenticator `seen` (still the same sealed secret) at time step
     /// `step`, storing `secret` instead when it is given (sealed again under the current key).
-    /// `false` when it changed, was confirmed meanwhile, or its last step is not below `step`.
+    /// With `challenge`, also consumes (deletes) that challenge while it is open at `at`, in the
+    /// same transaction: either both happen or neither does. `false` when the authenticator
+    /// changed, was confirmed meanwhile, or its last step is not below `step`, or when the
+    /// challenge is gone.
     async fn confirm(
         &self,
         seen: &TotpFactor,
         step: i64,
         secret: Option<&[u8]>,
         at: DateTime<Utc>,
+        challenge: Option<&TokenHash>,
     ) -> AuthResult<bool>;
 
-    /// Moves a confirmed authenticator's last step to `step`, storing `secret` when given;
-    /// `false` unless the stored step is below `step` (a replayed code).
-    async fn advance(&self, user: UserId, step: i64, secret: Option<&[u8]>) -> AuthResult<bool>;
+    /// Moves the confirmed authenticator `seen` (still the same sealed secret) to time step
+    /// `step`, storing `secret` when given; `false` when it changed meanwhile or its stored step
+    /// is not below `step` (a replayed code).
+    async fn advance(
+        &self,
+        seen: &TotpFactor,
+        step: i64,
+        secret: Option<&[u8]>,
+    ) -> AuthResult<bool>;
 
     /// Deletes the authenticator and every recovery code of the account, in one transaction;
     /// `false` when there was no authenticator.
@@ -78,6 +88,12 @@ pub trait MfaRepository: Send + Sync {
     /// first or it expired.
     async fn consume(&self, hash: &TokenHash, at: DateTime<Utc>) -> AuthResult<bool>;
 
+    /// Deletes every challenge of the account, open or not; returns how many. Called when the
+    /// account's sessions are revoked for security reasons (a password change or reset, an
+    /// administrator's change, signing out the other sessions), so a first step that passed
+    /// before cannot finish afterwards.
+    async fn revoke_challenges(&self, user: UserId) -> AuthResult<u64>;
+
     /// Reserves a code check of the account as [`Lockout::reserve`] does, in one atomic step.
     async fn reserve(
         &self,
@@ -105,8 +121,10 @@ pub trait MfaRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> AuthResult<bool>;
 
-    /// Deletes challenges that expired at or before `expired`, and unconfirmed authenticators and
-    /// unlocked failure records last written before `stale`; returns how many rows.
+    /// Deletes challenges that expired at or before `expired`, unconfirmed authenticators created
+    /// at or before `stale`, and failure records that never locked and whose last failure is
+    /// before `stale` ([`Lockout::is_stale`]); returns how many rows. A record that locked keeps
+    /// its lockout count, which doubles the next lock, until a correct factor clears it.
     async fn purge(&self, expired: DateTime<Utc>, stale: DateTime<Utc>) -> AuthResult<u64>;
 }
 

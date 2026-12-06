@@ -23,10 +23,15 @@ pub const DEFAULT_ISSUER: &str = "RsAuth";
 const DEFAULT_CHALLENGE_MINUTES: u32 = 5;
 const MAX_CHALLENGE_MINUTES: u32 = 30;
 const DEFAULT_SKEW: u32 = 1;
-const MAX_SKEW: u32 = 5;
+/// More steps either side would accept a code minutes old and make guessing easier.
+const MAX_SKEW: u32 = 2;
 const DEFAULT_MAX_FAILURES: u32 = 5;
-const MAX_FAILURES_LIMIT: u32 = 100;
+/// Fewer would lock people out over typos; more would give guesses too many tries.
+const MIN_FAILURES: u32 = 3;
+const MAX_FAILURES_LIMIT: u32 = 10;
 const DEFAULT_LOCK_MINUTES: u32 = 15;
+/// A shorter first lock lets guesses through too fast.
+const MIN_LOCK_MINUTES: u32 = 5;
 const MAX_LOCK_MINUTES: u32 = 1440;
 const MAX_ISSUER_CHARS: usize = 64;
 /// Bytes of an MFA key.
@@ -146,9 +151,20 @@ impl MfaConfig {
         self.max_failures
     }
 
-    /// How long the second step stays locked (`AUTH_MFA_LOCK_MINUTES`). Default 15 minutes.
+    /// How long the second step stays locked the first time (`AUTH_MFA_LOCK_MINUTES`). Default
+    /// 15 minutes; each consecutive lock doubles it ([`MfaConfig::lock_length`]).
     pub fn lock(&self) -> TimeDelta {
         self.lock
+    }
+
+    /// Length of the lock that follows `lockouts` earlier consecutive ones (since the last
+    /// correct second factor): [`MfaConfig::lock`], doubled each time, capped at one day.
+    pub fn lock_length(&self, lockouts: u32) -> TimeDelta {
+        let longest = TimeDelta::minutes(MAX_LOCK_MINUTES.into());
+        let factor = 1i32 << lockouts.min(30);
+        self.lock
+            .checked_mul(factor)
+            .map_or(longest, |length| length.min(longest))
     }
 
     pub(crate) fn parse(reader: &mut Reader<'_>) -> Option<Self> {
@@ -243,21 +259,21 @@ impl MfaBuilder {
         self
     }
 
-    /// 0 to 5 steps.
+    /// 0 to 2 steps.
     #[must_use]
     pub fn skew(mut self, steps: u32) -> Self {
         self.config.skew = steps;
         self
     }
 
-    /// 1 to 100.
+    /// 3 to 10.
     #[must_use]
     pub fn max_failures(mut self, failures: u32) -> Self {
         self.config.max_failures = failures;
         self
     }
 
-    /// 1 minute to 1 day.
+    /// 5 minutes to 1 day: the first lock; consecutive ones double it up to a day.
     #[must_use]
     pub fn lock(mut self, lock: TimeDelta) -> Self {
         self.config.lock = lock;
@@ -266,8 +282,8 @@ impl MfaBuilder {
 
     pub fn build(self) -> Result<MfaConfig, ConfigError> {
         let config = self.config;
-        let minutes = |value: TimeDelta, max: u32| {
-            value >= TimeDelta::minutes(1) && value <= TimeDelta::minutes(max.into())
+        let minutes = |value: TimeDelta, min: u32, max: u32| {
+            value >= TimeDelta::minutes(min.into()) && value <= TimeDelta::minutes(max.into())
         };
         let checks = [
             (KEY, !config.invalid_key && config.key.is_some()),
@@ -290,14 +306,17 @@ impl MfaBuilder {
             ),
             (
                 CHALLENGE_MINUTES,
-                minutes(config.challenge_ttl, MAX_CHALLENGE_MINUTES),
+                minutes(config.challenge_ttl, 1, MAX_CHALLENGE_MINUTES),
             ),
             (TOTP_SKEW, config.skew <= MAX_SKEW),
             (
                 MAX_FAILURES,
-                (1..=MAX_FAILURES_LIMIT).contains(&config.max_failures),
+                (MIN_FAILURES..=MAX_FAILURES_LIMIT).contains(&config.max_failures),
             ),
-            (LOCK_MINUTES, minutes(config.lock, MAX_LOCK_MINUTES)),
+            (
+                LOCK_MINUTES,
+                minutes(config.lock, MIN_LOCK_MINUTES, MAX_LOCK_MINUTES),
+            ),
         ];
         let fields: Vec<&'static str> = checks
             .into_iter()
@@ -367,6 +386,45 @@ mod tests {
                 LOCK_MINUTES
             ]
         );
+    }
+
+    #[test]
+    fn refuses_settings_that_weaken_the_second_step() {
+        for (builder, field) in [
+            (MfaConfig::builder(KEY_TEXT).skew(3), TOTP_SKEW),
+            (MfaConfig::builder(KEY_TEXT).max_failures(2), MAX_FAILURES),
+            (MfaConfig::builder(KEY_TEXT).max_failures(11), MAX_FAILURES),
+            (
+                MfaConfig::builder(KEY_TEXT).lock(TimeDelta::minutes(4)),
+                LOCK_MINUTES,
+            ),
+        ] {
+            assert_eq!(builder.build().expect_err("refused").fields, [field]);
+        }
+        let edges = MfaConfig::builder(KEY_TEXT)
+            .skew(2)
+            .max_failures(3)
+            .lock(TimeDelta::minutes(5))
+            .build();
+        assert!(edges.is_ok());
+        assert!(
+            MfaConfig::builder(KEY_TEXT)
+                .max_failures(10)
+                .skew(0)
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn each_consecutive_lock_doubles_up_to_a_day() {
+        let config = MfaConfig::builder(KEY_TEXT).build().expect("valid");
+        assert_eq!(config.lock_length(0), TimeDelta::minutes(15));
+        assert_eq!(config.lock_length(1), TimeDelta::minutes(30));
+        assert_eq!(config.lock_length(2), TimeDelta::minutes(60));
+        assert_eq!(config.lock_length(6), TimeDelta::minutes(960));
+        assert_eq!(config.lock_length(7), TimeDelta::days(1));
+        assert_eq!(config.lock_length(u32::MAX), TimeDelta::days(1));
     }
 
     #[test]

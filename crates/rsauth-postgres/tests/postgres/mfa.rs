@@ -40,11 +40,27 @@ async fn confirmed(pool: &PgPool, repo: &SqlxMfaRepository, name: &str) -> User 
     let seen = factor(user.id, 1);
     assert!(repo.begin(&seen).await.expect("begins"));
     assert!(
-        repo.confirm(&seen, 100, None, at(1))
+        repo.confirm(&seen, 100, None, at(1), None)
             .await
             .expect("confirms")
     );
     user
+}
+
+/// The confirmed authenticator of [`confirmed`] as stored.
+async fn stored(repo: &SqlxMfaRepository, user: UserId) -> TotpFactor {
+    repo.totp(user).await.expect("read").expect("stored")
+}
+
+fn enrollment(user: UserId, seed: u8) -> MfaChallenge {
+    MfaChallenge {
+        token_hash: hash(seed),
+        user_id: user,
+        purpose: MfaPurpose::Enroll,
+        method: AuthMethod::Password,
+        created_at: at(0),
+        expires_at: at(5),
+    }
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -61,9 +77,14 @@ async fn enrollment_replaces_unconfirmed_secrets_and_confirms_once(pool: PgPool)
     let second = factor(user.id, 2);
     assert!(repo.begin(&second).await.expect("replaces"));
     // The first secret is gone: confirming it fails.
-    assert!(!repo.confirm(&first, 10, None, at(1)).await.expect("stale"));
     assert!(
-        repo.confirm(&second, 10, Some(&[3; 60]), at(1))
+        !repo
+            .confirm(&first, 10, None, at(1), None)
+            .await
+            .expect("stale")
+    );
+    assert!(
+        repo.confirm(&second, 10, Some(&[3; 60]), at(1), None)
             .await
             .expect("confirms")
     );
@@ -86,12 +107,13 @@ async fn enrollment_replaces_unconfirmed_secrets_and_confirms_once(pool: PgPool)
 async fn a_time_step_is_accepted_once_even_in_parallel(pool: PgPool) {
     let repo = Arc::new(SqlxMfaRepository::new(pool.clone()));
     let user = confirmed(&pool, &repo, "alice").await;
-    assert!(!repo.advance(user.id, 100, None).await.expect("same step"));
-    assert!(!repo.advance(user.id, 99, None).await.expect("older step"));
+    let seen = stored(&repo, user.id).await;
+    assert!(!repo.advance(&seen, 100, None).await.expect("same step"));
+    assert!(!repo.advance(&seen, 99, None).await.expect("older step"));
     let mut tasks = JoinSet::new();
     for _ in 0..8 {
-        let repo = repo.clone();
-        tasks.spawn(async move { repo.advance(user.id, 101, None).await });
+        let (repo, seen) = (repo.clone(), seen.clone());
+        tasks.spawn(async move { repo.advance(&seen, 101, None).await });
     }
     let mut accepted = 0;
     while let Some(result) = tasks.join_next().await {
@@ -101,12 +123,132 @@ async fn a_time_step_is_accepted_once_even_in_parallel(pool: PgPool) {
     }
     assert_eq!(accepted, 1);
     assert!(
-        repo.advance(user.id, 102, Some(&[9; 60]))
+        repo.advance(&seen, 102, Some(&[9; 60]))
             .await
             .expect("next")
     );
-    let stored = repo.totp(user.id).await.expect("read").expect("stored");
-    assert_eq!((stored.last_step, stored.secret), (102, vec![9; 60]));
+    let after = stored(&repo, user.id).await;
+    assert_eq!((after.last_step, after.secret.clone()), (102, vec![9; 60]));
+    // A secret read before it was sealed again no longer advances.
+    assert!(
+        !repo
+            .advance(&seen, 103, None)
+            .await
+            .expect("changed secret")
+    );
+    assert!(
+        repo.advance(&after, 103, None)
+            .await
+            .expect("current secret")
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn confirming_through_a_challenge_consumes_it_or_does_nothing(pool: PgPool) {
+    let repo = Arc::new(SqlxMfaRepository::new(pool.clone()));
+    let user = account(&pool, "alice").await;
+    let seen = factor(user.id, 1);
+    assert!(repo.begin(&seen).await.expect("begins"));
+    // No challenge: nothing confirms.
+    assert!(
+        !repo
+            .confirm(&seen, 10, None, at(1), Some(&hash(7)))
+            .await
+            .expect("no challenge")
+    );
+    assert!(stored(&repo, user.id).await.confirmed_at.is_none());
+    // An expired challenge confirms nothing and stays for the purge.
+    repo.issue(&enrollment(user.id, 7)).await.expect("issued");
+    assert!(
+        !repo
+            .confirm(&seen, 10, None, at(5), Some(&hash(7)))
+            .await
+            .expect("expired")
+    );
+    assert!(stored(&repo, user.id).await.confirmed_at.is_none());
+    // A replayed step rolls the consumption back: the challenge stays.
+    repo.issue(&enrollment(user.id, 8)).await.expect("issued");
+    let stale = TotpFactor {
+        secret: vec![2; 60],
+        ..seen.clone()
+    };
+    assert!(
+        !repo
+            .confirm(&stale, 10, None, at(1), Some(&hash(8)))
+            .await
+            .expect("other secret")
+    );
+    assert!(
+        repo.challenge(&hash(8), at(1))
+            .await
+            .expect("read")
+            .is_some()
+    );
+    // Parallel confirmations with one challenge: one wins, and it takes the challenge.
+    let mut tasks = JoinSet::new();
+    for _ in 0..4 {
+        let (repo, seen) = (repo.clone(), seen.clone());
+        tasks.spawn(async move { repo.confirm(&seen, 10, None, at(1), Some(&hash(8))).await });
+    }
+    let mut confirmed = 0;
+    while let Some(result) = tasks.join_next().await {
+        if result.expect("joined").expect("confirmed") {
+            confirmed += 1;
+        }
+    }
+    assert_eq!(confirmed, 1);
+    assert!(stored(&repo, user.id).await.confirmed_at.is_some());
+    assert!(
+        repo.challenge(&hash(8), at(1))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // Another account's challenge never confirms this one.
+    let bob = account(&pool, "bob").await;
+    let other = factor(bob.id, 3);
+    assert!(repo.begin(&other).await.expect("begins"));
+    repo.issue(&enrollment(user.id, 9)).await.expect("issued");
+    assert!(
+        !repo
+            .confirm(&other, 10, None, at(1), Some(&hash(9)))
+            .await
+            .expect("not theirs")
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn revoking_challenges_takes_only_the_accounts_own(pool: PgPool) {
+    let repo = SqlxMfaRepository::new(pool.clone());
+    let alice = account(&pool, "alice").await;
+    let bob = account(&pool, "bob").await;
+    repo.issue(&enrollment(alice.id, 1)).await.expect("issued");
+    repo.issue(&enrollment(alice.id, 2)).await.expect("issued");
+    repo.issue(&enrollment(bob.id, 3)).await.expect("issued");
+    assert_eq!(repo.revoke_challenges(alice.id).await.expect("revoked"), 2);
+    assert_eq!(repo.revoke_challenges(alice.id).await.expect("none"), 0);
+    assert!(
+        repo.challenge(&hash(1), at(1))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        repo.challenge(&hash(3), at(1))
+            .await
+            .expect("read")
+            .is_some()
+    );
+    let unknown = MfaChallenge {
+        method: AuthMethod::Oidc,
+        ..enrollment(bob.id, 4)
+    };
+    assert!(
+        repo.issue(&unknown).await.is_err(),
+        "only password and email challenges are stored"
+    );
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -259,7 +401,25 @@ async fn the_second_step_locks_like_the_password_lockout(pool: PgPool) {
             .expect("ok"),
         Reservation::Refused(_)
     ));
-    assert_eq!(repo.clear(user.id, at(16)).await.expect("cleared"), None);
+    // A record that locked survives the purge, so the next lock doubles.
+    let seen = match repo
+        .reserve(user.id, at(16), at(16) - TimeDelta::minutes(15), 2)
+        .await
+        .expect("ok")
+    {
+        Reservation::Granted(lockout) => lockout,
+        Reservation::Refused(_) => panic!("unlocked"),
+    };
+    assert_eq!(seen.lockouts, 1);
+    assert_eq!(repo.purge(at(100), at(100)).await.expect("purged"), 0);
+    let kept = repo.clear(user.id, at(16)).await.expect("cleared");
+    assert_eq!(kept, None);
+    // A record that never locked goes once its failures are stale.
+    repo.reserve(user.id, at(17), at(17) - TimeDelta::minutes(15), 2)
+        .await
+        .expect("reserved");
+    assert_eq!(repo.purge(at(17), at(17)).await.expect("too recent"), 0);
+    assert_eq!(repo.purge(at(18), at(18)).await.expect("purged"), 1);
     // The password lockout is untouched.
     let stored = SqlxUserRepository::new(pool.clone())
         .get(user.id)

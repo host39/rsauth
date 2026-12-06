@@ -30,7 +30,7 @@ CREATE TABLE auth.mfa_challenges (
   user_id    uuid        NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,
   token_hash bytea       PRIMARY KEY,
   purpose    text        NOT NULL CHECK (purpose IN ('verify', 'enroll')),
-  method     text        NOT NULL
+  method     text        NOT NULL CHECK (method IN ('password', 'email'))
 );
 
 CREATE INDEX mfa_challenges_expires_at_idx ON auth.mfa_challenges (expires_at);

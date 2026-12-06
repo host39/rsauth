@@ -15,12 +15,15 @@ use crate::entities::{Principal, Session, User};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, SessionRepository, TokenIssuer};
 use crate::services::inputs::SignedIn;
+use crate::services::stepup::StepUp;
 use crate::values::{Assurance, AuthMethod, ClientInfo, SessionId};
 
 pub struct SessionService {
     sessions: Arc<dyn SessionRepository>,
     tokens: Arc<dyn TokenIssuer>,
     clock: Arc<dyn Clock>,
+    /// Closes the second-step challenges when the other sessions are revoked (`AUTH_MFA`).
+    step: StepUp,
     config: AuthConfig,
 }
 
@@ -30,6 +33,7 @@ impl SessionService {
             sessions: ports.sessions.clone(),
             tokens: ports.tokens.clone(),
             clock: ports.clock.clone(),
+            step: StepUp::new(ports, &config),
             config,
         }
     }
@@ -198,12 +202,14 @@ impl SessionService {
     }
 
     /// Revokes every session of the caller except the current one (all of them for a caller
-    /// without a session); returns how many.
+    /// without a session) and, while `AUTH_MFA` is on, the account's open second-step
+    /// challenges; returns how many sessions.
     pub async fn revoke_others(&self, principal: &Principal) -> AuthResult<u64> {
         let revoked = self
             .sessions
             .delete_all(principal.user_id, principal.session_id)
             .await?;
+        self.step.revoke(principal.user_id).await?;
         tracing::info!(user_id = %principal.user_id, revoked, "rsauth.session.revoked-others");
         Ok(revoked)
     }

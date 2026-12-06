@@ -781,7 +781,7 @@ async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
             [AuthMethod::Password, AuthMethod::RecoveryCode],
             "methods of the second step"
         );
-        let summary = mfa.summary(&signed.user).await?;
+        let summary = mfa.summary(&signed.user, AuthMethod::Password).await?;
         assert_eq!(
             usize::try_from(summary.recovery_codes)?,
             codes.len() - 1,

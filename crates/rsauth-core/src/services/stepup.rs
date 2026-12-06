@@ -1,9 +1,12 @@
 //! `StepUp`: the check every sensitive operation runs while two-factor authentication is on
 //! (ADR-008): an account with a confirmed factor needs an `aal2` session that signed in or
-//! stepped up recently.
+//! stepped up recently, and an account whose role requires a factor needs one first. It also
+//! closes the account's open second-step challenges when sessions are revoked for security
+//! reasons.
 //!
-//! The services that hold it (password changes, address changes, administration, the vault, and
-//! the factors themselves) never call `MfaService`; they share only this check and its port.
+//! The services that hold it (password changes, address changes, administration, the vault,
+//! sessions, and the factors themselves) never call `MfaService`; they share only this check and
+//! its port.
 
 use std::sync::Arc;
 
@@ -13,7 +16,7 @@ use crate::config::AuthConfig;
 use crate::entities::Principal;
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, MfaRepository, Ports};
-use crate::values::Assurance;
+use crate::values::{Assurance, UserId};
 
 #[derive(Clone)]
 enum State {
@@ -49,27 +52,22 @@ impl StepUp {
     }
 
     /// Passes while MFA is off, for callers MFA does not cover (Microsoft and OpenID Connect
-    /// sign-in), for an `aal2` session that signed in or stepped up within
-    /// `AUTH_RECENT_SIGNIN_MINUTES`, and for accounts without a confirmed factor. Otherwise
-    /// `StepUpRequired`.
+    /// sign-in), and for an `aal2` session that signed in or stepped up within
+    /// `AUTH_RECENT_SIGNIN_MINUTES`. Otherwise an account with a confirmed factor fails with
+    /// `StepUpRequired`, an account without one whose role is in `AUTH_MFA_REQUIRED_ROLES` with
+    /// `MfaEnrollmentRequired` (it enrolls first, which needs no step-up), and any other account
+    /// passes.
     pub(crate) async fn check(&self, principal: &Principal) -> AuthResult<()> {
-        let mfa = match &self.state {
-            State::Off => return Ok(()),
-            State::On(mfa) => mfa,
-            State::Missing => {
-                return Err(AuthError::internal(
-                    "rsauth.mfa.ports-missing",
-                    "two-factor authentication needs Ports::mfa and Ports::mfa_crypto",
-                ));
-            }
+        let Some(mfa) = self.repo()? else {
+            return Ok(());
         };
-        let covered = self
+        let Some(settings) = self
             .config
             .mfa()
-            .is_some_and(|settings| settings.covers(principal.method));
-        if !covered {
+            .filter(|settings| settings.covers(principal.method))
+        else {
             return Ok(());
-        }
+        };
         if principal.assurance >= Assurance::Aal2
             && principal.signed_in_within(self.recent, self.clock.now())
         {
@@ -79,6 +77,35 @@ impl StepUp {
             tracing::info!(user_id = %principal.user_id, "rsauth.mfa.step-up-required");
             return Err(AuthError::StepUpRequired);
         }
+        if settings.requires(principal.role) {
+            tracing::info!(user_id = %principal.user_id, "rsauth.mfa.enrollment-required");
+            return Err(AuthError::MfaEnrollmentRequired);
+        }
         Ok(())
+    }
+
+    /// Deletes the account's second-step challenges, so a first step that passed before a
+    /// password change, a reset, or an administrator's change cannot finish after it. Does
+    /// nothing while MFA is off.
+    pub(crate) async fn revoke(&self, user: UserId) -> AuthResult<()> {
+        if let Some(mfa) = self.repo()? {
+            let revoked = mfa.revoke_challenges(user).await?;
+            if revoked > 0 {
+                tracing::info!(user_id = %user, revoked, "rsauth.mfa.challenges-revoked");
+            }
+        }
+        Ok(())
+    }
+
+    /// The repository while MFA is on, `None` while it is off.
+    fn repo(&self) -> AuthResult<Option<&Arc<dyn MfaRepository>>> {
+        match &self.state {
+            State::Off => Ok(None),
+            State::On(mfa) => Ok(Some(mfa)),
+            State::Missing => Err(AuthError::internal(
+                "rsauth.mfa.ports-missing",
+                "two-factor authentication needs Ports::mfa and Ports::mfa_crypto",
+            )),
+        }
     }
 }

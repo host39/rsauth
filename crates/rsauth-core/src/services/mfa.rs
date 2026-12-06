@@ -40,8 +40,30 @@ const RECOVERY_LABEL: &[u8] = b"rsauth.mfa.recovery";
 enum Expect<'a> {
     /// A current code of the confirmed authenticator, or an unused recovery code.
     Any,
-    /// A current code of this unconfirmed authenticator, which confirms it.
-    Enroll(&'a TotpFactor),
+    /// A current code of this unconfirmed authenticator, which confirms it. With a challenge,
+    /// the confirmation also consumes it, atomically.
+    Enroll {
+        factor: &'a TotpFactor,
+        challenge: Option<&'a TokenHash>,
+    },
+}
+
+/// A code check prepared before it counts against the lockout: everything that can fail for
+/// reasons other than a wrong code (reading the authenticator, opening its secret) is done.
+enum Check {
+    /// An authenticator code and the factor's opened secret; `previous` when the previous key
+    /// opened it.
+    Totp {
+        factor: TotpFactor,
+        secret: Vec<u8>,
+        previous: bool,
+        code: u32,
+    },
+    /// A recovery code, normalized.
+    Recovery(String),
+    /// Nothing that can pass: a malformed code, or an authenticator code without an
+    /// authenticator.
+    Nothing,
 }
 
 pub struct MfaService {
@@ -97,8 +119,11 @@ impl MfaService {
         &self.config
     }
 
-    /// The account's two-factor state, for account screens (`GET /auth/me`).
-    pub async fn summary(&self, user: &User) -> AuthResult<MfaSummary> {
+    /// The account's two-factor state, for account screens (`GET /auth/me`). `method` is how the
+    /// caller signed in ([`Principal::method`]): `required` is `false` for a method two-factor
+    /// authentication does not cover (Microsoft, OpenID Connect), since the policy does not
+    /// apply to that sign-in.
+    pub async fn summary(&self, user: &User, method: AuthMethod) -> AuthResult<MfaSummary> {
         let factors = self.repo.factors(user.id).await?;
         Ok(MfaSummary {
             factors: factors.kinds(),
@@ -107,7 +132,7 @@ impl MfaService {
             } else {
                 0
             },
-            required: self.config.requires(user.role),
+            required: self.config.covers(method) && self.config.requires(user.role),
         })
     }
 
@@ -172,7 +197,8 @@ impl MfaService {
     /// or spent challenge and a wrong or replayed code are `InvalidCode` and count against the
     /// client's IP; wrong codes also count toward the account's second-step lockout
     /// (`MfaLocked`). A disabled account fails with `Forbidden`, and a password challenge whose
-    /// password changed after it was issued with `InvalidCode`.
+    /// password changed after it was issued with `InvalidCode`; both are checked before the
+    /// code and again after it.
     pub async fn verify(
         &self,
         challenge: &str,
@@ -183,6 +209,7 @@ impl MfaService {
         let Some((hash, challenge)) = self.open(challenge, MfaPurpose::Verify).await? else {
             return Err(reject(slot, client));
         };
+        self.vet(&challenge).await?;
         let kind = self
             .prove(challenge.user_id, code, Expect::Any, slot, client)
             .await?;
@@ -221,6 +248,11 @@ impl MfaService {
     /// Finishes an enrollment challenge with a current code of the secret [`MfaService::enroll`]
     /// returned: the authenticator becomes a factor, every session of the account is revoked,
     /// and the answer is an `aal2` session. Errors as for [`MfaService::verify`].
+    ///
+    /// The sign-in checks (a disabled account, a password changed since the challenge) run
+    /// before the code, and the confirmation consumes the challenge in the same atomic step, so
+    /// a challenge that is spent, expired, or revoked (a password change revokes it) never
+    /// confirms a factor.
     pub async fn finish(
         &self,
         challenge: &str,
@@ -235,15 +267,15 @@ impl MfaService {
         let Some(pending) = pending else {
             return Err(reject(slot, client));
         };
-        self.prove(
-            challenge.user_id,
-            code,
-            Expect::Enroll(&pending),
-            slot,
-            client,
-        )
-        .await?;
-        let user = self.settle(&hash, &challenge).await?;
+        self.vet(&challenge).await?;
+        let expect = Expect::Enroll {
+            factor: &pending,
+            challenge: Some(&hash),
+        };
+        self.prove(challenge.user_id, code, expect, slot, client)
+            .await?;
+        // A change that landed during the check still keeps the session from being issued.
+        let user = self.vet(&challenge).await?;
         let revoked = self.session_store.delete_all(user.id, None).await?;
         tracing::info!(user_id = %user.id, revoked, "rsauth.mfa.enrolled");
         let methods = vec![challenge.method, AuthMethod::Totp];
@@ -318,14 +350,12 @@ impl MfaService {
             return Err(AuthError::not_found("Authenticator"));
         };
         let slot = self.guard.admit(client)?;
-        self.prove(
-            principal.user_id,
-            code,
-            Expect::Enroll(&pending),
-            slot,
-            client,
-        )
-        .await?;
+        let expect = Expect::Enroll {
+            factor: &pending,
+            challenge: None,
+        };
+        self.prove(principal.user_id, code, expect, slot, client)
+            .await?;
         let revoked = self
             .session_store
             .delete_all(principal.user_id, Some(session))
@@ -412,7 +442,7 @@ impl MfaService {
     }
 
     /// Deletes expired challenges, unconfirmed authenticators older than a day, and failure
-    /// records that no longer count; returns how many rows.
+    /// records that never locked and no longer count; returns how many rows.
     pub async fn purge(&self) -> AuthResult<u64> {
         let now = self.clock.now();
         self.repo
@@ -506,11 +536,17 @@ impl MfaService {
     }
 
     /// After a correct second factor: consumes the challenge (`InvalidCode` when another request
-    /// did first), and refuses a disabled account and a password changed since the challenge.
+    /// did first), then checks the account again ([`MfaService::vet`]).
     async fn settle(&self, hash: &TokenHash, challenge: &MfaChallenge) -> AuthResult<User> {
         if !self.repo.consume(hash, self.clock.now()).await? {
             return Err(AuthError::InvalidCode);
         }
+        self.vet(challenge).await
+    }
+
+    /// The account of a challenge, while its sign-in still stands: `Forbidden` for a disabled
+    /// account, `InvalidCode` for a deleted one or a password changed since the challenge.
+    async fn vet(&self, challenge: &MfaChallenge) -> AuthResult<User> {
         let user = self
             .users
             .get(challenge.user_id)
@@ -535,9 +571,10 @@ impl MfaService {
         Ok(user)
     }
 
-    /// Checks a code under the account's second-step lockout: reserves the check, runs it, and
-    /// clears the failures on success or settles the failure (locking at the limit). A failure
-    /// also keeps the client's slot.
+    /// Checks a code under the account's second-step lockout: prepares the check (an
+    /// unreadable secret fails here, without counting), reserves it, runs it, and clears the
+    /// failures on success or settles the failure (locking at the limit, longer after each
+    /// consecutive lock). A failure also keeps the client's slot.
     async fn prove(
         &self,
         user: UserId,
@@ -546,6 +583,7 @@ impl MfaService {
         slot: Slot<'_>,
         client: &ClientInfo,
     ) -> AuthResult<FactorKind> {
+        let check = self.prepare(user, code, &expect).await?;
         let now = self.clock.now();
         let threshold = self.config.max_failures();
         let seen = match self
@@ -557,13 +595,13 @@ impl MfaService {
             Reservation::Refused(lockout) => {
                 let until = lockout
                     .locked(now)
-                    .unwrap_or_else(|| now + self.config.lock());
+                    .unwrap_or_else(|| now + self.config.lock_length(lockout.lockouts));
                 return Err(AuthError::MfaLocked {
                     retry_after_secs: seconds_until(now, until),
                 });
             }
         };
-        if let Some(kind) = self.attempt(user, code, &expect).await? {
+        if let Some(kind) = self.attempt(user, check, &expect).await? {
             drop(slot);
             let now = self.clock.now();
             return match self.repo.clear(user, now).await? {
@@ -584,7 +622,7 @@ impl MfaService {
             return Err(AuthError::InvalidCode);
         }
         let now = self.clock.now();
-        let until = now + self.config.lock();
+        let until = now + self.config.lock_length(seen.lockouts);
         if self.repo.lock(user, seen, until).await? {
             tracing::info!(user_id = %user, until = %until, "rsauth.mfa.locked");
         }
@@ -593,41 +631,80 @@ impl MfaService {
         })
     }
 
-    /// Runs one code check; the kind of factor that passed, or `None`.
+    /// Reads what a code check needs. An authenticator secret that opens with no configured key
+    /// is an `Internal` error (`rsauth.mfa.secret-unreadable`), not a wrong code: the person
+    /// typed nothing wrong, so it must not count toward their lockout.
+    async fn prepare(&self, user: UserId, code: &str, expect: &Expect<'_>) -> AuthResult<Check> {
+        let Some(digits) = totp::read(code) else {
+            return Ok(match expect {
+                Expect::Any => read_recovery(code).map_or(Check::Nothing, Check::Recovery),
+                Expect::Enroll { .. } => Check::Nothing,
+            });
+        };
+        let factor = match expect {
+            Expect::Enroll { factor, .. } => (*factor).clone(),
+            Expect::Any => {
+                let confirmed = self
+                    .repo
+                    .totp(user)
+                    .await?
+                    .filter(|factor| factor.confirmed_at.is_some());
+                let Some(factor) = confirmed else {
+                    return Ok(Check::Nothing);
+                };
+                factor
+            }
+        };
+        let (secret, previous) = self.unseal(&factor)?;
+        Ok(Check::Totp {
+            factor,
+            secret,
+            previous,
+            code: digits,
+        })
+    }
+
+    /// Opens an authenticator secret with the current key, or else the previous one (then
+    /// `true`).
+    fn unseal(&self, factor: &TotpFactor) -> AuthResult<(Vec<u8>, bool)> {
+        let aad = aad(factor.user_id);
+        for (index, key) in self.config.keys().enumerate() {
+            if let Some(secret) = self.crypto.open(key.bytes(), &factor.secret, &aad) {
+                return Ok((secret, index > 0));
+            }
+        }
+        tracing::error!(user_id = %factor.user_id, "rsauth.mfa.secret-unreadable");
+        Err(AuthError::internal(
+            "rsauth.mfa.secret-unreadable",
+            "an authenticator secret opens with neither AUTH_MFA_KEY nor AUTH_MFA_KEY_PREVIOUS",
+        ))
+    }
+
+    /// Runs one prepared code check; the kind of factor that passed, or `None`.
     async fn attempt(
         &self,
         user: UserId,
-        code: &str,
+        check: Check,
         expect: &Expect<'_>,
     ) -> AuthResult<Option<FactorKind>> {
-        match expect {
-            Expect::Enroll(factor) => {
-                let Some(code) = totp::read(code) else {
-                    return Ok(None);
+        match check {
+            Check::Nothing => Ok(None),
+            Check::Totp {
+                factor,
+                secret,
+                previous,
+                code,
+            } => {
+                let challenge = match expect {
+                    Expect::Enroll { challenge, .. } => Some(*challenge),
+                    Expect::Any => None,
                 };
                 Ok(self
-                    .totp(factor, code, true)
+                    .totp(&factor, &secret, previous, code, challenge)
                     .await?
                     .then_some(FactorKind::Totp))
             }
-            Expect::Any => {
-                if let Some(code) = totp::read(code) {
-                    let factor = self
-                        .repo
-                        .totp(user)
-                        .await?
-                        .filter(|factor| factor.confirmed_at.is_some());
-                    return match factor {
-                        Some(factor) => Ok(self
-                            .totp(&factor, code, false)
-                            .await?
-                            .then_some(FactorKind::Totp)),
-                        None => Ok(None),
-                    };
-                }
-                let Some(code) = read_recovery(code) else {
-                    return Ok(None);
-                };
+            Check::Recovery(code) => {
                 let hashes: Vec<TokenHash> = self
                     .config
                     .keys()
@@ -649,41 +726,42 @@ impl MfaService {
     }
 
     /// Checks an authenticator code against the time steps within the skew that are above the
-    /// factor's last step, and stores the matching step atomically (confirming the factor when
-    /// `confirming`). A secret opened with the previous key is stored again under the current
-    /// one.
-    async fn totp(&self, factor: &TotpFactor, code: u32, confirming: bool) -> AuthResult<bool> {
-        let aad = aad(factor.user_id);
-        let mut opened = None;
-        for (index, key) in self.config.keys().enumerate() {
-            if let Some(secret) = self.crypto.open(key.bytes(), &factor.secret, &aad) {
-                opened = Some((secret, index > 0));
-                break;
-            }
-        }
-        let Some((secret, previous)) = opened else {
-            return Err(AuthError::internal(
-                "rsauth.mfa.secret-unreadable",
-                "an authenticator secret opens with neither AUTH_MFA_KEY nor AUTH_MFA_KEY_PREVIOUS",
-            ));
-        };
+    /// factor's last step, and stores the matching step atomically. `confirming` is `Some` for
+    /// an unconfirmed factor, which this confirms (consuming the challenge it holds, if any). A
+    /// secret opened with the previous key is stored again under the current one.
+    async fn totp(
+        &self,
+        factor: &TotpFactor,
+        secret: &[u8],
+        previous: bool,
+        code: u32,
+        confirming: Option<Option<&TokenHash>>,
+    ) -> AuthResult<bool> {
         let now = totp::step(self.clock.now());
         let skew = i64::from(self.config.skew());
         let matched = (now - skew..=now + skew)
             .filter(|step| *step > factor.last_step)
-            .find(|step| totp::code(self.crypto.as_ref(), &secret, *step) == code);
+            .find(|step| totp::code(self.crypto.as_ref(), secret, *step) == code);
         let Some(step) = matched else {
             return Ok(false);
         };
-        let resealed = previous.then(|| self.crypto.seal(self.config.key().bytes(), &secret, &aad));
-        if confirming {
-            self.repo
-                .confirm(factor, step, resealed.as_deref(), self.clock.now())
-                .await
-        } else {
-            self.repo
-                .advance(factor.user_id, step, resealed.as_deref())
-                .await
+        let resealed = previous.then(|| {
+            self.crypto
+                .seal(self.config.key().bytes(), secret, &aad(factor.user_id))
+        });
+        match confirming {
+            Some(challenge) => {
+                self.repo
+                    .confirm(
+                        factor,
+                        step,
+                        resealed.as_deref(),
+                        self.clock.now(),
+                        challenge,
+                    )
+                    .await
+            }
+            None => self.repo.advance(factor, step, resealed.as_deref()).await,
         }
     }
 

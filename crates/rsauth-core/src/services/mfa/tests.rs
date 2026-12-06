@@ -139,7 +139,10 @@ async fn enrollment_confirms_with_a_code_raises_the_session_and_revokes_the_othe
     let again = mfa.begin(&current).await.expect_err("one authenticator");
     assert!(matches!(again, AuthError::FactorExists));
     let summary = mfa
-        .summary(&harness.auth.me(&current).await.expect("me"))
+        .summary(
+            &harness.auth.me(&current).await.expect("me"),
+            AuthMethod::Password,
+        )
         .await
         .expect("summary");
     assert_eq!(summary.factors, vec![FactorKind::Totp]);
@@ -385,7 +388,10 @@ async fn recovery_codes_work_once_and_only_with_an_authenticator() {
             .all(|code| code.len() == 11 && code.as_bytes()[5] == b'-')
     );
     let me = harness.auth.me(&root).await.expect("me");
-    let summary = mfa.summary(&me).await.expect("summary");
+    let summary = mfa
+        .summary(&me, AuthMethod::Password)
+        .await
+        .expect("summary");
     assert_eq!(
         summary.factors,
         vec![FactorKind::Totp, FactorKind::RecoveryCode]
@@ -413,7 +419,13 @@ async fn recovery_codes_work_once_and_only_with_an_authenticator() {
         )
         .await;
     assert!(matches!(again, Err(AuthError::InvalidCode)));
-    assert_eq!(mfa.summary(&me).await.expect("summary").recovery_codes, 9);
+    assert_eq!(
+        mfa.summary(&me, AuthMethod::Password)
+            .await
+            .expect("summary")
+            .recovery_codes,
+        9
+    );
     // Removing the authenticator deletes them.
     let current = harness.principal(&signed).await;
     tick(&harness);
@@ -477,7 +489,13 @@ async fn generating_replaces_the_earlier_codes() {
         .await
         .expect("cleared");
     let me = harness.auth.me(&root).await.expect("me");
-    assert_eq!(mfa.summary(&me).await.expect("summary").recovery_codes, 0);
+    assert_eq!(
+        mfa.summary(&me, AuthMethod::Password)
+            .await
+            .expect("summary")
+            .recovery_codes,
+        0
+    );
 }
 
 #[tokio::test]
@@ -531,7 +549,12 @@ async fn a_required_role_enrolls_before_it_gets_a_session() {
         .await;
     assert!(matches!(last, Err(AuthError::LastFactor)));
     let me = harness.auth.me(&principal).await.expect("me");
-    assert!(mfa.summary(&me).await.expect("summary").required);
+    assert!(
+        mfa.summary(&me, AuthMethod::Password)
+            .await
+            .expect("summary")
+            .required
+    );
 }
 
 #[tokio::test]
@@ -890,10 +913,11 @@ impl MfaRepository for Sealed {
         _: i64,
         _: Option<&[u8]>,
         _: DateTime<Utc>,
+        _: Option<&TokenHash>,
     ) -> AuthResult<bool> {
         panic!("{SEALED}")
     }
-    async fn advance(&self, _: UserId, _: i64, _: Option<&[u8]>) -> AuthResult<bool> {
+    async fn advance(&self, _: &TotpFactor, _: i64, _: Option<&[u8]>) -> AuthResult<bool> {
         panic!("{SEALED}")
     }
     async fn remove(&self, _: UserId) -> AuthResult<bool> {
@@ -920,6 +944,9 @@ impl MfaRepository for Sealed {
         panic!("{SEALED}")
     }
     async fn consume(&self, _: &TokenHash, _: DateTime<Utc>) -> AuthResult<bool> {
+        panic!("{SEALED}")
+    }
+    async fn revoke_challenges(&self, _: UserId) -> AuthResult<u64> {
         panic!("{SEALED}")
     }
     async fn reserve(
@@ -977,6 +1004,9 @@ async fn while_off_there_is_no_service_and_no_port_is_touched() {
         .mfa(Arc::new(Sealed))
         .mfa_crypto(Arc::new(Sealed));
     let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Password, AuthMethod::Email])
+        .email(email_settings())
+        .vault(true)
         .setup_token(SETUP)
         .build()
         .expect("valid");
@@ -1008,6 +1038,62 @@ async fn while_off_there_is_no_service_and_no_port_is_touched() {
         .change_password(&root, PASSWORD.to_owned(), new, &client())
         .await
         .expect("no step-up");
+    password.revoke_others(&root).await.expect("revokes");
+    let alice = auth
+        .password()
+        .expect("password")
+        .login("alice", PASSWORD.to_owned(), &client())
+        .await
+        .expect("signs in");
+    admin
+        .update(
+            &root,
+            alice.user.id,
+            crate::services::UserChanges::new().disabled(true),
+        )
+        .await
+        .expect("no step-up, no challenges to revoke");
+    // Email sign-in answers a session, and an address change needs no step-up.
+    let email = auth.email().expect("email sign-in").clone();
+    email
+        .start("jane@example.com", &client())
+        .expect("started")
+        .send()
+        .await
+        .expect("sent");
+    let mail = fakes.mailer.last("jane@example.com").expect("mail");
+    let code = read_code(mail.code()).expect("code");
+    let outcome = email
+        .redeem_code("jane@example.com", &code, &client())
+        .await
+        .expect("signs in");
+    let SignIn::Session(jane) = outcome else {
+        panic!("one step while off");
+    };
+    let jane = auth.verify(jane.token.expose()).await.expect("verifies");
+    email
+        .change(&jane, "jane@example.org", &client())
+        .await
+        .expect("no step-up")
+        .send()
+        .await
+        .expect("sent");
+    // The vault's writes run past the step-up check to their own validation.
+    let vault = auth.vault().expect("vault").clone();
+    let input = || crate::services::NewVault::new("kid", "verifier", "seal", Vec::new());
+    let create = vault.create(&jane, input()).await;
+    assert!(matches!(create, Err(AuthError::Validation { .. })));
+    let change = crate::services::VaultChange::new(1, "proof", "seal");
+    let change = vault.change(&jane, change).await.expect_err("no vault");
+    assert!(!matches!(change, AuthError::StepUpRequired));
+    let rotation = crate::services::Rotation::new(1, "proof", input());
+    let rotate = vault.rotate(&jane, rotation).await.expect_err("no vault");
+    assert!(!matches!(rotate, AuthError::StepUpRequired));
+    let disable = vault
+        .disable(&jane, 1, "proof")
+        .await
+        .expect_err("no vault");
+    assert!(!matches!(disable, AuthError::StepUpRequired));
     auth.purge().await.expect("purges without MFA");
 }
 
@@ -1026,4 +1112,468 @@ async fn while_on_the_ports_are_required() {
         .err()
         .expect("refuses to start");
     assert!(matches!(error, AuthError::Internal { .. }));
+}
+
+/// An email sign-in configuration that creates accounts on first sign-in.
+fn email_settings() -> EmailConfig {
+    EmailConfig::builder(
+        "https://app.example/auth/email",
+        "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa",
+    )
+    .new_accounts(crate::config::EmailAccounts::Open)
+    .build()
+    .expect("valid")
+}
+
+/// Disables an account in storage directly, as a change on another instance would, without the
+/// revocations an administrator's change makes.
+async fn disable(harness: &Harness, user: UserId) {
+    let patch = crate::entities::UserPatch {
+        disabled: Some(true),
+        ..crate::entities::UserPatch::default()
+    };
+    crate::ports::UserRepository::update(
+        harness.fakes.store.as_ref(),
+        user,
+        &patch,
+        harness.fakes.clock.now(),
+    )
+    .await
+    .expect("disabled");
+}
+
+/// Replaces an account's password in storage directly, without revoking anything.
+async fn replace_password(harness: &Harness, user: UserId) {
+    crate::ports::UserRepository::set_password(
+        harness.fakes.store.as_ref(),
+        user,
+        "replaced-hash".to_owned(),
+        harness.fakes.clock.now(),
+    )
+    .await
+    .expect("replaced");
+}
+
+/// A role that requires a factor (managers) and an account `mgr` of it, created by `root`.
+async fn manager() -> (Harness, Arc<MfaService>, Principal, User) {
+    let (harness, mfa) = harness(MfaConfig::builder(KEY).required_roles(vec![Role::Manager])).await;
+    let root = harness.root().await;
+    let mgr = harness.create(&root, "mgr", Role::Manager).await;
+    (harness, mfa, root, mgr)
+}
+
+/// An enrollment challenge of `username` and the secret it enrolls.
+async fn enrollment(harness: &Harness, mfa: &MfaService, username: &str) -> (String, Vec<u8>) {
+    let SignIn::EnrollmentRequired(step) = sign_in(harness, username).await else {
+        panic!("enrollment step");
+    };
+    let token = step.challenge.expose().to_owned();
+    let setup = mfa.enroll(&token, &client()).await.expect("secret");
+    (token, decode(&setup.secret))
+}
+
+async fn confirmed(harness: &Harness, user: UserId) -> bool {
+    harness
+        .fakes
+        .store
+        .totp(user)
+        .await
+        .expect("read")
+        .is_some_and(|factor| factor.confirmed_at.is_some())
+}
+
+#[tokio::test]
+async fn finish_confirms_no_factor_once_the_sign_in_no_longer_stands() {
+    let (harness, mfa, root, mgr) = manager().await;
+    // A password reset revokes the challenge: the enrollment cannot finish.
+    let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
+    let reset = crate::services::UserChanges::new()
+        .password(Password::new("a brand new password".to_owned()).expect("valid"));
+    harness
+        .admin
+        .update(&root, mgr.id, reset)
+        .await
+        .expect("reset");
+    assert!(harness.fakes.store.all_mfa_challenges().is_empty());
+    let revoked = mfa
+        .finish(&token, &code(&harness, &secret, 0), &client())
+        .await;
+    assert!(matches!(revoked, Err(AuthError::InvalidCode)));
+    assert!(!confirmed(&harness, mgr.id).await, "no factor planted");
+
+    // A password replaced without revoking the challenge is caught before the code.
+    let (harness, mfa, _, mgr) = manager().await;
+    let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
+    harness.fakes.clock.advance(TimeDelta::seconds(1));
+    replace_password(&harness, mgr.id).await;
+    let changed = mfa
+        .finish(&token, &code(&harness, &secret, 0), &client())
+        .await;
+    assert!(matches!(changed, Err(AuthError::InvalidCode)));
+    assert!(!confirmed(&harness, mgr.id).await, "no factor planted");
+
+    // So is a disabled account.
+    let (harness, mfa, _, mgr) = manager().await;
+    let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
+    disable(&harness, mgr.id).await;
+    let disabled = mfa
+        .finish(&token, &code(&harness, &secret, 0), &client())
+        .await;
+    assert!(matches!(disabled, Err(AuthError::Forbidden { .. })));
+    assert!(!confirmed(&harness, mgr.id).await, "no factor planted");
+    assert_eq!(harness.fakes.store.all_mfa_challenges().len(), 1);
+}
+
+#[tokio::test]
+async fn finish_consumes_the_challenge_with_the_confirmation() {
+    let (harness, mfa, _, mgr) = manager().await;
+    let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
+    // A spent challenge confirms nothing, even with a correct code.
+    let hash = harness.fakes.tokens.hash(&token);
+    assert!(
+        harness
+            .fakes
+            .store
+            .consume(&hash, harness.fakes.clock.now())
+            .await
+            .expect("consumed")
+    );
+    let spent = mfa
+        .finish(&token, &code(&harness, &secret, 0), &client())
+        .await;
+    assert!(matches!(spent, Err(AuthError::InvalidCode)));
+    assert!(!confirmed(&harness, mgr.id).await);
+    // A fresh challenge with a wrong code keeps the challenge for another try.
+    let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
+    let wrong = mfa
+        .finish(&token, &other_code(&code(&harness, &secret, 0)), &client())
+        .await;
+    assert!(matches!(wrong, Err(AuthError::InvalidCode)));
+    mfa.finish(&token, &code(&harness, &secret, 0), &client())
+        .await
+        .expect("enrolled");
+    assert!(confirmed(&harness, mgr.id).await);
+    assert!(harness.fakes.store.all_mfa_challenges().is_empty());
+}
+
+#[tokio::test]
+async fn verify_refuses_a_disabled_account_before_the_code() {
+    let (harness, mfa) = on().await;
+    let root = harness.root().await;
+    let alice = harness.create(&root, "alice", Role::User).await;
+    let signed = harness.login("alice", PASSWORD).await.expect("signs in");
+    let principal = harness.principal(&signed).await;
+    let secret = enroll(&harness, &mfa, &principal).await;
+    tick(&harness);
+    let token = challenge(sign_in(&harness, "alice").await);
+    disable(&harness, alice.id).await;
+    let before = harness.fakes.store.totp(alice.id).await.expect("read");
+    let refused = mfa
+        .verify(&token, &code(&harness, &secret, 0), &client())
+        .await;
+    assert!(matches!(refused, Err(AuthError::Forbidden { .. })));
+    assert_eq!(
+        harness.fakes.store.totp(alice.id).await.expect("read"),
+        before,
+        "the code was not spent"
+    );
+}
+
+#[tokio::test]
+async fn security_revocations_close_the_open_challenges() {
+    let (harness, mfa) = on().await;
+    let first = harness.register("root").await.expect("registers");
+    let root = harness.principal(&first).await;
+    let secret = enroll(&harness, &mfa, &root).await;
+    let root = harness.principal(&first).await;
+    let alice = harness.create(&root, "alice", Role::User).await;
+    let signed = harness.login("alice", PASSWORD).await.expect("signs in");
+    let alice_principal = harness.principal(&signed).await;
+    enroll(&harness, &mfa, &alice_principal).await;
+    let open = |name: &'static str| {
+        let harness = &harness;
+        async move { challenge(sign_in(harness, name).await) }
+    };
+    let challenges = || harness.fakes.store.all_mfa_challenges().len();
+    // A password change.
+    open("root").await;
+    let root = harness.principal(&first).await;
+    let new = Password::new("a brand new password".to_owned()).expect("valid");
+    harness
+        .password
+        .change_password(&root, PASSWORD.to_owned(), new, &client())
+        .await
+        .expect("changed");
+    assert_eq!(challenges(), 0);
+    // Signing out the other sessions.
+    harness
+        .password
+        .sign_in("root", "a brand new password".to_owned(), &client())
+        .await
+        .expect("first step");
+    assert_eq!(challenges(), 1);
+    harness
+        .password
+        .revoke_others(&root)
+        .await
+        .expect("revoked");
+    assert_eq!(challenges(), 0);
+    // An administrator's change (disabling the account).
+    open("alice").await;
+    assert_eq!(challenges(), 1);
+    tick(&harness);
+    mfa.step_up(&root, &code(&harness, &secret, 0), &client())
+        .await
+        .expect("stepped up");
+    let root = harness.principal(&first).await;
+    harness
+        .admin
+        .update(
+            &root,
+            alice.id,
+            crate::services::UserChanges::new().disabled(true),
+        )
+        .await
+        .expect("disabled");
+    assert_eq!(challenges(), 0);
+}
+
+#[tokio::test]
+async fn a_required_role_without_a_factor_enrolls_before_sensitive_operations() {
+    let (harness, mfa) =
+        harness(MfaConfig::builder(KEY).required_roles(vec![Role::Administrator])).await;
+    // Registration signs in at once, without a factor.
+    let first = harness.register("root").await.expect("registers");
+    let root = harness.principal(&first).await;
+    let account = |name: &str| {
+        NewAccount::new(name, name, PASSWORD.to_owned(), Role::User).expect("valid account")
+    };
+    let create = harness.admin.create(&root, account("alice")).await;
+    assert!(matches!(create, Err(AuthError::MfaEnrollmentRequired)));
+    let new = Password::new("a brand new password".to_owned()).expect("valid");
+    let change = harness
+        .password
+        .change_password(&root, PASSWORD.to_owned(), new, &client())
+        .await;
+    assert!(matches!(change, Err(AuthError::MfaEnrollmentRequired)));
+    // Enrolling itself needs no step-up.
+    enroll(&harness, &mfa, &root).await;
+    let root = harness.principal(&first).await;
+    harness
+        .admin
+        .create(&root, account("alice"))
+        .await
+        .expect("enrolled and stepped up");
+    // With a factor, a stale session needs a step-up as before.
+    harness.fakes.clock.advance(TimeDelta::minutes(11));
+    let root = harness.principal(&first).await;
+    let stale = harness.admin.create(&root, account("bob")).await;
+    assert!(matches!(stale, Err(AuthError::StepUpRequired)));
+    // A role that does not require a factor passes without one.
+    let alice = harness.login("alice", PASSWORD).await.expect("signs in");
+    let alice = harness.principal(&alice).await;
+    let new = Password::new("a brand new password".to_owned()).expect("valid");
+    harness
+        .password
+        .change_password(&alice, PASSWORD.to_owned(), new, &client())
+        .await
+        .expect("no factor required");
+    // The summary says the policy applies only to the methods it covers.
+    let me = harness.auth.me(&root).await.expect("me");
+    assert!(
+        mfa.summary(&me, AuthMethod::Password)
+            .await
+            .expect("summary")
+            .required
+    );
+    assert!(
+        !mfa.summary(&me, AuthMethod::Oidc)
+            .await
+            .expect("summary")
+            .required
+    );
+    assert!(
+        !mfa.summary(&me, AuthMethod::Microsoft)
+            .await
+            .expect("summary")
+            .required
+    );
+}
+
+#[tokio::test]
+async fn consecutive_locks_double_until_a_correct_code() {
+    let (harness, mfa) = on().await;
+    let root = harness.root().await;
+    let secret = enroll(&harness, &mfa, &root).await;
+    let lock = |round: u8| {
+        let (harness, mfa, secret) = (&harness, &mfa, &secret);
+        async move {
+            tick(harness);
+            let from = client_at(&format!("192.0.2.{}", 20 + round));
+            let token = challenge(sign_in(harness, "root").await);
+            let wrong = other_code(&code(harness, secret, 0));
+            for _ in 1..5 {
+                let error = mfa.verify(&token, &wrong, &from).await;
+                assert!(matches!(error, Err(AuthError::InvalidCode)));
+            }
+            match mfa.verify(&token, &wrong, &from).await {
+                Err(AuthError::MfaLocked { retry_after_secs }) => retry_after_secs,
+                other => panic!("expected a lock, got {other:?}"),
+            }
+        }
+    };
+    assert_eq!(lock(1).await, 900);
+    harness.fakes.clock.advance(TimeDelta::minutes(15));
+    assert_eq!(lock(2).await, 1800);
+    harness.fakes.clock.advance(TimeDelta::minutes(30));
+    assert_eq!(lock(3).await, 3600);
+    harness.fakes.clock.advance(TimeDelta::minutes(60));
+    // A correct code ends the run: the next lock is the first length again.
+    tick(&harness);
+    mfa.verify(
+        &challenge(sign_in(&harness, "root").await),
+        &code(&harness, &secret, 0),
+        &client(),
+    )
+    .await
+    .expect("unlocked");
+    assert_eq!(lock(4).await, 900);
+    // Purging keeps the count of a record that locked.
+    harness.fakes.clock.advance(TimeDelta::days(2));
+    mfa.purge().await.expect("purged");
+    assert_eq!(lock(5).await, 1800);
+}
+
+#[tokio::test]
+async fn an_unreadable_secret_is_an_internal_error_that_counts_no_failure() {
+    let fakes = Fakes::new();
+    let config = |settings: MfaBuilder| {
+        AuthConfig::builder()
+            .mfa(settings.build().expect("valid"))
+            .setup_token(SETUP)
+            .build()
+            .expect("valid config")
+    };
+    let auth = AuthService::new(fakes.ports(), config(MfaConfig::builder(OTHER_KEY)))
+        .await
+        .expect("starts");
+    let signed = auth
+        .password()
+        .expect("password")
+        .register(
+            crate::services::fixture::registration("root"),
+            Some(SETUP),
+            &client(),
+        )
+        .await
+        .expect("registers");
+    let root = auth.verify(signed.token.expose()).await.expect("verifies");
+    let mfa = auth.mfa().expect("on").clone();
+    let setup = mfa.begin(&root).await.expect("begins");
+    let secret = decode(&setup.secret);
+    let at = |offset: i64| {
+        let step = totp::step(fakes.clock.now()) + offset;
+        totp::format(totp::code(fakes.tokens.as_ref(), &secret, step))
+    };
+    mfa.confirm(&root, &at(0), &client())
+        .await
+        .expect("confirms");
+    // The previous key was dropped too early: the secret opens with no configured key.
+    let dropped = AuthService::new(fakes.ports(), config(MfaConfig::builder(KEY)))
+        .await
+        .expect("starts");
+    fakes.clock.advance(TimeDelta::seconds(30));
+    let outcome = dropped
+        .password()
+        .expect("password")
+        .sign_in("root", PASSWORD.to_owned(), &client())
+        .await
+        .expect("first step");
+    let token = challenge(outcome);
+    for _ in 0..6 {
+        let error = dropped
+            .mfa()
+            .expect("on")
+            .verify(&token, &at(0), &client())
+            .await
+            .expect_err("unreadable");
+        match error {
+            AuthError::Internal { key, .. } => assert_eq!(key, "rsauth.mfa.secret-unreadable"),
+            other => panic!("expected an internal error, got {other:?}"),
+        }
+    }
+    // Restoring the previous key works at once: nothing was locked or spent.
+    let restored = AuthService::new(
+        fakes.ports(),
+        config(MfaConfig::builder(KEY).previous_key(OTHER_KEY)),
+    )
+    .await
+    .expect("starts");
+    restored
+        .mfa()
+        .expect("on")
+        .verify(&token, &at(0), &client())
+        .await
+        .expect("previous key restored");
+}
+
+#[tokio::test]
+async fn every_sensitive_operation_needs_a_recent_step_up() {
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Password, AuthMethod::Email])
+        .email(email_settings())
+        .vault(true)
+        .mfa(MfaConfig::builder(KEY).build().expect("valid"));
+    let harness = Harness::with(config).await;
+    let mfa = harness.auth.mfa().expect("on").clone();
+    let email = harness.auth.email().expect("email").clone();
+    let vault = harness.auth.vault().expect("vault").clone();
+    let first = harness.register("root").await.expect("registers");
+    let root = harness.principal(&first).await;
+    enroll(&harness, &mfa, &root).await;
+    let root = harness.principal(&first).await;
+    let alice = harness.create(&root, "alice", Role::User).await;
+    // A recent sign-in that never took the second step: passes the recent sign-in checks only.
+    let mut fresh = harness.principal(&first).await;
+    fresh.assurance = Assurance::Aal1;
+    fresh.stepped_up_at = None;
+    // A session whose step-up is no longer recent.
+    harness.fakes.clock.advance(TimeDelta::minutes(11));
+    let stale = harness.principal(&first).await;
+    fresh.signed_in_at = Some(harness.fakes.clock.now());
+    let step_up = |result: AuthResult<()>, what: &str| {
+        assert!(
+            matches!(result, Err(AuthError::StepUpRequired)),
+            "{what}: {result:?}"
+        );
+    };
+    let admin = &harness.admin;
+    let changes = crate::services::UserChanges::new().disabled(true);
+    step_up(
+        admin.update(&stale, alice.id, changes).await.map(drop),
+        "update",
+    );
+    step_up(admin.approve(&stale, alice.id).await.map(drop), "approve");
+    step_up(admin.delete(&stale, alice.id).await, "delete");
+    step_up(admin.unlock(&stale, alice.id).await, "unlock");
+    step_up(
+        email
+            .change(&fresh, "root@example.com", &client())
+            .await
+            .map(drop),
+        "address change",
+    );
+    let input = || crate::services::NewVault::new("kid", "verifier", "seal", Vec::new());
+    step_up(
+        vault.create(&fresh, input()).await.map(drop),
+        "vault create",
+    );
+    let change = crate::services::VaultChange::new(1, "proof", "seal");
+    step_up(vault.change(&stale, change).await.map(drop), "vault change");
+    let rotation = crate::services::Rotation::new(1, "proof", input());
+    step_up(
+        vault.rotate(&stale, rotation).await.map(drop),
+        "vault rotate",
+    );
+    step_up(vault.disable(&stale, 1, "proof").await, "vault disable");
 }

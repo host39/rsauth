@@ -262,10 +262,11 @@ impl PasswordService {
     }
 
     /// Changes the caller's password after checking the current one, and revokes the caller's
-    /// other sessions (the current one stays; a caller without a session keeps none). A wrong current password counts toward the
-    /// account lockout and fails as a validation error on `current`, so clients do not mistake
-    /// it for an expired session. While the account has a second factor, the caller needs a
-    /// recent `aal2` session (`StepUpRequired`).
+    /// other sessions (the current one stays; a caller without a session keeps none) and, while
+    /// `AUTH_MFA` is on, the account's open second-step challenges. A wrong current password
+    /// counts toward the account lockout and fails as a validation error on `current`, so
+    /// clients do not mistake it for an expired session. While the account has a second factor,
+    /// the caller needs a recent `aal2` session (`StepUpRequired`); see `StepUp::check`.
     pub async fn change_password(
         &self,
         principal: &Principal,
@@ -310,6 +311,7 @@ impl PasswordService {
             .sessions
             .delete_all(user.id, principal.session_id)
             .await?;
+        self.step.revoke(user.id).await?;
         tracing::info!(user_id = %user.id, revoked, "rsauth.password.changed");
         Ok(())
     }

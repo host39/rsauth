@@ -158,14 +158,35 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
+    /// With a challenge, one transaction: the challenge is deleted first (its row lock orders
+    /// two requests with the same challenge), and the confirmation rolls back with it.
     async fn confirm(
         &self,
         seen: &TotpFactor,
         step: i64,
         secret: Option<&[u8]>,
         at: DateTime<Utc>,
+        challenge: Option<&TokenHash>,
     ) -> AuthResult<bool> {
-        let done = sqlx::query(concat!(
+        const KEY: &str = "rsauth.mfa.confirm.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        if let Some(hash) = challenge {
+            let consumed = sqlx::query(concat!(
+                "DELETE FROM auth.mfa_challenges WHERE token_hash = $1 AND user_id = $2 ",
+                "AND expires_at > $3"
+            ))
+            .bind(hash.as_bytes().as_slice())
+            .bind(seen.user_id.as_uuid())
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal(KEY))?
+            .rows_affected();
+            if consumed == 0 {
+                return Ok(false);
+            }
+        }
+        let confirmed = sqlx::query(concat!(
             "UPDATE auth.totp_factors SET last_step = $2, secret = COALESCE($3, secret), ",
             "confirmed_at = $4 WHERE user_id = $1 AND confirmed_at IS NULL AND secret = $5 ",
             "AND last_step < $2"
@@ -175,20 +196,31 @@ impl MfaRepository for SqlxMfaRepository {
         .bind(secret)
         .bind(at)
         .bind(seen.secret.as_slice())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(internal("rsauth.mfa.confirm.failed"))?;
-        Ok(done.rows_affected() > 0)
+        .map_err(internal(KEY))?
+        .rows_affected();
+        if confirmed == 0 {
+            return Ok(false);
+        }
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(true)
     }
 
-    async fn advance(&self, user: UserId, step: i64, secret: Option<&[u8]>) -> AuthResult<bool> {
+    async fn advance(
+        &self,
+        seen: &TotpFactor,
+        step: i64,
+        secret: Option<&[u8]>,
+    ) -> AuthResult<bool> {
         let done = sqlx::query(concat!(
             "UPDATE auth.totp_factors SET last_step = $2, secret = COALESCE($3, secret) ",
-            "WHERE user_id = $1 AND confirmed_at IS NOT NULL AND last_step < $2"
+            "WHERE user_id = $1 AND confirmed_at IS NOT NULL AND secret = $4 AND last_step < $2"
         ))
-        .bind(user.as_uuid())
+        .bind(seen.user_id.as_uuid())
         .bind(step)
         .bind(secret)
+        .bind(seen.secret.as_slice())
         .execute(&self.pool)
         .await
         .map_err(internal("rsauth.mfa.advance.failed"))?;
@@ -339,6 +371,15 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
+    async fn revoke_challenges(&self, user: UserId) -> AuthResult<u64> {
+        let done = sqlx::query("DELETE FROM auth.mfa_challenges WHERE user_id = $1")
+            .bind(user.as_uuid())
+            .execute(&self.pool)
+            .await
+            .map_err(internal("rsauth.mfa.revoke-challenges.failed"))?;
+        Ok(done.rows_affected())
+    }
+
     /// The upsert of `UserRepository::reserve` for usernames, on `auth.mfa_failures`. Fails with
     /// `NotFound` when the user no longer exists.
     async fn reserve(
@@ -461,11 +502,12 @@ impl MfaRepository for SqlxMfaRepository {
         .await
         .map_err(internal(KEY))?
         .rows_affected();
+        // A row that ever locked keeps its lockout count, which doubles the next lock, until a
+        // correct factor clears it (as `Lockout::is_stale`).
         let failures = sqlx::query(concat!(
-            "DELETE FROM auth.mfa_failures WHERE (locked_until IS NULL OR locked_until <= $1) ",
-            "AND (last_failed_at IS NULL OR last_failed_at < $2)"
+            "DELETE FROM auth.mfa_failures WHERE lockout_count = 0 AND locked_until IS NULL ",
+            "AND (last_failed_at IS NULL OR last_failed_at < $1)"
         ))
-        .bind(expired)
         .bind(stale)
         .execute(&self.pool)
         .await

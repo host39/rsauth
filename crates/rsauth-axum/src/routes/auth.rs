@@ -67,7 +67,7 @@ pub(crate) async fn me(
     let account = state.auth().me(&user).await?;
     let mut response = to_user(&account);
     if let Some(mfa) = state.auth().mfa() {
-        response.mfa = Some(to_summary(&mfa.summary(&account).await?));
+        response.mfa = Some(to_summary(&mfa.summary(&account, user.method).await?));
     }
     Ok(details(response))
 }

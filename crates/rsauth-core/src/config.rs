@@ -853,6 +853,20 @@ mod tests {
             ]
         );
         assert_eq!(fields(&[("AUTH_MFA", "maybe")]), ["AUTH_MFA"]);
+        assert_eq!(
+            fields(&[
+                ("AUTH_MFA", "true"),
+                ("AUTH_MFA_KEY", MFA_KEY),
+                ("AUTH_MFA_TOTP_SKEW", "3"),
+                ("AUTH_MFA_MAX_FAILURES", "2"),
+                ("AUTH_MFA_LOCK_MINUTES", "4"),
+            ]),
+            [
+                "AUTH_MFA_TOTP_SKEW",
+                "AUTH_MFA_MAX_FAILURES",
+                "AUTH_MFA_LOCK_MINUTES"
+            ]
+        );
     }
 
     #[test]

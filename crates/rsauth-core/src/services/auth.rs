@@ -269,9 +269,11 @@ impl AuthService {
     }
 
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no
-    /// longer count, expired email challenges, and the records of exchanged OpenID Connect ID
-    /// tokens that no longer count, and spent second-step challenges; returns how many rows in all (none while no method that
-    /// issues sessions is enabled). Applications call it periodically (hourly is plenty).
+    /// longer count, expired email challenges, the records of exchanged OpenID Connect ID tokens
+    /// that no longer count, and (while `AUTH_MFA` is on) expired second-step challenges, stale
+    /// unconfirmed authenticators, and second-step failures that never locked and no longer
+    /// count; returns how many rows in all. Applications call it periodically (hourly is
+    /// plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
         let purged = match (&self.password, &self.sessions) {
             (Some(password), _) => password.purge().await?,

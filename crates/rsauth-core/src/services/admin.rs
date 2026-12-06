@@ -90,8 +90,9 @@ impl AdminService {
     }
 
     /// Changes display name, role, disabled state, or password. Any change revokes every session
-    /// of that user (the actor's own included, when they change themselves), and a password reset
-    /// also unlocks the account. Refuses to demote or disable the last enabled administrator
+    /// of that user (the actor's own included, when they change themselves) and, while
+    /// `AUTH_MFA` is on, its open second-step challenges, and a password reset also unlocks the
+    /// account. Refuses to demote or disable the last enabled administrator
     /// (`LastAdministrator`). Without changes, returns the user untouched. A password reset while
     /// password sign-in is off fails validation on `password` before anything changes.
     pub async fn update(
@@ -131,6 +132,7 @@ impl AdminService {
             Some(sessions) => sessions.delete_all(id, None).await?,
             None => 0,
         };
+        self.step.revoke(id).await?;
         tracing::info!(
             actor_id = %actor.user_id,
             user_id = %id,
