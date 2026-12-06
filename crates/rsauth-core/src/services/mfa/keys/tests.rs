@@ -321,6 +321,17 @@ async fn refuses_absent_users_counter_regressions_and_keys_of_other_accounts() {
     mfa.verify(&challenge, &blue.assert(&options.challenge, 0), &client())
         .await
         .expect("zero counter");
+    // The stored counter never goes back, so a lower one is still refused afterwards.
+    assert_eq!(harness.fakes.store.all_passkeys()[0].sign_count, 5);
+    let (challenge, _) = token(sign_in(&harness, "root").await);
+    let options = mfa
+        .sign_in_options(&challenge, &client())
+        .await
+        .expect("options");
+    let lower = mfa
+        .verify(&challenge, &blue.assert(&options.challenge, 3), &client())
+        .await;
+    assert!(matches!(lower, Err(AuthError::InvalidCode)));
 }
 
 #[tokio::test]

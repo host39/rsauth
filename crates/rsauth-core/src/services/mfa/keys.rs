@@ -319,7 +319,8 @@ impl MfaService {
     /// Checks an assertion of `key` against the ceremony's challenge, then the rules the core
     /// keeps: the user handle, the backup eligibility, and the signature counter (refused when
     /// both the stored and the new counter are nonzero and the new one is not higher, a sign of
-    /// a cloned authenticator). Records the use atomically; `false` for anything refused.
+    /// a cloned authenticator). Records the use atomically, never lowering the stored counter;
+    /// `false` for anything refused.
     pub(crate) async fn assert_key(
         &self,
         key: &Passkey,
@@ -348,7 +349,7 @@ impl MfaService {
             .repo
             .used(
                 key,
-                verified.sign_count,
+                verified.sign_count.max(key.sign_count),
                 verified.backup_state,
                 self.clock.now(),
             )
