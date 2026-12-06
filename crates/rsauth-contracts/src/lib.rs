@@ -19,6 +19,7 @@ pub mod error;
 pub mod mfa;
 pub mod user;
 pub mod vault;
+pub mod webauthn;
 
 pub use crate::admin::{CreateUserRequest, ListUsersQuery, UpdateUserRequest};
 pub use crate::auth::{
@@ -41,4 +42,13 @@ pub use crate::user::{UserResponse, UserRole};
 pub use crate::vault::{
     ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
     VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+};
+pub use crate::webauthn::{
+    PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
+    WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
+    WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
+    WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
+    WebAuthnExtensionResults, WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest,
+    WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
+    WebAuthnUser, WebAuthnVerifyRequest,
 };

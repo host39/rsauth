@@ -11,3 +11,4 @@ mod mfa;
 mod oidc;
 mod support;
 mod vault;
+mod webauthn;

@@ -4,9 +4,10 @@
 //!
 //! The fake's formats: a registration's client data is `create:` followed by the challenge and
 //! its attestation object is the public key; an assertion's client data is `get:` followed by
-//! the challenge, its authenticator data the signature counter (4 bytes, big endian) and one
-//! flags byte (bit 0 user present, bit 2 user verified, bit 3 backup eligible, bit 4 backup
-//! state), and its signature the public key itself. The helpers build them.
+//! the challenge, its authenticator data has the real layout (32 zero bytes where the relying
+//! party id hash goes, one flags byte with bit 0 user present, bit 2 user verified, bit 3 backup
+//! eligible, and bit 4 backup state, then the signature counter in 4 bytes, big endian), and its
+//! signature is the public key itself. The helpers build them.
 
 use crate::entities::{Assertion, Attestation, Expectation, NewCredential, Rejection, Verified};
 use crate::ports::PasskeyVerifier;
@@ -48,8 +49,9 @@ impl FakeKeys {
         count: u32,
         flags: u8,
     ) -> Assertion {
-        let mut authenticator_data = count.to_be_bytes().to_vec();
+        let mut authenticator_data = vec![0; 32];
         authenticator_data.push(flags);
+        authenticator_data.extend_from_slice(&count.to_be_bytes());
         Assertion {
             credential_id: credential_id.to_vec(),
             client_data: [b"get:".as_slice(), challenge].concat(),
@@ -100,7 +102,8 @@ impl PasskeyVerifier for FakeKeys {
         if challenge != expected.challenge {
             return Err(Rejection::Challenge);
         }
-        let [a, b, c, d, flags] = response.authenticator_data[..] else {
+        let Some((_, &[flags, a, b, c, d])) = response.authenticator_data.split_first_chunk::<32>()
+        else {
             return Err(Rejection::Malformed);
         };
         if flags & FAKE_PRESENT == 0 {

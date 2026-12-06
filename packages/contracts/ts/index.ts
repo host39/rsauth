@@ -37,6 +37,8 @@ import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
+import type { PasskeyResponse } from "#generated/PasskeyResponse";
 import type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -56,6 +58,15 @@ import type { VaultResponse } from "#generated/VaultResponse";
 import type { VaultSlotKind } from "#generated/VaultSlotKind";
 import type { VaultSlotRequest } from "#generated/VaultSlotRequest";
 import type { VaultSlotResponse } from "#generated/VaultSlotResponse";
+import type { WebAuthnAuthentication } from "#generated/WebAuthnAuthentication";
+import type { WebAuthnBeginRequest } from "#generated/WebAuthnBeginRequest";
+import type { WebAuthnCreationOptions } from "#generated/WebAuthnCreationOptions";
+import type { WebAuthnRegisterBeginRequest } from "#generated/WebAuthnRegisterBeginRequest";
+import type { WebAuthnRegisterRequest } from "#generated/WebAuthnRegisterRequest";
+import type { WebAuthnRegistration } from "#generated/WebAuthnRegistration";
+import type { WebAuthnRequestOptions } from "#generated/WebAuthnRequestOptions";
+import type { WebAuthnStepUpRequest } from "#generated/WebAuthnStepUpRequest";
+import type { WebAuthnVerifyRequest } from "#generated/WebAuthnVerifyRequest";
 
 export type { ChangePasswordRequest } from "#generated/ChangePasswordRequest";
 export type { ChangeVaultRequest } from "#generated/ChangeVaultRequest";
@@ -82,6 +93,8 @@ export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
+export type { PasskeyResponse } from "#generated/PasskeyResponse";
 export type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -101,15 +114,35 @@ export type { VaultResponse } from "#generated/VaultResponse";
 export type { VaultSlotKind } from "#generated/VaultSlotKind";
 export type { VaultSlotRequest } from "#generated/VaultSlotRequest";
 export type { VaultSlotResponse } from "#generated/VaultSlotResponse";
+export type { WebAuthnAssertionResponse } from "#generated/WebAuthnAssertionResponse";
+export type { WebAuthnAttestationResponse } from "#generated/WebAuthnAttestationResponse";
+export type { WebAuthnAuthentication } from "#generated/WebAuthnAuthentication";
+export type { WebAuthnAuthenticatorSelection } from "#generated/WebAuthnAuthenticatorSelection";
+export type { WebAuthnBeginRequest } from "#generated/WebAuthnBeginRequest";
+export type { WebAuthnCreationExtensions } from "#generated/WebAuthnCreationExtensions";
+export type { WebAuthnCreationOptions } from "#generated/WebAuthnCreationOptions";
+export type { WebAuthnCredentialDescriptor } from "#generated/WebAuthnCredentialDescriptor";
+export type { WebAuthnCredentialParameters } from "#generated/WebAuthnCredentialParameters";
+export type { WebAuthnCredentialProperties } from "#generated/WebAuthnCredentialProperties";
+export type { WebAuthnExtensionResults } from "#generated/WebAuthnExtensionResults";
+export type { WebAuthnRegisterBeginRequest } from "#generated/WebAuthnRegisterBeginRequest";
+export type { WebAuthnRegisterRequest } from "#generated/WebAuthnRegisterRequest";
+export type { WebAuthnRegistration } from "#generated/WebAuthnRegistration";
+export type { WebAuthnRelyingParty } from "#generated/WebAuthnRelyingParty";
+export type { WebAuthnRequestOptions } from "#generated/WebAuthnRequestOptions";
+export type { WebAuthnStepUpRequest } from "#generated/WebAuthnStepUpRequest";
+export type { WebAuthnUser } from "#generated/WebAuthnUser";
+export type { WebAuthnVerifyRequest } from "#generated/WebAuthnVerifyRequest";
 
 /** Request header whose value error bodies echo as `requestId`. */
 export const REQUEST_ID_HEADER = "X-Request-Id";
 
 /**
  * Routes relative to where the application mounts the auth router (for example `/api`). Only the
- * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`), and the
+ * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`), the
  * `mfa*`, `totp*`, and `recoveryCodes` routes only while the server turns on two-factor
- * authentication.
+ * authentication, and the `webauthn*` routes only while it also turns on security keys
+ * (`MfaSummaryResponse.factors` may then list `webauthn`).
  */
 export const authRoutes = {
   setup: "/auth/setup",
@@ -143,6 +176,14 @@ export const authRoutes = {
   totpConfirm: "/auth/mfa/totp/confirm",
   totp: "/auth/mfa/totp",
   recoveryCodes: "/auth/mfa/recovery-codes",
+  webauthnBegin: "/auth/mfa/webauthn/begin",
+  webauthnFinish: "/auth/mfa/webauthn/finish",
+  webauthnStepUpBegin: "/auth/mfa/step-up/webauthn/begin",
+  webauthnStepUpFinish: "/auth/mfa/step-up/webauthn/finish",
+  webauthnRegisterBegin: "/auth/mfa/webauthn/register/begin",
+  webauthnRegisterFinish: "/auth/mfa/webauthn/register/finish",
+  passkeys: "/auth/mfa/webauthn",
+  passkey: (id: string) => `/auth/mfa/webauthn/${encodeURIComponent(id)}`,
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -199,7 +240,11 @@ export const SIGN_IN_METHODS = [
 ] as const satisfies readonly SignInMethod[];
 
 /** Every kind of second factor this release knows. */
-export const MFA_FACTORS = ["totp", "recovery_code"] as const satisfies readonly MfaFactor[];
+export const MFA_FACTORS = [
+  "totp",
+  "webauthn",
+  "recovery_code",
+] as const satisfies readonly MfaFactor[];
 
 /** Position in {@link USER_ROLES} (0 is the highest), or -1 for a value that is not a known role. */
 function rank(role: unknown): number {
@@ -301,7 +346,7 @@ const responseRole = z
 /** A known kind of second factor. */
 export const mfaFactorSchema = z.enum(MFA_FACTORS) satisfies z.ZodType<MfaFactor>;
 
-/** Factor kinds in a response: a kind added by a newer server (such as `webauthn`) is skipped. */
+/** Factor kinds in a response: a kind added by a newer server is skipped. */
 const responseFactors = z
   .array(z.string())
   .transform((values): MfaFactor[] =>
@@ -468,6 +513,79 @@ const challenge = z.string().min(1).max(128);
 /** A six-digit authenticator code or a recovery code, as typed. */
 const factorCode = z.string().trim().min(1, "Enter a code.").max(32);
 
+/** base64url without padding. */
+const base64url = z.string().regex(/^[A-Za-z0-9_-]*$/, "Must be base64url without padding.");
+
+/** A non-empty base64url value, such as a credential id or a signature. */
+const binary = base64url.min(1);
+
+/** The only WebAuthn credential type. */
+const publicKey = z.literal("public-key");
+
+/** Extension outputs the server reads; a browser's other outputs are dropped. */
+const webauthnExtensionResults = z.object({
+  credProps: z.object({ rk: z.boolean().optional() }).optional(),
+});
+
+/** Whether a credential's `id` repeats its `rawId`, as browsers write them. */
+function sameId(credential: { id: string; rawId: string }): boolean {
+  return credential.id === credential.rawId;
+}
+
+/**
+ * A security key's assertion, as `credential.toJSON()` returns it after
+ * `navigator.credentials.get` (WebAuthn Level 3 `AuthenticationResponseJSON`).
+ */
+export const webauthnAuthenticationSchema = z
+  .object({
+    id: binary,
+    rawId: binary,
+    type: publicKey,
+    response: z.object({
+      clientDataJSON: binary,
+      authenticatorData: binary,
+      signature: binary,
+      userHandle: base64url.nullish().transform((value) => value ?? undefined),
+    }),
+    authenticatorAttachment: z
+      .string()
+      .nullish()
+      .transform((value) => value ?? undefined),
+    clientExtensionResults: webauthnExtensionResults.optional(),
+  })
+  .refine(sameId, {
+    message: "Must equal rawId.",
+    path: ["id"],
+  }) satisfies z.ZodType<WebAuthnAuthentication>;
+
+/**
+ * A new credential, as `credential.toJSON()` returns it after `navigator.credentials.create`
+ * (WebAuthn Level 3 `RegistrationResponseJSON`).
+ */
+export const webauthnRegistrationSchema = z
+  .object({
+    id: binary,
+    rawId: binary,
+    type: publicKey,
+    response: z.object({
+      clientDataJSON: binary,
+      attestationObject: binary,
+      transports: z.array(z.string()).optional(),
+      authenticatorData: base64url.optional(),
+      publicKey: base64url.optional(),
+      publicKeyAlgorithm: z.number().int().optional(),
+    }),
+    authenticatorAttachment: z
+      .string()
+      .nullish()
+      .transform((value) => value ?? undefined),
+    clientExtensionResults: webauthnExtensionResults.optional(),
+  })
+  .refine(sameId, {
+    message: "Must equal rawId.",
+    path: ["id"],
+  }) satisfies z.ZodType<WebAuthnRegistration>;
+
 /** `POST /auth/mfa/verify` */
 export const mfaVerifyRequestSchema = z.object({
   challenge,
@@ -475,12 +593,18 @@ export const mfaVerifyRequestSchema = z.object({
 }) satisfies z.ZodType<MfaVerifyRequest>;
 
 /**
- * `POST /auth/mfa/step-up`, `DELETE /auth/mfa/totp`, and `POST` and
- * `DELETE /auth/mfa/recovery-codes`
+ * `POST /auth/mfa/step-up`, `DELETE /auth/mfa/totp`, `POST` and `DELETE /auth/mfa/recovery-codes`,
+ * and `DELETE /auth/mfa/webauthn/{id}`: exactly one of a code and a security key's assertion.
  */
-export const mfaCodeRequestSchema = z.object({
-  code: factorCode,
-}) satisfies z.ZodType<MfaCodeRequest>;
+export const mfaCodeRequestSchema = z
+  .object({
+    code: factorCode.optional(),
+    credential: webauthnAuthenticationSchema.optional(),
+  })
+  .refine((body) => (body.code === undefined) !== (body.credential === undefined), {
+    message: "Enter a code or use a security key.",
+    path: ["code"],
+  }) satisfies z.ZodType<MfaCodeRequest>;
 
 /** `POST /auth/mfa/totp/begin`: signed in, or with the challenge of an enrollment step. */
 export const totpBeginRequestSchema = z.object({
@@ -492,6 +616,100 @@ export const totpConfirmRequestSchema = z.object({
   code: factorCode,
   challenge: challenge.optional(),
 }) satisfies z.ZodType<TotpConfirmRequest>;
+
+/** `POST /auth/mfa/webauthn/begin`: the challenge of a sign-in that answered `mfa_required`. */
+export const webauthnBeginRequestSchema = z.object({
+  challenge,
+}) satisfies z.ZodType<WebAuthnBeginRequest>;
+
+/** `POST /auth/mfa/webauthn/finish` */
+export const webauthnVerifyRequestSchema = z.object({
+  challenge,
+  credential: webauthnAuthenticationSchema,
+}) satisfies z.ZodType<WebAuthnVerifyRequest>;
+
+/** `POST /auth/mfa/step-up/webauthn/finish` */
+export const webauthnStepUpRequestSchema = z.object({
+  credential: webauthnAuthenticationSchema,
+}) satisfies z.ZodType<WebAuthnStepUpRequest>;
+
+/** `POST /auth/mfa/webauthn/register/begin`: signed in, or with an enrollment challenge. */
+export const webauthnRegisterBeginRequestSchema = z.object({
+  challenge: challenge.optional(),
+}) satisfies z.ZodType<WebAuthnRegisterBeginRequest>;
+
+/** A security key's label, as the server accepts it. */
+const passkeyLabel = z
+  .string()
+  .trim()
+  .min(1, "Enter a name.")
+  .max(64, "Use at most 64 characters.");
+
+/** `POST /auth/mfa/webauthn/register/finish`: signed in, or with an enrollment challenge. */
+export const webauthnRegisterRequestSchema = z.object({
+  credential: webauthnRegistrationSchema,
+  label: passkeyLabel.optional(),
+  challenge: challenge.optional(),
+}) satisfies z.ZodType<WebAuthnRegisterRequest>;
+
+/** `PATCH /auth/mfa/webauthn/{id}` */
+export const passkeyRenameRequestSchema = z.object({
+  label: passkeyLabel,
+}) satisfies z.ZodType<PasskeyRenameRequest>;
+
+/** A credential to allow or exclude. */
+const webauthnDescriptor = z.object({
+  type: z.string(),
+  id: z.string(),
+  transports: z.array(z.string()).optional(),
+});
+
+/**
+ * Options for `navigator.credentials.create` (WebAuthn Level 3
+ * `PublicKeyCredentialCreationOptionsJSON`): pass them to
+ * `PublicKeyCredential.parseCreationOptionsFromJSON`.
+ */
+export const webauthnCreationOptionsSchema = z.object({
+  rp: z.object({ id: z.string(), name: z.string() }),
+  user: z.object({ id: z.string(), name: z.string(), displayName: z.string() }),
+  challenge: z.string(),
+  pubKeyCredParams: z.array(z.object({ type: z.string(), alg: z.number().int() })),
+  timeout: z.number().int().nonnegative(),
+  excludeCredentials: z.array(webauthnDescriptor),
+  authenticatorSelection: z.object({
+    residentKey: z.string(),
+    requireResidentKey: z.boolean(),
+    userVerification: z.string(),
+  }),
+  attestation: z.string(),
+  extensions: z.object({ credProps: z.boolean() }),
+}) satisfies z.ZodType<WebAuthnCreationOptions>;
+
+/**
+ * Options for `navigator.credentials.get` (WebAuthn Level 3
+ * `PublicKeyCredentialRequestOptionsJSON`): pass them to
+ * `PublicKeyCredential.parseRequestOptionsFromJSON`.
+ */
+export const webauthnRequestOptionsSchema = z.object({
+  challenge: z.string(),
+  timeout: z.number().int().nonnegative(),
+  rpId: z.string(),
+  allowCredentials: z.array(webauthnDescriptor),
+  userVerification: z.string(),
+}) satisfies z.ZodType<WebAuthnRequestOptions>;
+
+/** One of the caller's security keys. */
+export const passkeyResponseSchema = z.object({
+  id: z.uuid(),
+  credentialId: z.string(),
+  label: z.string(),
+  transports: z.array(z.string()),
+  backupEligible: z.boolean(),
+  backupState: z.boolean(),
+  discoverable: z.boolean().optional(),
+  createdAt: timestamp,
+  lastUsedAt: timestamp.optional(),
+}) satisfies z.ZodType<PasskeyResponse>;
 
 /** A new authenticator secret, shown once. */
 export const totpSetupResponseSchema = z.object({
@@ -550,9 +768,6 @@ export const VAULT_SLOT_KINDS = [
   "recovery_key",
   "security_key",
 ] as const satisfies readonly VaultSlotKind[];
-
-/** base64url without padding. */
-const base64url = z.string().regex(/^[A-Za-z0-9_-]*$/, "Must be base64url without padding.");
 
 export const vaultSlotKindSchema = z.enum(VAULT_SLOT_KINDS) satisfies z.ZodType<VaultSlotKind>;
 
@@ -644,7 +859,8 @@ export const disableVaultRequestSchema = z.strictObject({
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
 /**
  * `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, `POST /auth/email/verify`,
- * `POST /auth/mfa/verify`, and `POST /auth/mfa/totp/confirm` with a challenge
+ * `POST /auth/mfa/verify`, `POST /auth/mfa/webauthn/finish`, and `POST /auth/mfa/totp/confirm` and
+ * `POST /auth/mfa/webauthn/register/finish` with a challenge
  */
 export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
 /**
@@ -667,3 +883,11 @@ export const mfaChallengeBodySchema = detailsResponseSchema(mfaChallengeResponse
 export const totpSetupBodySchema = detailsResponseSchema(totpSetupResponseSchema);
 /** `POST /auth/mfa/recovery-codes` */
 export const recoveryCodesBodySchema = detailsResponseSchema(recoveryCodesResponseSchema);
+/** `POST /auth/mfa/webauthn/register/begin` */
+export const webauthnCreationBodySchema = detailsResponseSchema(webauthnCreationOptionsSchema);
+/** `POST /auth/mfa/webauthn/begin` and `POST /auth/mfa/step-up/webauthn/begin` */
+export const webauthnRequestBodySchema = detailsResponseSchema(webauthnRequestOptionsSchema);
+/** `POST /auth/mfa/webauthn/register/finish` while signed in (`201`) */
+export const passkeyBodySchema = detailsResponseSchema(passkeyResponseSchema);
+/** `GET /auth/mfa/webauthn` */
+export const passkeyListBodySchema = listResponseSchema(passkeyResponseSchema);

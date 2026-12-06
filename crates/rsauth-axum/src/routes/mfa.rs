@@ -2,7 +2,9 @@
 //!
 //! `POST /auth/mfa/verify` is public and rate limited. `POST /auth/mfa/totp/begin` and
 //! `POST /auth/mfa/totp/confirm` work signed in, or public with the challenge of an enrollment
-//! step (rate limited either way). The other routes need a signed-in caller.
+//! step (rate limited either way). The other routes need a signed-in caller. The routes that
+//! take a fresh second factor ([`MfaCodeRequest`]) accept a code or, while security keys are on,
+//! a security key's assertion (`routes::webauthn`).
 
 use axum::Json;
 use axum::extract::State;
@@ -17,6 +19,7 @@ use rsauth_core::{AuthError, TotpSetup};
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, JsonBody, OptionalAuthUser};
 use crate::routes::convert::to_sign_in;
+use crate::routes::webauthn::Fresh;
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -60,8 +63,8 @@ pub(crate) async fn verify(
     Ok(details(to_sign_in(&signed)))
 }
 
-/// Raises the caller's session to `aal2` with a second factor, for the sensitive operations
-/// that answer `STEP_UP_REQUIRED`.
+/// Raises the caller's session to `aal2` with a second factor (a code, or a security key's
+/// assertion), for the sensitive operations that answer `STEP_UP_REQUIRED`.
 #[utoipa::path(
     post,
     path = "/auth/mfa/step-up",
@@ -70,10 +73,11 @@ pub(crate) async fn verify(
     security(("bearerAuth" = [])),
     request_body = MfaCodeRequest,
     responses(
+        (status = 400, description = "Not exactly one of `code` and `credential`, or a malformed credential (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 204, description = "Stepped up"),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or a wrong or replayed code (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session, or a sign-in method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 404, description = "No authenticator (`NOT_FOUND`)", body = ErrorResponse),
+        (status = 404, description = "No authenticator (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 429, description = "Too many wrong codes (`MFA_LOCKED`) or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )
@@ -84,7 +88,8 @@ pub(crate) async fn step_up(
     Client(client): Client,
     JsonBody(body): JsonBody<MfaCodeRequest>,
 ) -> Result<StatusCode, HttpError> {
-    state.mfa()?.step_up(&user, &body.code, &client).await?;
+    let fresh = Fresh::read(body)?;
+    state.mfa()?.step_up(&user, fresh.proof(), &client).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -137,7 +142,7 @@ pub(crate) async fn begin(
         (status = 204, description = "Enrolled; the current session is now `aal2`"),
         (status = 401, description = "No token and no challenge (`UNAUTHORIZED`), or a wrong code or an unknown, expired, or spent challenge (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 404, description = "No authenticator waits for confirmation (`NOT_FOUND`)", body = ErrorResponse),
+        (status = 404, description = "No authenticator waits for confirmation (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 409, description = "An authenticator is set up already (`FACTOR_EXISTS`)", body = ErrorResponse),
         (status = 429, description = "Too many wrong codes (`MFA_LOCKED`), or too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
@@ -173,10 +178,11 @@ pub(crate) async fn confirm(
     security(("bearerAuth" = [])),
     request_body = MfaCodeRequest,
     responses(
+        (status = 400, description = "Not exactly one of `code` and `credential`, or a malformed credential (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 204, description = "Removed"),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), no recent step-up (`STEP_UP_REQUIRED`), or a wrong code (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 404, description = "No authenticator (`NOT_FOUND`)", body = ErrorResponse),
+        (status = 404, description = "No authenticator (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 422, description = "The caller's role requires two-factor authentication (`LAST_FACTOR`)", body = ErrorResponse),
         (status = 429, description = "Too many wrong codes (`MFA_LOCKED`) or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
@@ -188,7 +194,8 @@ pub(crate) async fn remove(
     Client(client): Client,
     JsonBody(body): JsonBody<MfaCodeRequest>,
 ) -> Result<StatusCode, HttpError> {
-    state.mfa()?.remove(&user, &body.code, &client).await?;
+    let fresh = Fresh::read(body)?;
+    state.mfa()?.remove(&user, fresh.proof(), &client).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -202,10 +209,11 @@ pub(crate) async fn remove(
     security(("bearerAuth" = [])),
     request_body = MfaCodeRequest,
     responses(
+        (status = 400, description = "Not exactly one of `code` and `credential`, or a malformed credential (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 200, description = "The new codes", body = DetailsResponse<RecoveryCodesResponse>),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), no recent step-up (`STEP_UP_REQUIRED`), or a wrong code (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 404, description = "No authenticator (`NOT_FOUND`)", body = ErrorResponse),
+        (status = 404, description = "No authenticator (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 429, description = "Too many wrong codes (`MFA_LOCKED`) or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )
@@ -216,7 +224,8 @@ pub(crate) async fn generate(
     Client(client): Client,
     JsonBody(body): JsonBody<MfaCodeRequest>,
 ) -> Result<Details<RecoveryCodesResponse>, HttpError> {
-    let codes = state.mfa()?.generate(&user, &body.code, &client).await?;
+    let fresh = Fresh::read(body)?;
+    let codes = state.mfa()?.generate(&user, fresh.proof(), &client).await?;
     Ok(details(RecoveryCodesResponse { codes }))
 }
 
@@ -229,10 +238,11 @@ pub(crate) async fn generate(
     security(("bearerAuth" = [])),
     request_body = MfaCodeRequest,
     responses(
+        (status = 400, description = "Not exactly one of `code` and `credential`, or a malformed credential (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 204, description = "Deleted"),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), no recent step-up (`STEP_UP_REQUIRED`), or a wrong code (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 404, description = "No authenticator (`NOT_FOUND`)", body = ErrorResponse),
+        (status = 404, description = "No authenticator (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 429, description = "Too many wrong codes (`MFA_LOCKED`) or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )
@@ -243,6 +253,7 @@ pub(crate) async fn clear(
     Client(client): Client,
     JsonBody(body): JsonBody<MfaCodeRequest>,
 ) -> Result<StatusCode, HttpError> {
-    state.mfa()?.clear(&user, &body.code, &client).await?;
+    let fresh = Fresh::read(body)?;
+    state.mfa()?.clear(&user, fresh.proof(), &client).await?;
     Ok(StatusCode::NO_CONTENT)
 }

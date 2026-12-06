@@ -12,8 +12,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 
-use crate::error::AuthError;
-use crate::values::{PasskeyId, UserId};
+use crate::error::{AuthError, AuthResult};
+use crate::values::{PasskeyId, UserId, base64};
 
 /// Security keys and passkeys an account may register.
 pub const MAX_PASSKEYS: usize = 10;
@@ -199,6 +199,113 @@ pub struct Assertion {
     pub user_handle: Option<Vec<u8>>,
 }
 
+impl Attestation {
+    /// Decodes the base64url fields of a `RegistrationResponseJSON` (`rawId`,
+    /// `response.clientDataJSON`, `response.attestationObject`), as any framework receives them;
+    /// `Validation` on the field (`credential.rawId`, ...) that is not canonical base64url of a
+    /// sensible length.
+    pub fn decode(
+        raw_id: &str,
+        client_data: &str,
+        attestation_object: &str,
+        transports: Vec<String>,
+        discoverable: Option<bool>,
+    ) -> AuthResult<Self> {
+        Ok(Self {
+            credential_id: field(raw_id, "credential.rawId", 1, CREDENTIAL_ID_BYTES)?,
+            client_data: field(
+                client_data,
+                "credential.response.clientDataJSON",
+                1,
+                CLIENT_DATA_BYTES,
+            )?,
+            attestation_object: field(
+                attestation_object,
+                "credential.response.attestationObject",
+                1,
+                ATTESTATION_BYTES,
+            )?,
+            transports: transports
+                .into_iter()
+                .filter(|transport| {
+                    !transport.is_empty()
+                        && transport.len() <= 32
+                        && transport.bytes().all(|byte| byte.is_ascii_graphic())
+                })
+                .take(8)
+                .collect(),
+            discoverable,
+        })
+    }
+}
+
+impl Assertion {
+    /// Decodes the base64url fields of an `AuthenticationResponseJSON` (`rawId`,
+    /// `response.clientDataJSON`, `response.authenticatorData`, `response.signature`,
+    /// `response.userHandle`); `Validation` on the field that is not canonical base64url of a
+    /// sensible length.
+    pub fn decode(
+        raw_id: &str,
+        client_data: &str,
+        authenticator_data: &str,
+        signature: &str,
+        user_handle: Option<&str>,
+    ) -> AuthResult<Self> {
+        Ok(Self {
+            credential_id: field(raw_id, "credential.rawId", 1, CREDENTIAL_ID_BYTES)?,
+            client_data: field(
+                client_data,
+                "credential.response.clientDataJSON",
+                1,
+                CLIENT_DATA_BYTES,
+            )?,
+            authenticator_data: field(
+                authenticator_data,
+                "credential.response.authenticatorData",
+                37,
+                AUTHENTICATOR_DATA_BYTES,
+            )?,
+            signature: field(
+                signature,
+                "credential.response.signature",
+                1,
+                SIGNATURE_BYTES,
+            )?,
+            user_handle: user_handle
+                .filter(|handle| !handle.is_empty())
+                .map(|handle| field(handle, "credential.response.userHandle", 1, 64))
+                .transpose()?,
+        })
+    }
+}
+
+/// Longest credential id (WebAuthn's limit).
+const CREDENTIAL_ID_BYTES: usize = 1023;
+/// Longest client data accepted.
+const CLIENT_DATA_BYTES: usize = 16 * 1024;
+/// Longest attestation object accepted.
+const ATTESTATION_BYTES: usize = 64 * 1024;
+/// Longest authenticator data of an assertion accepted.
+const AUTHENTICATOR_DATA_BYTES: usize = 4 * 1024;
+/// Longest signature accepted (an RSA-4096 signature is 512 bytes).
+const SIGNATURE_BYTES: usize = 1024;
+
+/// Decodes one base64url field of `min` to `max` bytes.
+fn field(text: &str, name: &str, min: usize, max: usize) -> AuthResult<Vec<u8>> {
+    let decoded = (text.len() <= max.div_ceil(3) * 4)
+        .then(|| base64::decode(text))
+        .flatten()
+        .ok_or_else(|| AuthError::validation(name, "Must be base64url without padding."))?;
+    if (min..=max).contains(&decoded.len()) {
+        Ok(decoded)
+    } else {
+        Err(AuthError::validation(
+            name,
+            format!("Must be {min} to {max} bytes."),
+        ))
+    }
+}
+
 /// What a response must match: the ceremony's challenge, the relying party, and whether user
 /// verification is required.
 #[derive(Clone, Copy, Debug)]
@@ -329,6 +436,37 @@ mod tests {
             );
         }
         assert!("enroll".parse::<CeremonyPurpose>().is_err());
+        let assertion =
+            Assertion::decode("AQID", "e30", &"A".repeat(52), "AQ", Some("")).expect("valid");
+        assert_eq!(assertion.credential_id, [1, 2, 3]);
+        assert_eq!(assertion.client_data, b"{}");
+        assert_eq!(assertion.authenticator_data.len(), 39);
+        assert_eq!(assertion.user_handle, None);
+        for (raw_id, data, field) in [
+            ("AQID=", "A".repeat(52), "credential.rawId"),
+            ("", "A".repeat(52), "credential.rawId"),
+            (
+                "AQID",
+                "AAAA".to_owned(),
+                "credential.response.authenticatorData",
+            ),
+        ] {
+            let error = Assertion::decode(raw_id, "e30", &data, "AQ", None).expect_err("refused");
+            assert!(
+                matches!(&error, AuthError::Validation { field: name, .. } if name == field),
+                "{error:?}"
+            );
+        }
+        let attestation = Attestation::decode(
+            "AQID",
+            "e30",
+            "oA",
+            vec!["usb".to_owned(), String::new(), "a b".to_owned()],
+            Some(true),
+        )
+        .expect("valid");
+        assert_eq!(attestation.transports, ["usb"]);
+        assert!(Attestation::decode(&"A".repeat(2000), "e30", "oA", Vec::new(), None).is_err());
         assert_eq!(Rejection::RpId.to_string(), "rp-id");
     }
 }
