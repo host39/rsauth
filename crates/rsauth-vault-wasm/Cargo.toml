@@ -1,0 +1,28 @@
+[package]
+name = "rsauth-vault-wasm"
+description = "WebAssembly bindings to rsauth-vault for the npm package @rsauth/vault (ADR-007). Not published to crates.io."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+getrandom = { workspace = true }
+js-sys = { workspace = true }
+rsauth-vault = { workspace = true }
+serde = { workspace = true }
+serde-wasm-bindgen = { workspace = true }
+wasm-bindgen = { workspace = true }
+zeroize = { workspace = true }
+
+# In the browser, randomness comes from `crypto.getRandomValues`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[lints]
+workspace = true

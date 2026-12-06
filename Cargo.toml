@@ -33,6 +33,11 @@ chacha20poly1305 = { version = "0.11.0", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 data-encoding = { version = "2.11.1", default-features = false }
 getrandom = "0.4.3"
+# Bindings of the npm package @rsauth/vault (`crates/rsauth-vault-wasm`); the wasm-bindgen CLI must
+# match this exact version.
+js-sys = "0.3.107"
+serde-wasm-bindgen = "0.6.5"
+wasm-bindgen = "=0.2.130"
 # Key derivation of the vault client (`rsauth-vault`).
 hkdf = "0.13.0"
 # HMAC-SHA256 of email sign-in codes and link tokens (`rsauth-crypto`); already a dependency of

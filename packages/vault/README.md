@@ -1,0 +1,57 @@
+# @rsauth/vault
+
+The client side of the RsAuth end-to-end encryption key vault ([ADR-007](../../docs/adr/007-e2ee-vault.md)) for browsers, web views, and Node: the Rust crate `rsauth-vault` compiled to WebAssembly, with a typed wrapper. It makes the data key, wraps it into slots, seals the header, opens a slot, checks for rollback, builds the change, rotation, and disable bodies, and encrypts records. It does no network requests: the application calls the `/auth/vault` routes itself, with the types and schemas of `@rsauth/contracts`.
+
+## Build
+
+The package ships its sources, not a build. Build the WebAssembly module once per checkout or release:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version pinned in Cargo.toml>
+make vault # or: pnpm --filter @rsauth/vault build
+```
+
+The module lands in `packages/vault/pkg` (git-ignored).
+
+## Use
+
+```ts
+import {
+  check,
+  createVault,
+  generateKeys,
+  loadVault,
+  newRecoveryKey,
+  newSlotId,
+  open,
+  passphraseSlot,
+  recoverySlot,
+} from "@rsauth/vault";
+
+await loadVault(); // in Node: loadVault(readFileSync(".../rsauth_vault_wasm_bg.wasm"))
+
+// Create: the body of POST /auth/vault.
+const keys = generateKeys(); // `kid.key`: a secret, keep it in the platform's secret store
+const recovery = newRecoveryKey(); // show once
+const body = createVault(keys, [
+  passphraseSlot(keys, newSlotId(), "Passphrase", passphrase),
+  recoverySlot(keys, newSlotId(), "Recovery key", recovery),
+]);
+
+// Unlock: `header` is the `data` of GET /auth/vault.
+const unlocked = open(header, slotId, { kind: "passphrase", passphrase });
+check(unlocked, header, seenEpoch); // throws Rollback when the server serves an older copy
+```
+
+`change`, `rotate`, and `disable` return the `PATCH /auth/vault`, `POST /auth/vault/rotate`, and `POST /auth/vault/disable` bodies; `encrypt` and `decrypt` handle records. Failures throw an `Error` whose `name` is a `VaultErrorName` (`isVaultError(error, "WrongSecret")`).
+
+A passphrase slot runs Argon2id with the library's defaults (64 MiB, 10 passes), about half a second in Node and longer on phones. It blocks the thread, so run `passphraseSlot` and `open` with a passphrase in a worker or after the input handler returns. Passphrases are NFC-normalized before use, so the same words typed on another platform still unlock.
+
+## Test
+
+```sh
+pnpm --filter @rsauth/vault test
+```
+
+The tests check the module against the Rust crate's vectors (`crates/rsauth-vault/vectors.json`) and round-trip every operation.

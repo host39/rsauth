@@ -1,0 +1,150 @@
+// Checks the WebAssembly build against the Rust crate's test vectors
+// (`crates/rsauth-vault/vectors.json`) and round-trips every operation. Run `pnpm build` first;
+// Node strips the types.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { before, describe, test } from "node:test";
+import {
+  change,
+  check,
+  createVault,
+  decrypt,
+  disable,
+  encrypt,
+  generateKeys,
+  type Header,
+  isVaultError,
+  keyId,
+  loadVault,
+  newRecoveryKey,
+  newSlotId,
+  open,
+  passphraseSlot,
+  recoverySlot,
+  rotate,
+} from "@rsauth/vault";
+
+type Vectors = {
+  dataKey: string;
+  kid: string;
+  passphrase: string;
+  recoveryKey: string;
+  verifier: string;
+  header: Header;
+  envelope: { label: string; fields: string[]; nonce: string; ciphertext: string; plaintext: string };
+};
+
+const root = new URL("../../../", import.meta.url);
+const vectors: Vectors = JSON.parse(
+  readFileSync(new URL("crates/rsauth-vault/vectors.json", root), "utf8")
+);
+
+function bytes(base64url: string): Uint8Array {
+  return Uint8Array.from(Buffer.from(base64url, "base64url"));
+}
+
+before(async () => {
+  await loadVault(readFileSync(new URL("packages/vault/pkg/rsauth_vault_wasm_bg.wasm", root)));
+});
+
+describe("the test vectors", () => {
+  const keys = () => `${vectors.kid}.${vectors.dataKey}`;
+  const slot = (kind: string) => {
+    const found = vectors.header.slots.find((candidate) => candidate.kind === kind);
+    assert.ok(found, kind);
+    return found.id;
+  };
+
+  test("the header unlocks with the passphrase and the recovery key", () => {
+    const passphrase = open(vectors.header, slot("passphrase"), {
+      kind: "passphrase",
+      passphrase: vectors.passphrase,
+    });
+    assert.equal(passphrase, keys());
+    const recovery = open(vectors.header, slot("recovery_key"), {
+      kind: "recovery_key",
+      recovery: vectors.recoveryKey,
+    });
+    assert.equal(recovery, keys());
+    check(keys(), vectors.header, vectors.header.epoch);
+  });
+
+  test("a wrong secret, a typo, a changed header and a rollback fail by name", () => {
+    assert.throws(
+      () =>
+        open(vectors.header, slot("passphrase"), {
+          kind: "passphrase",
+          passphrase: "not the passphrase at all",
+        }),
+      (error) => isVaultError(error, "WrongSecret")
+    );
+    const typo = `${vectors.recoveryKey.slice(0, -1)}${vectors.recoveryKey.endsWith("0") ? "1" : "0"}`;
+    assert.throws(
+      () => open(vectors.header, slot("recovery_key"), { kind: "recovery_key", recovery: typo }),
+      (error) => isVaultError(error, "RecoveryTypo")
+    );
+    const changed = {
+      ...vectors.header,
+      slots: vectors.header.slots.map((item) => ({ ...item, label: "Changed" })),
+    };
+    assert.throws(
+      () => check(keys(), changed, 0),
+      (error) => isVaultError(error, "Seal")
+    );
+    assert.throws(
+      () => check(keys(), vectors.header, vectors.header.epoch + 1),
+      (error) => isVaultError(error, "Rollback")
+    );
+  });
+
+  test("the envelope opens", () => {
+    const { envelope } = vectors;
+    const plain = decrypt(keys(), envelope.label, envelope.fields, {
+      nonce: bytes(envelope.nonce),
+      ciphertext: bytes(envelope.ciphertext),
+    });
+    assert.equal(new TextDecoder().decode(plain), envelope.plaintext);
+  });
+});
+
+describe("a vault's life", () => {
+  test("create, change, rotate, encrypt and disable", () => {
+    const keys = generateKeys();
+    const recovery = newRecoveryKey();
+    const recoveryId = newSlotId();
+    const created = createVault(keys, [recoverySlot(keys, recoveryId, "Recovery key", recovery)]);
+    assert.equal(created.kid, keyId(keys));
+    const header: Header = { ...created, epoch: 1 };
+    assert.equal(open(header, recoveryId, { kind: "recovery_key", recovery }), keys);
+
+    const second = recoverySlot(keys, newSlotId(), "Second", newRecoveryKey());
+    const edited = change(keys, header, { insert: [second] });
+    assert.equal(edited.change.epoch, 1);
+    assert.equal(edited.header.epoch, 2);
+    check(keys, edited.header, 2);
+
+    const next = generateKeys();
+    const rotation = rotate(next, keys, edited.header, [
+      recoverySlot(next, newSlotId(), "Recovery key", newRecoveryKey()),
+    ]);
+    assert.equal(rotation.kid, keyId(next));
+
+    const message = new TextEncoder().encode("a widget");
+    const sealed = encrypt(keys, "my-app/widget/v1", ["w1"], message);
+    assert.deepEqual(decrypt(keys, "my-app/widget/v1", ["w1"], sealed), message);
+    assert.throws(
+      () => decrypt(keys, "my-app/widget/v1", ["w2"], sealed),
+      (error) => isVaultError(error, "Damaged")
+    );
+
+    assert.equal(disable(keys, edited.header).epoch, 2);
+  });
+
+  test("short passphrases are refused", () => {
+    assert.throws(
+      () => passphraseSlot(generateKeys(), newSlotId(), "Passphrase", "short"),
+      (error) => isVaultError(error, "WeakPassphrase")
+    );
+  });
+});

@@ -1,5 +1,6 @@
 packages:
   - packages/contracts
+  - packages/vault
 
 catalog:
   "@biomejs/biome": 2.5.14

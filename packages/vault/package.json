@@ -1,0 +1,35 @@
+{
+  "name": "@rsauth/vault",
+  "version": "0.1.0",
+  "description": "RsAuth end-to-end encryption vault, client side (ADR-007): rsauth-vault compiled to WebAssembly with a typed wrapper.",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/host39/rsauth.git",
+    "directory": "packages/vault"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "ts",
+    "pkg"
+  ],
+  "exports": {
+    ".": "./ts/index.ts",
+    "./package.json": "./package.json"
+  },
+  "imports": {
+    "#pkg/*": "./pkg/*"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "type-check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@tsconfig/node22": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

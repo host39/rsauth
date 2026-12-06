@@ -27,3 +27,6 @@ Thumbs.db
 .#*
 *.tmp
 *.temp
+
+# @rsauth/vault build output (`pnpm --filter @rsauth/vault build`)
+packages/vault/pkg

@@ -60,6 +60,18 @@ importers:
         specifier: 'catalog:'
         version: 4.6.7
 
+  packages/vault:
+    devDependencies:
+      '@tsconfig/node22':
+        specifier: 'catalog:'
+        version: 22.0.7
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+
 packages:
 
   '@biomejs/biome@2.5.14':
