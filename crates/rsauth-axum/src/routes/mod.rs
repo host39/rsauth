@@ -18,6 +18,7 @@ mod email;
 mod mfa;
 mod microsoft;
 mod oidc;
+mod opaque;
 mod password;
 mod sessions;
 mod vault;
@@ -26,7 +27,7 @@ mod webauthn;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use rsauth_core::Role;
+use rsauth_core::{PasswordProtocol, Role};
 use utoipa::openapi::OpenApi;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
@@ -53,7 +54,13 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 ///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
 /// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
 ///   `POST /auth/password`, and for administrators `POST /admin/users` (temporary password) and
-///   `POST /admin/users/{id}/unlock`.
+///   `POST /admin/users/{id}/unlock`. While `AUTH_PASSWORD_PROTOCOL` is `opaque`, the classic
+///   ones answer `403` (`PROTOCOL_DISABLED`).
+/// - OPAQUE, while `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`: `POST /auth/opaque/login/start`,
+///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`, and
+///   `POST /auth/opaque/register/finish` (public, rate limited), `POST /auth/opaque/password/start`
+///   and `POST /auth/opaque/password/finish` (signed in), and while it is `both`,
+///   `POST /auth/opaque/upgrade/start` and `POST /auth/opaque/upgrade/finish` (signed in).
 /// - Password, OpenID Connect, or email sign-in (the methods that issue sessions): `POST /auth/logout`
 ///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
 ///   `POST /auth/sessions/revoke-others`.
@@ -143,6 +150,11 @@ fn optional_routes(
     if auth.oidc().is_some() {
         public = public.routes(routes!(oidc::session));
     }
+    if auth.opaque().is_some() {
+        let (opaque_public, opaque_signed_in) = opaque_routes(auth.config().password_protocol());
+        public = public.merge(opaque_public);
+        signed_in = signed_in.merge(opaque_signed_in);
+    }
     if auth.vault().is_some() {
         signed_in = signed_in.merge(vault_routes());
     }
@@ -171,6 +183,27 @@ fn optional_routes(
             .route_layer(middleware::from_fn_with_state(state.clone(), limit));
     }
     (public, signed_in, enrollment)
+}
+
+/// The routes of OPAQUE: the public sign-in and registration, and the signed-in password change
+/// (and, while both protocols run, the move of a classic account).
+fn opaque_routes(
+    protocol: PasswordProtocol,
+) -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
+    let public = OpenApiRouter::default()
+        .routes(routes!(opaque::login_start))
+        .routes(routes!(opaque::login_finish))
+        .routes(routes!(opaque::register_start))
+        .routes(routes!(opaque::register_finish));
+    let mut signed_in = OpenApiRouter::default()
+        .routes(routes!(opaque::password_start))
+        .routes(routes!(opaque::password_finish));
+    if protocol.classic() {
+        signed_in = signed_in
+            .routes(routes!(opaque::upgrade_start))
+            .routes(routes!(opaque::upgrade_finish));
+    }
+    (public, signed_in)
 }
 
 /// The routes of security keys: the public second step of sign-in, the signed-in ones, and
@@ -266,6 +299,7 @@ fn document(openapi: &mut OpenApi) {
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
                         "Session token from `POST /auth/login`, `POST /auth/register`, \
+                         `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/finish`, \
                          `POST /auth/oidc/session`, or `POST /auth/email/verify`, or a \
                          Microsoft Entra ID access token, depending on the enabled sign-in \
                          methods.",

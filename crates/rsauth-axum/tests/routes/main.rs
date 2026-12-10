@@ -9,6 +9,7 @@ mod merge;
 mod methods;
 mod mfa;
 mod oidc;
+mod opaque;
 mod support;
 mod vault;
 mod webauthn;

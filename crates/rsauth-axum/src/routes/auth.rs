@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::State;
 use rsauth_contracts::{
-    DetailsResponse, ErrorResponse, OidcProviderResponse, SetupStatusResponse,
+    DetailsResponse, ErrorResponse, OidcProviderResponse, PasswordProtocol, SetupStatusResponse,
     UpdateProfileRequest, UserResponse,
 };
 use rsauth_core::DisplayName;
@@ -44,6 +44,7 @@ pub(crate) async fn setup(
             issuer: oidc.issuer,
             client_id: oidc.client_id,
         }),
+        password_protocol: status.password_protocol.map(PasswordProtocol::from),
     }))
 }
 

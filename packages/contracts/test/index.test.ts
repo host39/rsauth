@@ -20,6 +20,14 @@ import {
   mfaVerifyRequestSchema,
   microsoftSetupRequestSchema,
   oidcSessionRequestSchema,
+  opaqueLoginFinishRequestSchema,
+  opaqueLoginStartBodySchema,
+  opaqueLoginStartRequestSchema,
+  opaquePasswordStartBodySchema,
+  opaqueRegisterFinishRequestSchema,
+  opaqueRegisterStartBodySchema,
+  opaqueUpgradeStartRequestSchema,
+  PASSWORD_PROTOCOLS,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
   recoveryCodesBodySchema,
@@ -91,6 +99,19 @@ describe("responses", () => {
       data: { needsSetup: true, registrationOpen: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
+    assert.equal(body.data.passwordProtocol, undefined);
+  });
+
+  test("setup status names the password protocol and skips an unknown one", () => {
+    const opaque = setupStatusBodySchema.parse({
+      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque" },
+    });
+    assert.equal(opaque.data.passwordProtocol, "opaque");
+    const newer = setupStatusBodySchema.parse({
+      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque-pq" },
+    });
+    assert.equal(newer.data.passwordProtocol, undefined);
+    assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
   });
 
   test("pending accounts, and an older server's users are approved", () => {
@@ -557,4 +578,64 @@ test("security key responses parse", () => {
     total: 1,
   });
   assert.equal(keys.items[0]?.lastUsedAt, undefined);
+});
+
+test("OPAQUE routes and requests carry base64url messages", () => {
+  assert.equal(authRoutes.opaqueLoginStart, "/auth/opaque/login/start");
+  assert.equal(authRoutes.opaqueUpgradeFinish, "/auth/opaque/upgrade/finish");
+  assert.ok(AUTH_ERROR_CODES.includes("PROTOCOL_DISABLED"));
+  const start = opaqueLoginStartRequestSchema.safeParse({
+    username: "alice",
+    credentialRequest: "AQID",
+  });
+  assert.equal(start.success, true);
+  const padded = opaqueLoginStartRequestSchema.safeParse({
+    username: "alice",
+    credentialRequest: "AQID==",
+  });
+  assert.equal(issue(padded), "Must be base64url without padding.");
+  assert.equal(
+    opaqueLoginFinishRequestSchema.safeParse({ login: "token", credentialFinalization: "" })
+      .success,
+    false
+  );
+  const finish = opaqueRegisterFinishRequestSchema.parse({
+    registration: "token",
+    displayName: "  Alice  ",
+    registrationRecord: "AQID",
+  });
+  assert.equal(finish.setupToken, undefined);
+  assert.equal(
+    opaqueUpgradeStartRequestSchema.safeParse({ current: "", registrationRequest: "AQID" }).success,
+    false
+  );
+});
+
+test("OPAQUE responses parse", () => {
+  const login = opaqueLoginStartBodySchema.parse({
+    data: {
+      login: "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO",
+      credentialResponse: "AQID",
+      expiresAt: "2026-12-12T18:16:34.353004Z",
+    },
+  });
+  assert.equal(login.data.credentialResponse, "AQID");
+  const registration = opaqueRegisterStartBodySchema.parse({
+    data: {
+      registration: "token",
+      registrationResponse: "AQID",
+      expiresAt: "2026-12-12T18:16:34.353004123Z",
+      extra: true,
+    },
+  });
+  assert.equal(registration.data.registrationResponse, "AQID");
+  const change = opaquePasswordStartBodySchema.parse({
+    data: {
+      change: "token",
+      credentialResponse: "AQID",
+      registrationResponse: "BAUG",
+      expiresAt: "2026-12-12T18:16:34Z",
+    },
+  });
+  assert.equal(change.data.registrationResponse, "BAUG");
 });

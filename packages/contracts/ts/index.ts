@@ -37,8 +37,20 @@ import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+import type { OpaqueLoginFinishRequest } from "#generated/OpaqueLoginFinishRequest";
+import type { OpaqueLoginStartRequest } from "#generated/OpaqueLoginStartRequest";
+import type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartResponse";
+import type { OpaquePasswordFinishRequest } from "#generated/OpaquePasswordFinishRequest";
+import type { OpaquePasswordStartRequest } from "#generated/OpaquePasswordStartRequest";
+import type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStartResponse";
+import type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
+import type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
+import type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+import type { OpaqueUpgradeFinishRequest } from "#generated/OpaqueUpgradeFinishRequest";
+import type { OpaqueUpgradeStartRequest } from "#generated/OpaqueUpgradeStartRequest";
 import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 import type { PasskeyResponse } from "#generated/PasskeyResponse";
+import type { PasswordProtocol } from "#generated/PasswordProtocol";
 import type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -93,8 +105,20 @@ export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+export type { OpaqueLoginFinishRequest } from "#generated/OpaqueLoginFinishRequest";
+export type { OpaqueLoginStartRequest } from "#generated/OpaqueLoginStartRequest";
+export type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartResponse";
+export type { OpaquePasswordFinishRequest } from "#generated/OpaquePasswordFinishRequest";
+export type { OpaquePasswordStartRequest } from "#generated/OpaquePasswordStartRequest";
+export type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStartResponse";
+export type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
+export type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
+export type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+export type { OpaqueUpgradeFinishRequest } from "#generated/OpaqueUpgradeFinishRequest";
+export type { OpaqueUpgradeStartRequest } from "#generated/OpaqueUpgradeStartRequest";
 export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 export type { PasskeyResponse } from "#generated/PasskeyResponse";
+export type { PasswordProtocol } from "#generated/PasswordProtocol";
 export type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -141,8 +165,10 @@ export const REQUEST_ID_HEADER = "X-Request-Id";
  * Routes relative to where the application mounts the auth router (for example `/api`). Only the
  * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`), the
  * `mfa*`, `totp*`, and `recoveryCodes` routes only while the server turns on two-factor
- * authentication, and the `webauthn*` routes only while it also turns on security keys
- * (`MfaSummaryResponse.factors` may then list `webauthn`).
+ * authentication, the `webauthn*` routes only while it also turns on security keys
+ * (`MfaSummaryResponse.factors` may then list `webauthn`), and the `opaque*` routes only while
+ * its `SetupStatusResponse.passwordProtocol` is `opaque` or `both` (the `opaqueUpgrade*` routes
+ * only while it is `both`).
  */
 export const authRoutes = {
   setup: "/auth/setup",
@@ -184,6 +210,14 @@ export const authRoutes = {
   webauthnRegisterFinish: "/auth/mfa/webauthn/register/finish",
   passkeys: "/auth/mfa/webauthn",
   passkey: (id: string) => `/auth/mfa/webauthn/${encodeURIComponent(id)}`,
+  opaqueLoginStart: "/auth/opaque/login/start",
+  opaqueLoginFinish: "/auth/opaque/login/finish",
+  opaqueRegisterStart: "/auth/opaque/register/start",
+  opaqueRegisterFinish: "/auth/opaque/register/finish",
+  opaquePasswordStart: "/auth/opaque/password/start",
+  opaquePasswordFinish: "/auth/opaque/password/finish",
+  opaqueUpgradeStart: "/auth/opaque/upgrade/start",
+  opaqueUpgradeFinish: "/auth/opaque/upgrade/finish",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -216,6 +250,7 @@ export const AUTH_ERROR_CODES = [
   "STEP_UP_REQUIRED",
   "LAST_FACTOR",
   "FACTOR_EXISTS",
+  "PROTOCOL_DISABLED",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -238,6 +273,13 @@ export const SIGN_IN_METHODS = [
   "oidc",
   "email",
 ] as const satisfies readonly SignInMethod[];
+
+/** Every password protocol setting a server may report (`AUTH_PASSWORD_PROTOCOL`). */
+export const PASSWORD_PROTOCOLS = [
+  "classic",
+  "opaque",
+  "both",
+] as const satisfies readonly PasswordProtocol[];
 
 /** Every kind of second factor this release knows. */
 export const MFA_FACTORS = [
@@ -379,6 +421,11 @@ export const userResponseSchema = z.object({
 /** A known sign-in method. */
 export const signInMethodSchema = z.enum(SIGN_IN_METHODS) satisfies z.ZodType<SignInMethod>;
 
+/** A known password protocol setting. */
+export const passwordProtocolSchema = z.enum(
+  PASSWORD_PROTOCOLS
+) satisfies z.ZodType<PasswordProtocol>;
+
 export const oidcProviderResponseSchema = z.object({
   name: z.string(),
   issuer: z.string(),
@@ -397,6 +444,11 @@ export const setupStatusResponseSchema = z.object({
     ),
   /** The OpenID Connect provider, while the server enables `oidc`. */
   oidc: oidcProviderResponseSchema.optional(),
+  /**
+   * How passwords are proven while the server enables `password`. Missing from older servers,
+   * which are `classic`; a value this release does not know reads as missing.
+   */
+  passwordProtocol: passwordProtocolSchema.optional().catch(undefined),
 }) satisfies z.ZodType<SetupStatusResponse>;
 
 export const microsoftSetupRequestSchema = z.object({
@@ -518,6 +570,94 @@ const base64url = z.string().regex(/^[A-Za-z0-9_-]*$/, "Must be base64url withou
 
 /** A non-empty base64url value, such as a credential id or a signature. */
 const binary = base64url.min(1);
+
+/**
+ * An OPAQUE message (base64url without padding), as `@serenity-kit/opaque` writes it. The server
+ * checks the bytes; this only checks the encoding.
+ */
+const opaqueMessage = binary.max(4096);
+
+/** The token of an OPAQUE start, sent back with its finish. */
+const opaqueToken = z.string().min(1).max(128);
+
+/** `POST /auth/opaque/login/start`: `startLoginRequest` of `client.startLogin`. */
+export const opaqueLoginStartRequestSchema = z.object({
+  username: z.string().min(1),
+  credentialRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaqueLoginStartRequest>;
+
+/** The answer to a sign-in start: pass `credentialResponse` to `client.finishLogin`. */
+export const opaqueLoginStartResponseSchema = z.object({
+  login: z.string(),
+  credentialResponse: z.string(),
+  expiresAt: timestamp,
+}) satisfies z.ZodType<OpaqueLoginStartResponse>;
+
+/** `POST /auth/opaque/login/finish`: `finishLoginRequest` of `client.finishLogin`. */
+export const opaqueLoginFinishRequestSchema = z.object({
+  login: opaqueToken,
+  credentialFinalization: opaqueMessage,
+}) satisfies z.ZodType<OpaqueLoginFinishRequest>;
+
+/** `POST /auth/opaque/register/start`: `registrationRequest` of `client.startRegistration`. */
+export const opaqueRegisterStartRequestSchema = z.object({
+  username,
+  registrationRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaqueRegisterStartRequest>;
+
+/**
+ * The answer to a registration or upgrade start: pass `registrationResponse` to
+ * `client.finishRegistration`.
+ */
+export const opaqueRegisterStartResponseSchema = z.object({
+  registration: z.string(),
+  registrationResponse: z.string(),
+  expiresAt: timestamp,
+}) satisfies z.ZodType<OpaqueRegisterStartResponse>;
+
+/**
+ * `POST /auth/opaque/register/finish`: `registrationRecord` of `client.finishRegistration`. The
+ * server never sees the password, so check it with `newPassword`-style rules before starting.
+ */
+export const opaqueRegisterFinishRequestSchema = z.object({
+  registration: opaqueToken,
+  displayName,
+  setupToken: z.string().min(1).optional(),
+  registrationRecord: opaqueMessage,
+}) satisfies z.ZodType<OpaqueRegisterFinishRequest>;
+
+/** `POST /auth/opaque/password/start`: a login with the current password and a registration of the new one. */
+export const opaquePasswordStartRequestSchema = z.object({
+  credentialRequest: opaqueMessage,
+  registrationRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaquePasswordStartRequest>;
+
+/** The answer to a password change start. */
+export const opaquePasswordStartResponseSchema = z.object({
+  change: z.string(),
+  credentialResponse: z.string(),
+  registrationResponse: z.string(),
+  expiresAt: timestamp,
+}) satisfies z.ZodType<OpaquePasswordStartResponse>;
+
+/** `POST /auth/opaque/password/finish` */
+export const opaquePasswordFinishRequestSchema = z.object({
+  change: opaqueToken,
+  credentialFinalization: opaqueMessage,
+  registrationRecord: opaqueMessage,
+}) satisfies z.ZodType<OpaquePasswordFinishRequest>;
+
+/** `POST /auth/opaque/upgrade/start`: the classic password once more, and a registration request. */
+export const opaqueUpgradeStartRequestSchema = z.object({
+  current: z.string().min(1),
+  registrationRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaqueUpgradeStartRequest>;
+
+/** `POST /auth/opaque/upgrade/finish` */
+export const opaqueUpgradeFinishRequestSchema = z.object({
+  registration: opaqueToken,
+  registrationRecord: opaqueMessage,
+}) satisfies z.ZodType<OpaqueUpgradeFinishRequest>;
 
 /** The only WebAuthn credential type. */
 const publicKey = z.literal("public-key");
@@ -868,6 +1008,7 @@ export const disableVaultRequestSchema = z.strictObject({
 export const setupStatusBodySchema = detailsResponseSchema(setupStatusResponseSchema);
 /**
  * `POST /auth/register`, `POST /auth/login`, `POST /auth/oidc/session`, `POST /auth/email/verify`,
+ * `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/finish`,
  * `POST /auth/mfa/verify`, `POST /auth/mfa/webauthn/finish`, and `POST /auth/mfa/totp/confirm` and
  * `POST /auth/mfa/webauthn/register/finish` with a challenge
  */
@@ -886,7 +1027,10 @@ export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
 export const userListBodySchema = listResponseSchema(userResponseSchema);
 /** `GET`, `POST`, and `PATCH /auth/vault`, and `POST /auth/vault/rotate` */
 export const vaultBodySchema = detailsResponseSchema(vaultResponseSchema);
-/** `POST /auth/login` and `POST /auth/email/verify` (`202`, while a second step is needed) */
+/**
+ * `POST /auth/login`, `POST /auth/opaque/login/finish`, and `POST /auth/email/verify` (`202`,
+ * while a second step is needed)
+ */
 export const mfaChallengeBodySchema = detailsResponseSchema(mfaChallengeResponseSchema);
 /** `POST /auth/mfa/totp/begin` */
 export const totpSetupBodySchema = detailsResponseSchema(totpSetupResponseSchema);
@@ -900,3 +1044,13 @@ export const webauthnRequestBodySchema = detailsResponseSchema(webauthnRequestOp
 export const passkeyBodySchema = detailsResponseSchema(passkeyResponseSchema);
 /** `GET /auth/mfa/webauthn` */
 export const passkeyListBodySchema = listResponseSchema(passkeyResponseSchema);
+/** `POST /auth/opaque/login/start` */
+export const opaqueLoginStartBodySchema = detailsResponseSchema(opaqueLoginStartResponseSchema);
+/** `POST /auth/opaque/register/start` and `POST /auth/opaque/upgrade/start` */
+export const opaqueRegisterStartBodySchema = detailsResponseSchema(
+  opaqueRegisterStartResponseSchema
+);
+/** `POST /auth/opaque/password/start` */
+export const opaquePasswordStartBodySchema = detailsResponseSchema(
+  opaquePasswordStartResponseSchema
+);

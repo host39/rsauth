@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
-    MfaService, MicrosoftService, OidcService, PasswordService, RateLimiter, SessionService,
-    VaultService,
+    MfaService, MicrosoftService, OidcService, OpaqueService, PasswordProtocol, PasswordService,
+    RateLimiter, SessionService, VaultService,
 };
 
 use crate::guard::Guard;
@@ -51,6 +51,19 @@ impl AuthState {
             .map(AsRef::as_ref)
             .ok_or(AuthError::MethodDisabled {
                 method: AuthMethod::Password.as_str(),
+            })
+    }
+
+    /// OPAQUE password authentication; `MethodDisabled` while password sign-in is off, and
+    /// `ProtocolDisabled` while it runs the classic protocol only (its routes are not mounted
+    /// then).
+    pub fn opaque(&self) -> AuthResult<&OpaqueService> {
+        self.password()?;
+        self.auth
+            .opaque()
+            .map(AsRef::as_ref)
+            .ok_or(AuthError::ProtocolDisabled {
+                protocol: PasswordProtocol::Classic.as_str(),
             })
     }
 
