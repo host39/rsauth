@@ -218,7 +218,7 @@ impl Slot {
         self.scheme = SCHEME.to_owned();
         let kek = DataKey::new(*self.kek(secret)?);
         let aad = self.aad(kid)?;
-        let (nonce, sealed) = kek.seal(source, key.bytes(), &aad);
+        let (nonce, sealed) = kek.seal(source, key.bytes(), &aad)?;
         self.wrap = format!("{}.{}", encode(&nonce), encode(&sealed));
         Ok(self)
     }

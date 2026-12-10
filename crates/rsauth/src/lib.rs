@@ -253,6 +253,9 @@ pub mod vault {
         RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, encoding, frame, new_id,
         new_prf_salt, unlock,
     };
+
+    #[cfg(feature = "vault-os")]
+    pub use rsauth_vault::OsRandom;
 }
 
 #[cfg(test)]

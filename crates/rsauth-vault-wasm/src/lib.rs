@@ -309,8 +309,9 @@ pub fn encrypt(
     fields: Vec<String>,
     message: &[u8],
 ) -> Result<JsValue, JsValue> {
-    let (nonce, ciphertext) =
-        keys(keys_text)?.encrypt(&mut system, label, &field_bytes(&fields), message);
+    let (nonce, ciphertext) = keys(keys_text)?
+        .encrypt(&mut system, label, &field_bytes(&fields), message)
+        .map_err(thrown)?;
     write(&Sealed {
         nonce: nonce.to_vec(),
         ciphertext,
