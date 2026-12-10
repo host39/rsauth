@@ -1019,7 +1019,7 @@ let body = serde_json::to_string(&request)?;
 let exported = keys.export(); // Keys::import(&text) reads it back
 ```
 
-A passphrase slot uses Argon2id with the library's defaults (64 MiB, 10 passes, one lane, about a second in a laptop browser) and a fresh salt. Encourage at least two slots of different kinds: losing every secret makes the data unreadable for everyone, and RsAuth cannot recover it. Security keys add a slot with the credential's WebAuthn PRF output: `keys.security_key(&mut random, &id, "Blue key", &credential_id, &prf_salt, &output)`, with `prf_salt` from `rsauth::vault::new_prf_salt`.
+A passphrase slot uses Argon2id with the library's defaults (64 MiB, 10 passes, one lane, about a second in a laptop browser) and a fresh salt. Encourage at least two slots of different kinds: losing every secret makes the data unreadable for everyone, and RsAuth cannot recover it. Security keys add a slot with the credential's WebAuthn PRF output, bound to the credential's relying party id: `keys.security_key(&mut random, &id, "Blue key", &prf::Target::new(&credential_id, &prf_salt)?, &output, "example.com")`, with `prf_salt` from `rsauth::vault::new_prf_salt` (see "Security Keys and Passkeys" below).
 
 ### Unlock It
 
@@ -1124,9 +1124,25 @@ In the browser, `@rsauth/vault` builds every option and reads every result:
 
 The package README has the full snippet. Options require user verification (a PIN or biometric): CTAP2 `hmac-secret` gives another output without it, and a lost key alone then opens nothing. The vault credential's user handle is derived from the account id but differs from the second factor's, so it never replaces a sign-in passkey on the device.
 
-**One touch for sign-in and unlock.** With security keys as a second factor (`AUTH_MFA_WEBAUTHN`) and a vault slot on the same credential, with the slot's `rpId` equal to `AUTH_WEBAUTHN_RP_ID`, pass the server's second-step or step-up options through `extendRequestOptions(options, header.slots)` before `navigator.credentials.get`: the assertion signs in, and `openWithSecurityKey` unlocks once the session has read the header. `extendCreationOptions(options, salt)` does the same at the factor's registration, so one ceremony makes both. Always send the server `withoutPrf(credential.toJSON())`: the PRF output is the slot's secret.
+**One touch for sign-in and unlock.** With security keys as a second factor (`AUTH_MFA_WEBAUTHN`) and a vault slot on the same credential, with the slot's `rpId` equal to `AUTH_WEBAUTHN_RP_ID`, the second step (or a step-up) also unlocks. At the second step there is no session, so the slots come from the header the device cached at its last unlock; nothing read from it is trusted. After sign-in, fetch the vault and open the fresh header, which checks the seal and the rollback epoch on what the server serves now:
 
-Native Rust clients use the same policy through `rsauth::vault::prf` (`Setup::options`, `request_options`, `extend_request`, `extend_creation`, `Credential::created` and `asserted`, `strip`, `open`) and `Keys::confirm`, passing the JSON to the platform's WebAuthn API. A client that talks CTAP2 directly must hash the salt as browsers do (`SHA-256("WebAuthn PRF" || 0x00 || salt)`).
+```ts
+// `server`: the `data` of POST /auth/mfa/webauthn/begin; `cached`: this device's last header.
+const { options, count } = extendRequestOptions(server, cached.slots);
+const answer = await navigator.credentials.get({
+  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options),
+});
+const { body, prf } = splitCredential(answer); // `body` carries no PRF result
+await api.post("/auth/mfa/webauthn/finish", { challenge, credential: body });
+if (count > 0) {
+  const fresh = await api.get("/auth/vault"); // with the new session
+  const { keys, slot } = openWithSecurityKey(fresh, prf, seenEpoch); // seal and rollback checked
+}
+```
+
+`extendRequestOptions` removes any `extensions.prf` the server set, whatever `count` is, so a key only evaluates the vault's own salts; `extendCreationOptions(options, salt)` replaces the whole `prf` object at the factor's registration, so one ceremony makes both the factor and a slot's credential (post `splitCredential(made).body`, make the slot from its `prf`). Never post `credential.toJSON()` itself: the PRF output is the slot's secret, and the server answers `400 VALIDATION_ERROR` on `credential.clientExtensionResults.prf` to a body that carries it (`rsauth::check_prf` for applications that read the JSON themselves), so a leak shows in development.
+
+Native Rust clients use the same policy through `rsauth::vault::prf` (`Setup::options`, `request_options`, `extend_request`, `extend_creation`, `split`, `Credential::created` and `asserted`, `open`) and `Keys::confirm` with a fresh assertion, passing the JSON to the platform's WebAuthn API. A client that talks CTAP2 directly must hash the salt as browsers do (`SHA-256("WebAuthn PRF" || 0x00 || salt)`).
 
 ### Legacy Wraps
 
@@ -1241,9 +1257,9 @@ const session = signInBodySchema.parse(
 );
 ```
 
-For a step-up or a change, POST to `authRoutes.webauthnStepUpBegin`, run `navigator.credentials.get` the same way, and send `{ credential }` to `authRoutes.webauthnStepUpFinish` or as the body of the change (for example `DELETE authRoutes.passkey(id)`). Each begin call opens one ceremony for 5 minutes; a newer begin of the same kind replaces it, and a finish without an open ceremony answers `INVALID_CODE`.
+For a step-up or a change, POST to `authRoutes.webauthnStepUpBegin`, run `navigator.credentials.get` the same way, and send `{ credential }` to `authRoutes.webauthnStepUpFinish` or as the body of the change (for example `DELETE authRoutes.passkey(id)`). Each begin call opens one ceremony for 5 minutes; a newer begin of the same kind replaces it, and a finish without an open ceremony answers `INVALID_CODE`. When the options were extended with the vault's PRF inputs ("One touch for sign-in and unlock" above), send `splitCredential(credential).body` instead of `toJSON()`: a credential that carries PRF results answers `VALIDATION_ERROR`.
 
-**Without axum.** Turn on the facade's `contracts` feature: it converts the core's options into the WebAuthn Level 3 JSON the browser expects (`WebAuthnCreationOptions::from(&options)`, `WebAuthnRequestOptions::from(&options)`, with the core's policy: `attestation: "none"`, `residentKey: "preferred"`, the `credProps` extension, `userVerification: "preferred"`), and the browser's JSON back into core types with `Attestation::try_from(&credential)` and `Assertion::try_from(&credential)`. Those run the same shape checks as the axum routes (`type` is `public-key`, `id` equals `rawId`) and decode the base64url fields with their size limits, failing with `VALIDATION_ERROR` on the field. `PasskeyResponse::from(&key)` lists a key.
+**Without axum.** Turn on the facade's `contracts` feature: it converts the core's options into the WebAuthn Level 3 JSON the browser expects (`WebAuthnCreationOptions::from(&options)`, `WebAuthnRequestOptions::from(&options)`, with the core's policy: `attestation: "none"`, `residentKey: "preferred"`, the `credProps` extension, `userVerification: "preferred"`), and the browser's JSON back into core types with `Attestation::try_from(&credential)` and `Assertion::try_from(&credential)`. Those run the same shape checks as the axum routes (`type` is `public-key`, `id` equals `rawId`, no PRF results: `check_credential` and `check_prf`) and decode the base64url fields with their size limits, failing with `VALIDATION_ERROR` on the field. `PasskeyResponse::from(&key)` lists a key.
 
 ```rust,ignore
 use rsauth::contracts::{

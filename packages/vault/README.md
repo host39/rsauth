@@ -105,9 +105,32 @@ const assertion = await navigator.credentials.get({
 const { keys: unlocked, slot: used } = openWithSecurityKey(header, assertion, seenEpoch);
 ```
 
-`readCreated`, `readAsserted`, and `openWithSecurityKey` take the `PublicKeyCredential` itself (they read `getClientExtensionResults()`) or the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator.
+`readCreated`, `readAsserted`, `openWithSecurityKey`, and `splitCredential` take what `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed; `null` throws `NoPrf`) and read the PRF output through `getClientExtensionResults()`; they also take the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator. `securityKeySlot` requires the relying party id: every new slot is bound to it, and slots without one, from clients before ADR-012, stay readable.
 
-With security keys as a second factor (`AUTH_MFA_WEBAUTHN`) and a vault slot on the same credential and relying party id, one touch signs in and unlocks: pass the server's request options through `extendRequestOptions(options, header.slots)` before `navigator.credentials.get`, then `openWithSecurityKey(header, assertion, seenEpoch)` once the session exists. `extendCreationOptions(options, salt)` does the same for the second factor's registration. Send the server `withoutPrf(assertion.toJSON())`: the PRF output is the slot's secret and must never leave the client.
+### One Touch for Sign-In and Unlock
+
+With security keys as a second factor (`AUTH_MFA_WEBAUTHN`) and a vault slot on the same credential and relying party id, one touch signs in and unlocks. At the second step there is no session yet, so the slots come from the header this device cached at its last unlock (`cached`). Nothing read from it is trusted: after sign-in, fetch the vault again and open the fresh header, which checks its seal and rollback epoch.
+
+```ts
+import { extendRequestOptions, openWithSecurityKey, splitCredential } from "@rsauth/vault";
+
+// `server`: the `data` of POST /auth/mfa/webauthn/begin (or a step-up's begin).
+const { options, count } = extendRequestOptions(server, cached.slots);
+const answer = await navigator.credentials.get({
+  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options),
+});
+// `body` has no PRF result, by construction; `prf` stays on the device.
+const { body, prf } = splitCredential(answer);
+await api.post("/auth/mfa/webauthn/finish", { challenge, credential: body }); // signs in
+if (count > 0) {
+  const fresh = await api.get("/auth/vault"); // with the new session
+  // Opens the fresh header, not the cached one: seal and rollback are checked on what the
+  // server serves now. Store `fresh.epoch` after.
+  const { keys, slot } = openWithSecurityKey(fresh, prf, seenEpoch);
+}
+```
+
+`extendRequestOptions` removes any `extensions.prf` the server put in its options, whatever `count` is, so a key only ever evaluates the vault's own salts. `extendCreationOptions(options, salt)` does the same for the second factor's registration (it replaces the whole `prf` object), so one ceremony makes both the factor and a slot's credential: `const { body, prf } = splitCredential(made)`, post `body` to `/auth/mfa/webauthn/register/finish`, and make the slot from `readCreated(prf)` as above (confirmed with a fresh assertion before it is saved). Never post `credential.toJSON()` itself: the PRF output is the slot's secret, and the server answers `VALIDATION_ERROR` to a body that carries it, so a leak shows in development.
 
 ## Secrets in JavaScript
 
