@@ -56,6 +56,7 @@ import type { OpaqueUpgradeStartRequest } from "#generated/OpaqueUpgradeStartReq
 import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 import type { PasskeyResponse } from "#generated/PasskeyResponse";
 import type { PasswordProtocol } from "#generated/PasswordProtocol";
+import type { PasswordResetRequest } from "#generated/PasswordResetRequest";
 import type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 import type { RegisterRequest } from "#generated/RegisterRequest";
 import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -130,6 +131,7 @@ export type { OpaqueUpgradeStartRequest } from "#generated/OpaqueUpgradeStartReq
 export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 export type { PasskeyResponse } from "#generated/PasskeyResponse";
 export type { PasswordProtocol } from "#generated/PasswordProtocol";
+export type { PasswordResetRequest } from "#generated/PasswordResetRequest";
 export type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 export type { RegisterRequest } from "#generated/RegisterRequest";
 export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
@@ -190,6 +192,8 @@ export const authRoutes = {
   logout: "/auth/logout",
   me: "/auth/me",
   password: "/auth/password",
+  passwordForgot: "/auth/password/forgot",
+  passwordReset: "/auth/password/reset",
   sessions: "/auth/sessions",
   session: (id: string) => `/auth/sessions/${encodeURIComponent(id)}`,
   revokeOtherSessions: "/auth/sessions/revoke-others",
@@ -467,6 +471,8 @@ export const setupStatusResponseSchema = z.object({
    * which are `classic`; a value this release does not know reads as missing.
    */
   passwordProtocol: passwordProtocolSchema.optional().catch(undefined),
+  /** Password recovery by email is on (`/auth/password/forgot` and `/reset`). */
+  passwordRecovery: z.boolean(),
 }) satisfies z.ZodType<SetupStatusResponse>;
 
 export const microsoftSetupRequestSchema = z.object({
@@ -520,6 +526,23 @@ export const emailVerifyRequestSchema = z.union([
     token: z.string().min(1).max(128),
   }),
 ]) satisfies z.ZodType<EmailVerifyRequest>;
+
+/**
+ * `POST /auth/password/reset`: the address and code from the recovery mail, or the token from its
+ * link. The answer is an enrollment: register the new password with `/auth/opaque/enroll/*`.
+ */
+export const passwordResetRequestSchema = z.union([
+  z.object({
+    email: emailAddress,
+    code: z.string().min(1).max(32),
+    token: z.undefined().optional(),
+  }),
+  z.object({
+    email: z.undefined().optional(),
+    code: z.undefined().optional(),
+    token: z.string().min(1).max(128),
+  }),
+]) satisfies z.ZodType<PasswordResetRequest>;
 
 /** `POST /auth/email/confirm`: the code mailed to the caller's new address. */
 export const emailConfirmRequestSchema = z.object({
@@ -1128,7 +1151,9 @@ export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
  * `POST /auth/email/setup`, and `POST /auth/email/confirm`
  */
 export const userBodySchema = detailsResponseSchema(userResponseSchema);
-/** `POST /auth/email/start` and `POST /auth/email/change` (`202`) */
+/**
+ * `POST /auth/email/start`, `POST /auth/email/change`, and `POST /auth/password/forgot` (`202`)
+ */
 export const emailStartBodySchema = detailsResponseSchema(emailStartResponseSchema);
 /** `GET /auth/sessions` */
 export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
@@ -1169,5 +1194,8 @@ export const opaquePasswordStartBodySchema = detailsResponseSchema(
 );
 /** `POST /auth/opaque/enroll/start` */
 export const opaqueEnrollStartBodySchema = detailsResponseSchema(opaqueEnrollStartResponseSchema);
-/** `POST /admin/users/invite` (`201`) and `POST /admin/users/{id}/enroll` */
+/**
+ * `POST /admin/users/invite` (`201`), `POST /admin/users/{id}/enroll`, and
+ * `POST /auth/password/reset`
+ */
 export const enrollmentBodySchema = detailsResponseSchema(enrollmentResponseSchema);

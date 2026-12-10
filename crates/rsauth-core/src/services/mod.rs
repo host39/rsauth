@@ -30,7 +30,7 @@ mod vault;
 
 pub use crate::services::admin::AdminService;
 pub use crate::services::auth::AuthService;
-pub use crate::services::email::{Delivery, EmailService};
+pub use crate::services::email::{Delivery, EmailService, RecoveryService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
     Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, NewAccount, OidcProvider, OpaqueChange,

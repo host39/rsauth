@@ -20,6 +20,7 @@ mod microsoft;
 mod oidc;
 mod opaque;
 mod password;
+mod recovery;
 mod sessions;
 mod vault;
 mod webauthn;
@@ -139,8 +140,8 @@ where
     router.with_state(state)
 }
 
-/// The routes of OpenID Connect sign-in, the vault, email sign-in, and two-factor
-/// authentication, each only while it is on: the public ones (rate limited by the caller), the
+/// The routes of OpenID Connect sign-in, the vault, email sign-in, password recovery, and
+/// two-factor authentication, each only while it is on: the public ones (rate limited by the caller), the
 /// signed-in ones, and the enrollment routes of two-factor authentication with their own layers
 /// (signed in or with a challenge, rate limited).
 fn optional_routes(
@@ -169,6 +170,11 @@ fn optional_routes(
         let (start, account) = email_routes();
         public = public.merge(start);
         signed_in = signed_in.merge(account);
+    }
+    if auth.recovery().is_some() {
+        public = public
+            .routes(routes!(recovery::forgot))
+            .routes(routes!(recovery::reset));
     }
     if let Some(mfa) = auth.mfa() {
         public = public.routes(routes!(mfa::verify));

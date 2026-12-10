@@ -746,6 +746,9 @@ fn key_matches(key: &ChallengeKey, challenge: &Challenge) -> bool {
         ChallengeKey::Change(user) => {
             challenge.purpose == Purpose::Change && challenge.user_id == Some(*user)
         }
+        ChallengeKey::Recover(user) => {
+            challenge.purpose == Purpose::Recover && challenge.user_id == Some(*user)
+        }
     }
 }
 
@@ -783,6 +786,7 @@ impl EmailRepository for MemoryStore {
         }
         let key = match challenge.user_id {
             Some(user) if challenge.purpose == Purpose::Change => ChallengeKey::Change(user),
+            Some(user) if challenge.purpose == Purpose::Recover => ChallengeKey::Recover(user),
             _ => ChallengeKey::SignIn(challenge.email.clone()),
         };
         for stored in state.challenges.values_mut() {
@@ -818,15 +822,16 @@ impl EmailRepository for MemoryStore {
         }
     }
 
-    async fn redeem_token(
+    async fn redeem_link(
         &self,
+        purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         let mut state = self.open()?;
         let Some(challenge) = state.challenges.values_mut().find(|challenge| {
-            challenge.purpose == Purpose::SignIn && token_hashes.contains(&challenge.token_hash)
+            challenge.purpose == purpose && token_hashes.contains(&challenge.token_hash)
         }) else {
             return Ok(None);
         };

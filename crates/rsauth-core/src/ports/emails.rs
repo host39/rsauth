@@ -1,10 +1,10 @@
 //! `EmailRepository`: the storage of email sign-in (challenges and verified addresses). Only
-//! `EmailService` uses it, and only while `email` is enabled.
+//! `EmailService` and `RecoveryService` use it, and only while `email` is enabled.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::entities::{Challenge, ChallengeKey, NewUser, User};
+use crate::entities::{Challenge, ChallengeKey, NewUser, Purpose, User};
 use crate::error::AuthResult;
 use crate::values::{Email, TokenHash, UserId};
 
@@ -16,11 +16,11 @@ pub trait EmailRepository: Send + Sync {
     async fn account(&self, email: &Email) -> AuthResult<Option<User>>;
 
     /// Stores `challenge` and marks the open challenges it supersedes (same purpose, and the
-    /// same address for sign-in or the same account for a change) as consumed, in one
-    /// transaction serialized per mailbox (and per account for a change). Stores nothing and
-    /// returns `false` when `limit` challenges were created after `since` for the address's
-    /// mailbox ([`Email::mailbox`], so plus-addressed variants count together), or, for a
-    /// change, `limit` change challenges for the account.
+    /// same address for sign-in or the same account for a change or a recovery) as consumed, in
+    /// one transaction serialized per mailbox (and per account for a challenge of an account).
+    /// Stores nothing and returns `false` when `limit` challenges were created after `since` for
+    /// the address's mailbox ([`Email::mailbox`], so plus-addressed variants count together),
+    /// or, for a challenge of an account, `limit` challenges for the account.
     async fn issue(
         &self,
         challenge: &Challenge,
@@ -40,11 +40,12 @@ pub trait EmailRepository: Send + Sync {
         max_attempts: u32,
     ) -> AuthResult<Option<Challenge>>;
 
-    /// Redeems the open sign-in challenge whose token hash is one of `token_hashes` (the
+    /// Redeems the open challenge of `purpose` whose token hash is one of `token_hashes` (the
     /// token's hashes under each accepted secret): consumes and returns it; `None` when there is
-    /// none.
-    async fn redeem_token(
+    /// none. A challenge of another purpose never matches.
+    async fn redeem_link(
         &self,
+        purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,

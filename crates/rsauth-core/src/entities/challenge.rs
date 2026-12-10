@@ -25,6 +25,9 @@ pub enum Purpose {
     /// Tell the previous address of an account that the account's address changed
     /// (`changed`): a notice without a code or link. Mails only, never a stored challenge.
     Changed,
+    /// Set a new password for an account that forgot it (`recover`): code or link, mailed only
+    /// to the account's verified address.
+    Recover,
 }
 
 impl Purpose {
@@ -33,6 +36,7 @@ impl Purpose {
             Self::SignIn => "sign_in",
             Self::Change => "change",
             Self::Changed => "changed",
+            Self::Recover => "recover",
         }
     }
 }
@@ -43,7 +47,7 @@ impl fmt::Display for Purpose {
     }
 }
 
-/// Reads the purposes a stored challenge can have (`sign_in`, `change`).
+/// Reads the purposes a stored challenge can have (`sign_in`, `change`, `recover`).
 impl FromStr for Purpose {
     type Err = AuthError;
 
@@ -51,21 +55,24 @@ impl FromStr for Purpose {
         match value {
             "sign_in" => Ok(Self::SignIn),
             "change" => Ok(Self::Change),
+            "recover" => Ok(Self::Recover),
             _ => Err(AuthError::validation(
                 "purpose",
-                "Purpose must be sign_in or change.",
+                "Purpose must be sign_in, change, or recover.",
             )),
         }
     }
 }
 
 /// Which open challenge a code is checked against: the newest sign-in challenge of an
-/// address, or the newest address change of an account.
+/// address, the newest address change of an account, or the newest password recovery of an
+/// account.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ChallengeKey {
     SignIn(Email),
     Change(UserId),
+    Recover(UserId),
 }
 
 impl ChallengeKey {
@@ -75,6 +82,7 @@ impl ChallengeKey {
         match self {
             Self::SignIn(email) => format!("sign_in:{}", email.as_str()),
             Self::Change(user) => format!("change:{user}"),
+            Self::Recover(user) => format!("recover:{user}"),
         }
     }
 }
@@ -85,7 +93,7 @@ pub struct Challenge {
     pub id: ChallengeId,
     pub email: Email,
     pub purpose: Purpose,
-    /// The account an address change belongs to; `None` for sign-in.
+    /// The account an address change or a password recovery belongs to; `None` for sign-in.
     pub user_id: Option<UserId>,
     /// HMAC-SHA256 of the code with [`ChallengeKey::salt`], keyed by the server secret.
     pub code_hash: TokenHash,
@@ -250,7 +258,7 @@ mod tests {
 
     #[test]
     fn purposes_round_trip() {
-        for purpose in [Purpose::SignIn, Purpose::Change] {
+        for purpose in [Purpose::SignIn, Purpose::Change, Purpose::Recover] {
             assert_eq!(purpose.as_str().parse::<Purpose>().expect("known"), purpose);
         }
         assert!("other".parse::<Purpose>().is_err());

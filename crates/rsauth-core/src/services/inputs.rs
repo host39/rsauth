@@ -54,6 +54,9 @@ pub struct SetupStatus {
     pub password_protocol: Option<PasswordProtocol>,
     /// Where a client signs in with OpenID Connect, while `oidc` is enabled.
     pub oidc: Option<OidcProvider>,
+    /// Password recovery by email is on (`AUTH_PASSWORD_RECOVERY_URL`), so a sign-in screen
+    /// offers "Forgot password".
+    pub password_recovery: bool,
 }
 
 /// The OpenID Connect provider a client signs in with: what a sign-in screen shows and what the

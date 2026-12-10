@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
     Attempt, AuthError, AuthResult, Challenge, ChallengeKey, Email, EmailRepository, NewUser,
-    TokenHash, User, UserId,
+    Purpose, TokenHash, User, UserId,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -172,6 +172,7 @@ impl EmailRepository for SqlxEmailRepository {
         let (purpose, user, email) = match key {
             ChallengeKey::SignIn(email) => ("sign_in", None, Some(email.as_str())),
             ChallengeKey::Change(user) => ("change", Some(user.as_uuid()), None),
+            ChallengeKey::Recover(user) => ("recover", Some(user.as_uuid()), None),
             _ => return Ok(None),
         };
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
@@ -224,8 +225,9 @@ impl EmailRepository for SqlxEmailRepository {
         Ok(redeemed)
     }
 
-    async fn redeem_token(
+    async fn redeem_link(
         &self,
+        purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
         max_attempts: u32,
@@ -238,13 +240,14 @@ impl EmailRepository for SqlxEmailRepository {
         // the others find it consumed. Token hashes are unique, so at most one row matches.
         let row: Option<ChallengeRow> = sqlx::query_as(concat!(
             "UPDATE auth.email_challenges SET consumed_at = $2 ",
-            "WHERE token_hash = ANY($1) AND purpose = 'sign_in' AND consumed_at IS NULL ",
+            "WHERE token_hash = ANY($1) AND purpose = $4 AND consumed_at IS NULL ",
             "AND expires_at > $2 AND attempts < $3 RETURNING ",
             challenge_columns!()
         ))
         .bind(hashes)
         .bind(at)
         .bind(i32::try_from(max_attempts).unwrap_or(i32::MAX))
+        .bind(purpose.as_str())
         .fetch_optional(&self.pool)
         .await
         .map_err(internal("rsauth.email-challenges.redeem.failed"))?;

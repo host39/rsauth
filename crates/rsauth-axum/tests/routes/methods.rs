@@ -109,7 +109,12 @@ async fn microsoft_only_mounts_no_password_route() {
     let reply = app.send(get("/auth/setup")).await;
     assert_eq!(
         reply.body["data"],
-        json!({ "needsSetup": false, "registrationOpen": false, "methods": ["microsoft"] })
+        json!({
+            "needsSetup": false,
+            "registrationOpen": false,
+            "methods": ["microsoft"],
+            "passwordRecovery": false,
+        })
     );
 }
 

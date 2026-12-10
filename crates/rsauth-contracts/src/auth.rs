@@ -89,6 +89,9 @@ pub struct SetupStatusResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub password_protocol: Option<PasswordProtocol>,
+    /// Password recovery by email is on (`POST /auth/password/forgot` and
+    /// `POST /auth/password/reset`), so a sign-in screen offers "Forgot password".
+    pub password_recovery: bool,
 }
 
 /// The OpenID Connect provider of a server (`GET /auth/setup`): what the sign-in screen shows,
@@ -402,6 +405,7 @@ mod tests {
             methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
             oidc: None,
             password_protocol: None,
+            password_recovery: false,
         };
         assert_eq!(
             serde_json::to_value(&status).expect("serializes"),
@@ -409,23 +413,26 @@ mod tests {
                 "needsSetup": false,
                 "registrationOpen": false,
                 "methods": ["microsoft", "password"],
+                "passwordRecovery": false,
             })
         );
-        let older: SetupStatusResponse =
-            serde_json::from_str(r#"{"needsSetup":true,"registrationOpen":false}"#).expect("reads");
+        let older: SetupStatusResponse = serde_json::from_str(
+            r#"{"needsSetup":true,"registrationOpen":false,"passwordRecovery":false}"#,
+        )
+        .expect("reads");
         assert!(older.methods.is_empty());
         let newer: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"methods":["passkey","microsoft"]}"#,
+            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"methods":["passkey","microsoft"]}"#,
         )
         .expect("reads");
         assert_eq!(newer.methods, [SignInMethod::Microsoft]);
         let protocol: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"passwordProtocol":"opaque"}"#,
+            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"passwordProtocol":"opaque"}"#,
         )
         .expect("reads");
         assert_eq!(protocol.password_protocol, Some(PasswordProtocol::Opaque));
         let unknown: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"passwordProtocol":"quantum"}"#,
+            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"passwordProtocol":"quantum"}"#,
         )
         .expect("reads");
         assert_eq!(unknown.password_protocol, None);
@@ -443,6 +450,7 @@ mod tests {
                 client_id: "my-app".to_owned(),
             }),
             password_protocol: Some(PasswordProtocol::Both),
+            password_recovery: true,
         };
         assert_eq!(
             serde_json::to_value(&oidc).expect("serializes")["passwordProtocol"],

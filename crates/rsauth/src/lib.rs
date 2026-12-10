@@ -99,8 +99,9 @@
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
 //!
 //! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
-//! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
-//! ([`RsAuthBuilder::mailer`]); RsAuth sends no mail itself.
+//! `oidc`, and `email`). Email sign-in and password recovery mail through a [`Mailer`]
+//! ([`RsAuthBuilder::mailer`]): the application's own, or the built-in SMTP mailer of the `smtp`
+//! feature (`smtp::SmtpMailer`).
 //! A method that is not enabled gets no service, no routes, and no token checks: its code never
 //! runs.
 //!
@@ -115,8 +116,8 @@ pub use rsauth_core::{
     EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
     MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
     OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
-    Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
-    SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+    Purpose, RateLimiter, RecoveryService, Registration, Role, Session, SessionId, SessionService,
+    SessionToken, SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
@@ -262,6 +263,13 @@ pub mod microsoft {
 #[cfg(feature = "oidc")]
 pub mod oidc {
     pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
+}
+
+/// The built-in SMTP mailer (ADR-013): [`smtp::SmtpConfig`] reads the `AUTH_SMTP_*` variables,
+/// and [`smtp::SmtpMailer`] implements [`Mailer`] for [`RsAuthBuilder::mailer`].
+#[cfg(feature = "smtp")]
+pub mod smtp {
+    pub use rsauth_smtp::{SmtpBuilder, SmtpConfig, SmtpMailer};
 }
 
 /// The WebAuthn verifier of security keys and passkeys (ADR-009), for custom ports. The builder

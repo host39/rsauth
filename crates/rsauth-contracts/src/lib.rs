@@ -32,7 +32,7 @@ pub use crate::auth::{
 };
 pub use crate::email::{
     EmailConfirmRequest, EmailSetupRequest, EmailStartRequest, EmailStartResponse,
-    EmailVerifyRequest,
+    EmailVerifyRequest, PasswordResetRequest,
 };
 pub use crate::envelopes::{DetailsResponse, ListResponse};
 pub use crate::error::ErrorResponse;

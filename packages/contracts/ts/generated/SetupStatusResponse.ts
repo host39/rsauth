@@ -30,4 +30,9 @@ oidc?: OidcProviderResponse,
  * `opaque` (`/auth/opaque/*`), or `both`. Missing from older servers (which are classic)
  * and while password sign-in is off; a value this release does not know reads as missing.
  */
-passwordProtocol?: PasswordProtocol, };
+passwordProtocol?: PasswordProtocol, 
+/**
+ * Password recovery by email is on (`POST /auth/password/forgot` and
+ * `POST /auth/password/reset`), so a sign-in screen offers "Forgot password".
+ */
+passwordRecovery: boolean, };

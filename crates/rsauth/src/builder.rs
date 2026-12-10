@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
     MicrosoftService, OidcService, OpaqueService, PasswordService, Ports, RateLimiter,
-    SessionService, VaultService,
+    RecoveryService, SessionService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -129,6 +129,12 @@ impl RsAuth {
     /// address), while `email` is enabled.
     pub fn email(&self) -> Option<&Arc<EmailService>> {
         self.auth.email()
+    }
+
+    /// Password recovery by email (ADR-013), while `password` and `email` are enabled and
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set.
+    pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
+        self.auth.recovery()
     }
 
     /// The end-to-end encryption vault (ADR-007), while `AUTH_VAULT` is on.
@@ -263,9 +269,9 @@ impl RsAuthBuilder {
         self
     }
 
-    /// How email sign-in sends its mail: the application's [`Mailer`] (SMTP, a mail provider's
-    /// API, a queue). Required while `email` is enabled; unused otherwise. RsAuth never sends
-    /// mail itself.
+    /// How email sign-in and password recovery send their mail: the built-in SMTP mailer
+    /// (`crate::smtp::SmtpMailer`, feature `smtp`) or the application's own [`Mailer`] (a mail
+    /// provider's API, a queue). Required while `email` is enabled; unused otherwise.
     #[must_use]
     pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
         self.mailer = Some(mailer);

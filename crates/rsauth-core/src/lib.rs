@@ -58,8 +58,8 @@ pub use crate::services::{
     AdminService, AuthService, Delivery, EmailService, Enrollment, Invitee, KdfInput, LoginGuard,
     MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault,
     OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, PasswordService,
-    RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn, SignedIn, Slot,
-    SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
+    RateLimiter, RecoveryService, Registration, Rotation, SessionService, SetupStatus, SignIn,
+    SignedIn, Slot, SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,
