@@ -75,18 +75,18 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 
 | Crate | Must not depend on |
 | --- | --- |
-| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, `chacha20poly1305`, `hmac`, `ring`, `rustls`, `sha1`, `sha2`, any other rsauth crate |
+| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, `aws-lc-rs`, `chacha20poly1305`, `hmac`, `ring`, `rustls`, `sha1`, `sha2`, any other rsauth crate |
 | `rsauth-crypto` | `axum`, `sqlx`, `rsauth-postgres`, `rsauth-axum` |
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
 | `rsauth-oidc` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
 | `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft`, `rsauth-oidc` |
 | `rsauth-webauthn` | `axum`, `http`, `hyper`, `rustls`, `sqlx`, `tokio`, `utoipa`, every rsauth crate but `rsauth-core` (pure checks on bytes) |
-| `rsauth-vault` | every other rsauth crate, `axum`, `http`, `hyper`, `reqwest`, `ring`, `rustls`, `sqlx`, `tokio`, `utoipa` (the pure client of the vault; it builds for `wasm32-unknown-unknown`) |
+| `rsauth-vault` | every other rsauth crate, `aws-lc-rs`, `axum`, `http`, `hyper`, `reqwest`, `ring`, `rustls`, `sqlx`, `tokio`, `utoipa` (the pure client of the vault; it builds for `wasm32-unknown-unknown`) |
 | `rsauth-contracts` | `sqlx`, `axum`, `rsauth-postgres` |
 | `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc` (it talks to core services only) |
 | every library crate but `rsauth-microsoft` and `rsauth-oidc` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
 
-Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper, hyper-util, hyper-rustls, and rustls on ring (all already in the tree through axum and sqlx).
+Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper, hyper-util, hyper-rustls, and rustls on its aws-lc-rs provider with hybrid post-quantum key exchange ([ADR-010](../adr/010-post-quantum-tls.md)). Token signatures stay on ring.
 
 ## Domain Model (`rsauth-core`)
 
@@ -818,6 +818,7 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 - Logs use dotted keys (`rsauth.login.failed`, `rsauth.setup.token-issued`) and never include passwords, tokens, or hashes.
 - No `unsafe`; Clippy denies `print_*` and `dbg!`.
 - Microsoft sign-in: RS256 only with keys from the tenant's key set (2048 to 8192-bit), fetched only from the configured cloud's sign-in host over TLS (platform roots, `HTTPS_PROXY` honoured, no redirects, at most 256 KiB); every claim check in [Sign-In Methods](#sign-in-methods); accounts selected by tenant and object id only; tokens never logged.
+- Outbound TLS (the Microsoft and OpenID Connect fetches): rustls on its aws-lc-rs provider with `prefer-post-quantum`, so the client offers the hybrid group `X25519MLKEM768` first (its key share in the first hello) and falls back to `X25519`, `P-256`, or `P-384` for servers without it; a recorded session cannot be decrypted later by a quantum computer when the server supports the hybrid group. The provider goes into each client configuration explicitly and is never installed process-wide. Inbound TLS is the reverse proxy's job; the integration guide asks for `X25519MLKEM768` there too. Token and authenticator signatures (RSA, ECDSA, Ed25519 on ring) are checked live, so they cannot be harvested for later; post-quantum signature algorithms follow once providers and authenticators ship them ([ADR-010](../adr/010-post-quantum-tls.md)).
 - OpenID Connect sign-in: the algorithm allow list never holds `none` or an HMAC algorithm; keys fetched from the issuer's origin only (or the pinned `AUTH_OIDC_KEYS_URL`) after an exact issuer match in the discovery document, with the Microsoft fetch limits; ID tokens are accepted once across every instance (recorded by hash in `auth.oidc_exchanges` for `max_age` plus twice the clock skew, atomically before the session is created), within ten minutes of `iat`, and only with the nonce the client sent; accounts selected by issuer and subject only; tokens and nonces never logged.
 - Email sign-in: codes of 40 bits and link tokens of 256 bits, stored as HMAC-SHA256 hashes keyed by a server secret that is not in the database (so a database copy alone does not reveal codes) and compared in constant time; five wrong codes, one redemption, and 15 minutes per challenge; per-mailbox, per-account (address changes), and per-IP sending limits; address changes only within a recent sign-in; the same answer and timing for every address at `start` and the same error for every failed redemption; links redeemed only by `POST`; codes, tokens, links, and full addresses never logged. Whoever controls a mailbox controls the accounts verified with it.
 - A disabled sign-in method's code never runs: no service, no routes, no token parsing, and its sessions do not verify.
