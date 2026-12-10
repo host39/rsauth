@@ -241,7 +241,7 @@ impl VaultRepository for SqlxVaultRepository {
         // and the later one sees the moved epoch.
         let updated = sqlx::query(
             "UPDATE auth.vaults SET kid = $3, epoch = $4, verifier = $5, seal = $6, \
-             updated_at = $7 WHERE user_id = $1 AND epoch = $2",
+             updated_at = $7 WHERE user_id = $1 AND epoch = $2 AND created_at = $8",
         )
         .bind(vault.user_id.as_uuid())
         .bind(epoch)
@@ -250,6 +250,7 @@ impl VaultRepository for SqlxVaultRepository {
         .bind(vault.verifier.as_str())
         .bind(vault.seal.as_str())
         .bind(vault.updated_at)
+        .bind(vault.created_at)
         .execute(&mut *tx)
         .await
         .map_err(internal(key))?
@@ -267,14 +268,22 @@ impl VaultRepository for SqlxVaultRepository {
         Ok(true)
     }
 
-    async fn delete(&self, user: UserId, epoch: i64) -> AuthResult<bool> {
-        let deleted = sqlx::query("DELETE FROM auth.vaults WHERE user_id = $1 AND epoch = $2")
-            .bind(user.as_uuid())
-            .bind(epoch)
-            .execute(&self.pool)
-            .await
-            .map_err(internal("rsauth.vaults.delete.failed"))?
-            .rows_affected();
+    async fn delete(
+        &self,
+        user: UserId,
+        epoch: i64,
+        created_at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
+        let deleted = sqlx::query(
+            "DELETE FROM auth.vaults WHERE user_id = $1 AND epoch = $2 AND created_at = $3",
+        )
+        .bind(user.as_uuid())
+        .bind(epoch)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(internal("rsauth.vaults.delete.failed"))?
+        .rows_affected();
         Ok(deleted > 0)
     }
 

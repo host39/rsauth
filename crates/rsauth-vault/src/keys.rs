@@ -308,6 +308,16 @@ impl Keys {
         Ok(())
     }
 
+    /// [`Keys::current`] with `Some(seen)`, [`Keys::check`] with `None`. Every operation that
+    /// reads a header takes `seen`, so skipping the rollback check is a choice the caller makes
+    /// in writing (`None`: the first time an account's vault is read on this device).
+    pub fn verify(&self, header: &Header, seen: Option<i64>) -> Result<(), VaultError> {
+        match seen {
+            Some(seen) => self.current(header, seen),
+            None => self.check(header),
+        }
+    }
+
     /// The request that creates a vault with `slots` (at least one). Labels are trimmed as the
     /// server requires.
     pub fn create(&self, slots: Vec<Slot>) -> Result<NewVault, VaultError> {
@@ -322,20 +332,22 @@ impl Keys {
         })
     }
 
-    /// Starts a change of `header`'s slots. [`Changes::finish`] checks the header first.
-    pub fn change(&self, header: &Header) -> Changes<'_> {
+    /// Starts a change of `header`'s slots. [`Changes::finish`] checks the header first
+    /// ([`Keys::verify`] with `seen`).
+    pub fn change(&self, header: &Header, seen: Option<i64>) -> Changes<'_> {
         Changes {
             keys: self,
             header: header.clone(),
+            seen,
             add: Vec::new(),
             replace: Vec::new(),
             remove: Vec::new(),
         }
     }
 
-    /// The request that deletes the vault (after checking `header`).
-    pub fn disable(&self, header: &Header) -> Result<Disable, VaultError> {
-        self.check(header)?;
+    /// The request that deletes the vault (after [`Keys::verify`] of `header` with `seen`).
+    pub fn disable(&self, header: &Header, seen: Option<i64>) -> Result<Disable, VaultError> {
+        self.verify(header, seen)?;
         Ok(Disable {
             epoch: header.epoch,
             proof: self.proof(),
@@ -348,8 +360,9 @@ impl Keys {
         old: &Keys,
         header: &Header,
         slots: Vec<Slot>,
+        seen: Option<i64>,
     ) -> Result<Rotation, VaultError> {
-        old.check(header)?;
+        old.verify(header, seen)?;
         let slots = check_set(slots)?;
         if self.kid == old.kid {
             return Err(VaultError::invalid("a new key needs a new key id"));
@@ -458,6 +471,7 @@ fn check_set(slots: Vec<Slot>) -> Result<Vec<Slot>, VaultError> {
 pub struct Changes<'a> {
     keys: &'a Keys,
     header: Header,
+    seen: Option<i64>,
     add: Vec<Slot>,
     replace: Vec<Slot>,
     remove: Vec<String>,
@@ -486,7 +500,7 @@ impl Changes<'_> {
     /// will store when it accepts it. Applies the server's rules: each slot id at most once,
     /// removals, then replacements (same kind), then additions, and the limits of a slot set.
     pub fn finish(self) -> Result<(Change, Header), VaultError> {
-        self.keys.check(&self.header)?;
+        self.keys.verify(&self.header, self.seen)?;
         if self.add.is_empty() && self.replace.is_empty() && self.remove.is_empty() {
             return Err(VaultError::invalid("the change is empty"));
         }
@@ -565,12 +579,13 @@ impl Changes<'_> {
 }
 
 /// Opens `header` with the secret of slot `id`: unwraps the data key (a `rsauth/v1` slot, or a
-/// registered [`Legacy`] scheme), then checks the header with it ([`Keys::check`]), so a vault
-/// the server changed never unlocks.
+/// registered [`Legacy`] scheme), then checks the header with it ([`Keys::verify`] with
+/// `seen`), so a vault the server changed, or rolled back below `seen`, never unlocks.
 pub fn unlock(
     header: &Header,
     id: &str,
     secret: &Secret<'_>,
+    seen: Option<i64>,
     legacy: &[&dyn Legacy],
 ) -> Result<Keys, VaultError> {
     let kid = Kid::parse(&header.kid)?;
@@ -589,7 +604,7 @@ pub fn unlock(
             .open(&kid, slot, secret)?
     };
     let keys = Keys::new(key, kid);
-    keys.check(header)?;
+    keys.verify(header, seen)?;
     Ok(keys)
 }
 

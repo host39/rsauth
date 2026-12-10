@@ -52,14 +52,14 @@ impl AdminService {
     /// factor whose role requires one enrolls first (`MfaEnrollmentRequired`); unlike writes, an
     /// `aal2` session of any age passes.
     pub async fn list(&self, actor: &Principal, page: Page) -> AuthResult<(Vec<User>, u64)> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.assure(actor).await?;
         self.users.list(page).await
     }
 
     /// One account; the administrator's session is checked as for [`AdminService::list`].
     pub async fn get(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.assure(actor).await?;
         self.fetch(id).await
     }
@@ -67,7 +67,7 @@ impl AdminService {
     /// Creates an account with a temporary password and any role. `MethodDisabled` while
     /// password sign-in is off.
     pub async fn create(&self, actor: &Principal, account: NewAccount) -> AuthResult<User> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.check(actor).await?;
         let hasher = self.hasher()?;
         let now = self.clock.now();
@@ -109,7 +109,7 @@ impl AdminService {
         id: UserId,
         changes: UserChanges,
     ) -> AuthResult<User> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.check(actor).await?;
         if changes.is_empty() {
             return self.fetch(id).await;
@@ -171,7 +171,7 @@ impl AdminService {
     /// Clears the account's lockout so the user can sign in again at once. `MethodDisabled`
     /// while password sign-in (whose brute-force protection locks accounts) is off.
     pub async fn unlock(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.check(actor).await?;
         self.hasher()?;
         self.fetch(id).await?;
@@ -183,7 +183,7 @@ impl AdminService {
     /// Approves a pending account, so it can use the application. An account that is not
     /// pending is returned unchanged.
     pub async fn approve(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.check(actor).await?;
         let user = self.fetch(id).await?;
         if !user.is_pending() {
@@ -201,7 +201,7 @@ impl AdminService {
     /// Deletes the account with its credential and sessions. Refuses to delete the last enabled
     /// administrator (`LastAdministrator`).
     pub async fn delete(&self, actor: &Principal, id: UserId) -> AuthResult<()> {
-        actor.require(Role::Administrator)?;
+        administrator(actor)?;
         self.step.check(actor).await?;
         if !self.users.delete(id).await? {
             return Err(AuthError::not_found("User"));
@@ -227,3 +227,13 @@ impl AdminService {
 
 #[cfg(test)]
 mod tests;
+
+/// Refuses callers below administrator (`Forbidden`) and pending accounts whatever their role
+/// (`AccountPending`): code that identifies callers with `AuthService::identify`, which admits
+/// pending accounts, must not reach the administration through them.
+fn administrator(actor: &Principal) -> AuthResult<()> {
+    if actor.pending {
+        return Err(AuthError::AccountPending);
+    }
+    actor.require(Role::Administrator)
+}

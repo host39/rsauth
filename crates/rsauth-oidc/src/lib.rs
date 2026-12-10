@@ -7,9 +7,9 @@
 //!   `rsauth_core::OidcConfig`. The `nonce` claim is handed to the core service, which compares
 //!   it with the client's.
 //! - The provider's metadata (`/.well-known/openid-configuration`) and key set are fetched by
-//!   [`HttpsDocuments`] (hyper and rustls on ring, honouring `HTTPS_PROXY`), only from the
-//!   issuer's origin (or the pinned key set URL); [`DocumentSource`] lets an application fetch
-//!   them another way.
+//!   [`HttpsDocuments`] (hyper and rustls on aws-lc-rs, hybrid post-quantum key exchange
+//!   `X25519MLKEM768` first, honouring `HTTPS_PROXY`), only from the issuer's origin (or the
+//!   pinned key set URL); [`DocumentSource`] lets an application fetch them another way.
 //!
 //! The `rsauth` facade builds this verifier only while `oidc` is in `AUTH_METHODS`. This crate
 //! must not depend on database, HTTP framework, or other adapter crates (`make boundaries`).

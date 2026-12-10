@@ -94,6 +94,7 @@ fn every_slot_unlocks_and_checks_the_seal() {
         &vault.header,
         PASSPHRASE_ID,
         &Secret::Passphrase(PASSPHRASE),
+        None,
         &[],
     )
     .expect("passphrase");
@@ -102,6 +103,7 @@ fn every_slot_unlocks_and_checks_the_seal() {
         &vault.header,
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
+        None,
         &[],
     )
     .expect("recovery key");
@@ -142,6 +144,7 @@ fn wrong_secrets_fail() {
         &vault.header,
         PASSPHRASE_ID,
         &Secret::Passphrase("not the passphrase"),
+        None,
         &[],
     )
     .expect_err("wrong");
@@ -151,6 +154,7 @@ fn wrong_secrets_fail() {
         &vault.header,
         RECOVERY_ID,
         &Secret::RecoveryKey(&other),
+        None,
         &[],
     )
     .expect_err("wrong");
@@ -159,12 +163,19 @@ fn wrong_secrets_fail() {
         &vault.header,
         RECOVERY_ID,
         &Secret::Passphrase(PASSPHRASE),
+        None,
         &[],
     )
     .expect_err("kind");
     assert_eq!(error, VaultError::WrongSecret);
-    let error =
-        unlock(&vault.header, KEY_ID, &Secret::Passphrase(PASSPHRASE), &[]).expect_err("missing");
+    let error = unlock(
+        &vault.header,
+        KEY_ID,
+        &Secret::Passphrase(PASSPHRASE),
+        None,
+        &[],
+    )
+    .expect_err("missing");
     assert_eq!(error, VaultError::MissingSlot);
 }
 
@@ -242,6 +253,7 @@ fn the_seal_catches_a_changed_header() {
         &relabeled,
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
+        None,
         &[],
     )
     .expect_err("changed");
@@ -290,7 +302,7 @@ fn changes_seal_the_next_epoch() {
         .expect("security key slot");
     let (change, next) = vault
         .keys
-        .change(&vault.header)
+        .change(&vault.header, None)
         .remove(RECOVERY_ID)
         .insert(key)
         .finish()
@@ -302,13 +314,14 @@ fn changes_seal_the_next_epoch() {
         .keys
         .check(&next)
         .expect("the server's next header checks");
-    let opened = unlock(&next, KEY_ID, &Secret::SecurityKey(&[3; 32]), &[]).expect("key");
+    let opened = unlock(&next, KEY_ID, &Secret::SecurityKey(&[3; 32]), None, &[]).expect("key");
     assert_eq!(opened.key(), vault.keys.key());
-    let error = unlock(&next, KEY_ID, &Secret::SecurityKey(&[4; 32]), &[]).expect_err("other");
+    let error =
+        unlock(&next, KEY_ID, &Secret::SecurityKey(&[4; 32]), None, &[]).expect_err("other");
     assert_eq!(error, VaultError::WrongSecret);
     let error = vault
         .keys
-        .change(&next)
+        .change(&next, None)
         .remove(PASSPHRASE_ID)
         .remove(KEY_ID)
         .finish()
@@ -317,29 +330,29 @@ fn changes_seal_the_next_epoch() {
     // The server's other rules, so a client never sends a change the server refuses.
     let again = next.slots[1].clone();
     for (name, changes) in [
-        ("empty", vault.keys.change(&next)),
+        ("empty", vault.keys.change(&next, None)),
         (
             "same id twice",
             vault
                 .keys
-                .change(&next)
+                .change(&next, None)
                 .remove(KEY_ID)
                 .insert(again.clone()),
         ),
         ("second passphrase", {
             let mut second = next.slots[0].clone();
             second.id = RECOVERY_ID.to_owned();
-            vault.keys.change(&next).insert(second)
+            vault.keys.change(&next, None).insert(second)
         }),
         ("same credential", {
             let mut copy = again.clone();
             copy.id = RECOVERY_ID.to_owned();
-            vault.keys.change(&next).insert(copy)
+            vault.keys.change(&next, None).insert(copy)
         }),
         ("other kind", {
             let mut changed = again.clone();
             changed.kind = SlotKind::RecoveryKey;
-            vault.keys.change(&next).replace(changed)
+            vault.keys.change(&next, None).replace(changed)
         }),
     ] {
         assert!(changes.finish().is_err(), "{name}");
@@ -349,7 +362,7 @@ fn changes_seal_the_next_epoch() {
     altered.slots.remove(0);
     let error = vault
         .keys
-        .change(&altered)
+        .change(&altered, None)
         .remove(KEY_ID)
         .finish()
         .expect_err("altered");
@@ -359,7 +372,7 @@ fn changes_seal_the_next_epoch() {
     relabeled.label = "  Red key  ".to_owned();
     let (_, after) = vault
         .keys
-        .change(&next)
+        .change(&next, None)
         .replace(relabeled)
         .finish()
         .expect("relabel");
@@ -383,7 +396,7 @@ fn rotation_moves_to_a_new_key() {
         .recovery(&mut random, RECOVERY_ID, "", &vault.recovery)
         .expect("slot");
     let rotation = fresh
-        .rotate(&vault.keys, &vault.header, vec![slot.clone()])
+        .rotate(&vault.keys, &vault.header, vec![slot.clone()], Some(1))
         .expect("rotation");
     assert_eq!(
         rotation.proof,
@@ -401,6 +414,7 @@ fn rotation_moves_to_a_new_key() {
         &header,
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
+        None,
         &[],
     )
     .expect("new");
@@ -408,7 +422,7 @@ fn rotation_moves_to_a_new_key() {
     assert!(
         vault
             .keys
-            .rotate(&vault.keys, &vault.header, vec![slot])
+            .rotate(&vault.keys, &vault.header, vec![slot], None)
             .is_err(),
         "same key id"
     );
@@ -462,8 +476,14 @@ fn legacy_schemes_open_through_their_handler() {
         credential_id: None,
     };
     let header = keys.create(vec![slot]).expect("request").header();
-    let error = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), &[])
-        .expect_err("unregistered");
+    let error = unlock(
+        &header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&recovery),
+        None,
+        &[],
+    )
+    .expect_err("unregistered");
     assert_eq!(
         error,
         VaultError::UnknownScheme("my-app/keyring/v1".to_owned())
@@ -472,6 +492,7 @@ fn legacy_schemes_open_through_their_handler() {
         &header,
         RECOVERY_ID,
         &Secret::RecoveryKey(&recovery),
+        None,
         &[&Older],
     )
     .expect("registered");
@@ -622,6 +643,150 @@ fn matches_the_test_vectors() {
     let header: Header = serde_json::from_value(expected["header"].clone()).expect("header");
     let recovery =
         RecoveryKey::parse(expected["recoveryKey"].as_str().expect("text")).expect("key");
-    let opened = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), &[]).expect("open");
+    let opened = unlock(
+        &header,
+        RECOVERY_ID,
+        &Secret::RecoveryKey(&recovery),
+        None,
+        &[],
+    )
+    .expect("open");
     assert_eq!(encode(opened.key().bytes()), expected["dataKey"]);
+}
+
+/// Every leaf of the header as the server sends it (key id, epoch, verifier, seal, and each
+/// slot's fields), changed one at a time: the header no longer passes the seal, or does not
+/// even read. Nothing the server stores can be changed unnoticed.
+#[test]
+fn the_seal_catches_a_change_to_any_field() {
+    fn leaves(value: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    path.push(key.clone());
+                    leaves(item, path, out);
+                    path.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    path.push(index.to_string());
+                    leaves(item, path, out);
+                    path.pop();
+                }
+            }
+            _ => out.push(path.clone()),
+        }
+    }
+    fn changed(value: &Value) -> Vec<Value> {
+        match value {
+            Value::String(text) => {
+                let mut flipped: Vec<char> = text.chars().collect();
+                let mut variants = vec![json!(format!("{text}A")), json!(format!(" {text}"))];
+                if let Some(first) = flipped.first_mut() {
+                    *first = if *first == 'A' { 'B' } else { 'A' };
+                    variants.push(json!(flipped.into_iter().collect::<String>()));
+                }
+                variants
+            }
+            Value::Number(number) => {
+                let number = number.as_i64().expect("integer");
+                vec![json!(number + 1), json!(number - 1)]
+            }
+            Value::Bool(flag) => vec![json!(!flag)],
+            Value::Null => vec![json!("x")],
+            _ => Vec::new(),
+        }
+    }
+    let vault = vault();
+    let original = serde_json::to_value(&vault.header).expect("json");
+    let mut paths = Vec::new();
+    leaves(&original, &mut Vec::new(), &mut paths);
+    assert!(paths.len() > 12, "{paths:?}");
+    let mut checked = 0;
+    for path in paths {
+        let pointer = format!("/{}", path.join("/"));
+        for variant in changed(original.pointer(&pointer).expect("leaf")) {
+            let mut edited = original.clone();
+            *edited.pointer_mut(&pointer).expect("leaf") = variant.clone();
+            let Ok(header) = serde_json::from_value::<Header>(edited) else {
+                continue;
+            };
+            if header == vault.header {
+                // A spelling the client reads the same way (for example padding).
+                continue;
+            }
+            checked += 1;
+            assert!(
+                vault.keys.check(&header).is_err(),
+                "{pointer} = {variant} passed the seal"
+            );
+        }
+    }
+    assert!(checked > 20, "only {checked} edits read as headers");
+}
+
+/// Every single-character typo of a recovery key, at every position, with every symbol: none
+/// reads as another key. The 2-byte checksum lets about 1 in 65,536 random strings through, so
+/// this pins that no single typo of this key is one of them; most come back `RecoveryTypo`.
+#[test]
+fn single_typos_never_read_as_another_key() {
+    let key = RecoveryKey::generate(&mut stream(11));
+    let text = key.format();
+    let symbols = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut typos = 0;
+    for (position, original) in text.char_indices() {
+        if original == '-' {
+            continue;
+        }
+        for symbol in symbols.chars().filter(|symbol| *symbol != original) {
+            let mut typo = text.clone();
+            typo.replace_range(position..position + 1, &symbol.to_string());
+            match RecoveryKey::parse(&typo) {
+                Ok(read) => assert_eq!(read, key, "{typo} read as another key"),
+                Err(error) => {
+                    assert_eq!(error, VaultError::RecoveryTypo);
+                    typos += 1;
+                }
+            }
+        }
+    }
+    assert!(typos > 1500, "{typos}");
+}
+
+/// Every operation that reads a header takes the highest epoch the caller stored: unlocking,
+/// changing, rotating, and disabling a header older than it fails with `Rollback`, and `None`
+/// is the written choice to skip the check.
+#[test]
+fn every_operation_refuses_a_rolled_back_header() {
+    let vault = vault();
+    let secret = Secret::RecoveryKey(&vault.recovery);
+    assert_eq!(
+        unlock(&vault.header, RECOVERY_ID, &secret, Some(2), &[]).err(),
+        Some(VaultError::Rollback)
+    );
+    unlock(&vault.header, RECOVERY_ID, &secret, Some(1), &[]).expect("current");
+    unlock(&vault.header, RECOVERY_ID, &secret, None, &[]).expect("first read");
+    let changed = vault
+        .keys
+        .change(&vault.header, Some(2))
+        .remove(RECOVERY_ID)
+        .finish();
+    assert_eq!(changed.err(), Some(VaultError::Rollback));
+    assert_eq!(
+        vault.keys.disable(&vault.header, Some(2)).err(),
+        Some(VaultError::Rollback)
+    );
+    vault.keys.disable(&vault.header, Some(1)).expect("current");
+    let mut random = stream(70);
+    let fresh = Keys::generate(&mut random);
+    let slot = fresh
+        .recovery(&mut random, RECOVERY_ID, "", &vault.recovery)
+        .expect("slot");
+    assert_eq!(
+        fresh
+            .rotate(&vault.keys, &vault.header, vec![slot], Some(5))
+            .err(),
+        Some(VaultError::Rollback)
+    );
 }

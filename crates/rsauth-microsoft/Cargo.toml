@@ -13,15 +13,17 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 # The HTTPS client that fetches the tenant's signing keys: hyper (which axum already brings) with
-# rustls on ring. The only outbound requests in the library, and only to Microsoft's sign-in host.
+# rustls on aws-lc-rs, hybrid post-quantum key exchange (X25519MLKEM768) first. The client gets an
+# explicit provider, so hyper-rustls needs no provider feature. The only outbound requests in the
+# library, and only to Microsoft's sign-in host.
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
-hyper-rustls = { workspace = true, features = ["http1", "ring", "tls12"] }
+hyper-rustls = { workspace = true, features = ["http1", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 # RSA PKCS#1 v1.5 SHA-256 signature checks (RS256), the only algorithm accepted.
 ring = { workspace = true }
 rsauth-core = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,8 +34,11 @@ uuid = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
-# `test-util` pauses time for the key cache tests.
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+# A local TLS server for the post-quantum key exchange test.
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+# `test-util` pauses time for the key cache tests; `net` and `io-util` serve the local TLS server.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

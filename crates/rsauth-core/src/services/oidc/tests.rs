@@ -73,9 +73,9 @@ async fn exchanges_an_id_token_for_a_session() {
         .expect_err("replayed");
     assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
     // The same person signs in again, with a new token, into the same account.
-    accept(&fakes, "id.jane.2", "sub-jane", "Jane.Doe");
+    accept(&fakes, "id.jane-2", "sub-jane", "Jane.Doe");
     let again = oidc
-        .sign_in("id.jane.2", NONCE, &client())
+        .sign_in("id.jane-2", NONCE, &client())
         .await
         .expect("again");
     assert_eq!(again.user.id, signed.user.id);
@@ -183,9 +183,9 @@ async fn disabled_accounts_get_no_session() {
         .await
         .expect("disabled");
     let sessions = fakes.store.all_sessions().len();
-    accept(&fakes, "id.jane.2", "sub-jane", "jane");
+    accept(&fakes, "id.jane-2", "sub-jane", "jane");
     let error = oidc
-        .sign_in("id.jane.2", NONCE, &client())
+        .sign_in("id.jane-2", NONCE, &client())
         .await
         .expect_err("disabled");
     assert_eq!(error.code(), "FORBIDDEN");
@@ -201,7 +201,7 @@ async fn disabled_accounts_get_no_session() {
         .update(signed.user.id, &patch, chrono::DateTime::UNIX_EPOCH)
         .await
         .expect("enabled");
-    oidc.sign_in("id.jane.2", NONCE, &client())
+    oidc.sign_in("id.jane-2", NONCE, &client())
         .await
         .expect("signed in after the refusal");
 }
@@ -350,4 +350,23 @@ async fn setup_status_names_the_provider() {
     assert_eq!(provider.issuer, FAKE_ISSUER);
     assert_eq!(provider.client_id, "my-app");
     assert!(!status.registration_open);
+}
+
+/// A token whose signature is re-encoded (an ECDSA signature `(r, s)` is also valid as
+/// `(r, n - s)`) is the same token: it is not exchanged a second time.
+#[tokio::test]
+async fn another_encoding_of_the_signature_is_a_replay() {
+    let fakes = Fakes::new();
+    accept(&fakes, "header.claims.signature", "sub-jane", "jane");
+    accept(&fakes, "header.claims.other-signature", "sub-jane", "jane");
+    let auth = start(&fakes, &[AuthMethod::Oidc], NewAccounts::Active).await;
+    let oidc = auth.oidc().expect("enabled");
+    oidc.sign_in("header.claims.signature", NONCE, &client())
+        .await
+        .expect("signed in");
+    let error = oidc
+        .sign_in("header.claims.other-signature", NONCE, &client())
+        .await
+        .expect_err("replayed");
+    assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
 }

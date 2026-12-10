@@ -36,6 +36,8 @@ Each member enables only the features it needs. The default is `postgres` alone:
 | `migrate` | `migrate`, `schema_status`; Postgres and sqlx only, no HTTP, OpenAPI, or hashing crates | the crate that runs migrations |
 | `contracts` | `rsauth::contracts::*`, the request and response DTOs | contracts crate |
 | `crypto` | `rsauth::ports::{Argon2Hasher, HmacHasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
+| `microsoft` (opt-in) | `rsauth::microsoft`, the Microsoft sign-in verifier and the HTTPS fetch of the tenant's keys; rustls on aws-lc-rs ([TLS and Build Requirements](#tls-and-build-requirements)) | the crate that serves requests, with Microsoft sign-in |
+| `oidc` (opt-in) | `rsauth::oidc`, the OpenID Connect verifier and the HTTPS fetch of the provider's documents; rustls on aws-lc-rs ([TLS and Build Requirements](#tls-and-build-requirements)) | the crate that serves requests, with OpenID Connect sign-in |
 | `webauthn` (opt-in) | `rsauth::webauthn::WebAuthnVerifier`, which the builder uses while `AUTH_MFA_WEBAUTHN` is on; ring, no OpenSSL, no IO | the crate that serves requests, when security keys are on |
 | `vault` (opt-in) | `rsauth::vault`, the client side of the end-to-end encryption vault; pure Rust, builds for `wasm32-unknown-unknown` with `default-features = false` | a client crate (native, Tauri, WebAssembly) |
 | `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
@@ -54,7 +56,16 @@ rsauth = { workspace = true, features = ["migrate"] }
 
 Depend on the facade with the `migrate` feature there, not on `rsauth-postgres`: the inner crates may change in any release. Dependency rules of the application (for example a boundaries check that keeps the database crate free of HTTP crates) should allow `rsauth` in that crate.
 
-The library turns on no sqlx TLS backend: the application builds the `PgPool` and picks one, for example `features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"]` on its own `sqlx` line. `cargo tree -d` should list no second copy of `sqlx` (or of `axum` and `utoipa` with the `axum` feature); if it does, align the application's versions with the library's `Cargo.toml`.
+The library turns on no sqlx TLS backend: the application builds the `PgPool` and picks one, for example `features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"]` on its own `sqlx` line (see below). `cargo tree -d` should list no second copy of `sqlx` (or of `axum` and `utoipa` with the `axum` feature); if it does, align the application's versions with the library's `Cargo.toml`.
+
+### TLS and Build Requirements
+
+The `microsoft` and `oidc` features make the library's only outbound requests (the provider's signing keys). Their TLS runs on rustls's aws-lc-rs provider with `prefer-post-quantum`: the client offers the hybrid post-quantum key exchange `X25519MLKEM768` first and falls back to `X25519` for servers without it, so a recorded fetch cannot be decrypted later by a quantum computer ([ADR-010](./adr/010-post-quantum-tls.md)).
+
+- **Build.** aws-lc-rs compiles the AWS-LC C library (`aws-lc-sys`): every machine and image that builds the application needs a C compiler (`build-essential` on Debian and Ubuntu, `build-base` on Alpine, the MSVC build tools on Windows), and `cmake` on targets where the build script asks for it and for FIPS builds. Applications without these two features build no C.
+- **One provider in your own TLS code.** The library hands its provider to each client configuration and never installs a process-wide default. When the application's rustls has both ring and aws-lc-rs compiled in (for example sqlx with `tls-rustls-ring-webpki` plus one of these features) and the application calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself, rustls cannot choose and panics: install one provider at startup (`rustls::crypto::aws_lc_rs::default_provider().install_default()`) or use `builder_with_provider`. sqlx and the library are not affected.
+- **Database.** The Postgres TLS backend stays the application's choice. `tls-rustls-aws-lc-rs` is recommended: one TLS provider in the build, and hybrid post-quantum key exchange once the Postgres server offers it (OpenSSL 3.5 or later, with `X25519MLKEM768` in Postgres 18's `ssl_groups`).
+- **Inbound TLS.** Requests to the application are the reverse proxy's (or load balancer's) job, not the library's. Offer `X25519MLKEM768` there too: Caddy 2.10 and later offer it by default, and nginx built against OpenSSL 3.5 or later offers it with its default groups (if `ssl_ecdh_curve` is set, list `X25519MLKEM768` first). Check a host with `openssl s_client -groups X25519MLKEM768 -connect <host>:443` from OpenSSL 3.5 or later.
 
 ## 2. Run the Auth Migrations First
 
@@ -585,7 +596,7 @@ One single-tenant app registration serves both the web app and the API:
 
 The server fetches the tenant's signing keys from the cloud's sign-in host on the first Microsoft token and refreshes them daily, so it needs outbound HTTPS to that host. It honours `HTTPS_PROXY` and `NO_PROXY` (an `http://` proxy) and the platform's root certificates (or `SSL_CERT_FILE`). If the application must fetch the keys with its own client, pass a `rsauth::microsoft::KeySource` to `RsAuth::builder().microsoft_keys(...)`.
 
-The facade feature `microsoft` (opt-in, like `axum`) holds the verifier: turn it on with `features = ["microsoft", "postgres"]`. The feature turns on rustls's `ring` provider; if the application also has rustls's `aws-lc-rs` provider and calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself (for TLS termination, say), install one provider at startup (`rustls::crypto::ring::default_provider().install_default()`), or rustls cannot choose. An application that never uses Microsoft sign-in can turn the feature off (`default-features = false, features = ["axum", "postgres"]`).
+The facade feature `microsoft` (opt-in, like `axum`) holds the verifier: turn it on with `features = ["microsoft", "postgres"]`. The key fetch prefers hybrid post-quantum TLS on rustls's `aws-lc-rs` provider, which needs a C compiler to build; see [TLS and Build Requirements](#tls-and-build-requirements) for that and for applications that also have ring's provider and build rustls configurations themselves. An application that never uses Microsoft sign-in can turn the feature off (`default-features = false, features = ["axum", "postgres"]`).
 
 ### Call the API From the Web App
 
@@ -717,7 +728,7 @@ The `cors` block lets the browser call the token endpoint from the web app's ori
 
 The server reads `<issuer>/.well-known/openid-configuration` on the first sign-in, requires its `issuer` to equal `AUTH_OIDC_ISSUER` exactly (a trailing slash counts), and fetches the signing keys from its `jwks_uri`, which must have the issuer's origin unless `AUTH_OIDC_KEYS_URL` names it. Keys refresh daily and when a token names an unknown key. The server needs outbound HTTPS to the provider and honours `HTTPS_PROXY` and `NO_PROXY` like Microsoft sign-in; to fetch with the application's own client, pass a `rsauth::oidc::DocumentSource` to `RsAuth::builder().oidc_documents(...)`. Configuration in code: `OidcConfig::builder(issuer, client_id)` and `AuthConfig::builder().oidc(...)`; the builder also sets `max_age`, how old an ID token may be at the exchange (default ten minutes).
 
-The facade feature `oidc` (opt-in) holds the verifier: `features = ["axum", "oidc", "postgres"]`. Like `microsoft`, it turns on rustls's `ring` provider (see [Configure the Server](#configure-the-server) of Microsoft sign-in for applications with `aws-lc-rs`).
+The facade feature `oidc` (opt-in) holds the verifier: `features = ["axum", "oidc", "postgres"]`. Like `microsoft`, it fetches over hybrid post-quantum TLS on rustls's `aws-lc-rs` provider ([TLS and Build Requirements](#tls-and-build-requirements)).
 
 ### Sign In From the Web App
 
@@ -1017,15 +1028,17 @@ let header = serde_json::from_str::<Envelope>(&response_text)?.data;
 
 // Pick the slot the person chose (or the only one of its kind), then open it.
 let slot = header.slots.iter().find(|slot| slot.kind == SlotKind::Passphrase).ok_or("no passphrase slot")?;
-let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), &[])?;
+// `seen` is the highest epoch this device stored for the account (`None` only on its first
+// read): a server that serves an older, genuinely sealed copy fails with VaultError::Rollback.
+// Store `header.epoch` after each successful unlock or check.
+let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), seen, &[])?;
 
 // With a recovery key (`RecoveryKey::parse` reports a typo before any decryption):
 //   let key = RecoveryKey::parse(&typed)?;
-//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), &[])?;
+//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), seen, &[])?;
 
-// Refuse a server that serves an older, genuinely sealed copy. `seen` is the highest epoch this
-// device stored for the account; store `header.epoch` after each successful check.
-keys.current(&header, seen)?; // VaultError::Rollback when header.epoch < seen
+// A device that already holds the keys checks each header it reads the same way:
+keys.verify(&header, seen)?;
 ```
 
 `unlock` checks the seal with the key it opened, so a vault whose slots the server changed, dropped, or relabeled never unlocks (`VaultError::Seal`). The seal cannot tell an old copy from the current one: the server cannot be trusted with epochs, so each client must remember the highest epoch it has seen. A device with no memory (new, or wiped) cannot detect a rollback. Afterwards, `POST /auth/vault/slots/{id}/used` records that the slot was used, so a settings page can show stale keys; it needs no proof.
@@ -1039,7 +1052,7 @@ let spare = keys.recovery(&mut random, &id, "Spare recovery key", &recovery)?;
 
 // `change` checks the header first. `finish` returns the PATCH body and the header the server
 // will store when it accepts it.
-let (change, next) = keys.change(&header).insert(spare).remove(old_slot_id).finish()?;
+let (change, next) = keys.change(&header, seen).insert(spare).remove(old_slot_id).finish()?;
 let body = serde_json::to_string(&change)?;
 // After 200, remember `next.epoch`. On 409 VAULT_CONFLICT (another device changed it), read the vault again.
 ```
@@ -1054,10 +1067,10 @@ Rotation makes a new data key and key id, and wraps it into a full new slot set,
 let fresh = Keys::generate(&mut random);
 let id = new_id(&mut random);
 let slot = fresh.passphrase(&mut random, &id, "Passphrase", &passphrase)?;
-let rotation = fresh.rotate(&keys, &header, vec![slot])?; // body of POST /auth/vault/rotate
+let rotation = fresh.rotate(&keys, &header, vec![slot], seen)?; // body of POST /auth/vault/rotate
 ```
 
-Then the application re-encrypts its records under `fresh` and drops the old key. To turn encryption off, `keys.disable(&header)?` builds the body of `POST /auth/vault/disable`; usually the client rewrites its records in plaintext first.
+Then the application re-encrypts its records under `fresh` and drops the old key. To turn encryption off, `keys.disable(&header, seen)?` builds the body of `POST /auth/vault/disable`; usually the client rewrites its records in plaintext first.
 
 ### Encrypt Records
 
@@ -1273,6 +1286,8 @@ In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fa
 - [ ] Migrate step runs `rsauth::migrate` before the application's migrations, in deployments and in database tests.
 - [ ] Application tables reference `auth.users (id)` and never read or write other `auth` tables.
 - [ ] `AUTH_*` variables documented; `AUTH_METHODS` lists only the sign-in methods the deployment uses; `AUTH_SETUP_TOKEN` set when several instances run; proxies listed in `AUTH_TRUSTED_PROXIES`.
+- [ ] With Microsoft or OpenID Connect sign-in: a C compiler in the build image (aws-lc-rs); one rustls provider installed at startup if the application builds rustls configurations without `builder_with_provider`.
+- [ ] The reverse proxy offers `X25519MLKEM768` (Caddy 2.10 or later, nginx with OpenSSL 3.5 or later); the Postgres connection uses `tls-rustls-aws-lc-rs` where TLS is on.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.

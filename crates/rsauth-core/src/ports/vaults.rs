@@ -25,13 +25,16 @@ pub trait VaultRepository: Send + Sync {
     async fn insert(&self, vault: &Vault) -> AuthResult<bool>;
 
     /// Replaces the stored header (key id, epoch, verifier, seal, `updated_at`) and the whole
-    /// slot set with `vault`'s in one transaction, only while the stored epoch is `epoch`;
-    /// `false` (and nothing changed) otherwise, also when the vault is gone.
+    /// slot set with `vault`'s in one transaction, only while the stored vault is the one
+    /// created at `vault.created_at` and its epoch is `epoch`; `false` (and nothing changed)
+    /// otherwise, also when the vault is gone. The creation time tells a vault that was
+    /// disabled and created again (whose epoch starts at 1 again) from the one the change read.
     async fn save(&self, vault: &Vault, epoch: i64) -> AuthResult<bool>;
 
-    /// Deletes the user's vault and its slots while the stored epoch is `epoch`; `false`
-    /// otherwise.
-    async fn delete(&self, user: UserId, epoch: i64) -> AuthResult<bool>;
+    /// Deletes the user's vault and its slots while it is the one created at `created_at` and
+    /// its epoch is `epoch`; `false` otherwise.
+    async fn delete(&self, user: UserId, epoch: i64, created_at: DateTime<Utc>)
+    -> AuthResult<bool>;
 
     /// Sets a slot's `last_used_at` (the epoch stays); `false` when the slot does not exist.
     async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> AuthResult<bool>;

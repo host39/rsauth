@@ -27,7 +27,7 @@ use crate::entities::{Lockout, Reservation, Subject};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, UserRepository};
 use crate::request::unknown_client;
-use crate::services::shared::{MAX_ENTRIES, ip_key, lock, seconds_until};
+use crate::services::shared::{MAX_ENTRIES, OVERFLOW, ip_key, lock, seconds_until};
 use crate::values::ClientInfo;
 
 /// Failed sign-ins of one client IP in the current window, running ones included.
@@ -98,18 +98,13 @@ impl LoginGuard {
             });
         };
         let now = self.clock.now();
-        let key = ip_key(ip);
+        let mut key = ip_key(ip);
         let window = self.window;
         let mut ips = lock(&self.ips);
         if !ips.contains_key(&key) && ips.len() >= MAX_ENTRIES {
             ips.retain(|_, failures| now < failures.start + window);
-            if ips.len() >= MAX_ENTRIES
-                && let Some(oldest) = ips
-                    .iter()
-                    .min_by_key(|(_, failures)| failures.start)
-                    .map(|(ip, _)| *ip)
-            {
-                ips.remove(&oldest);
+            if ips.len() >= MAX_ENTRIES {
+                key = OVERFLOW;
             }
         }
         let failures = ips.entry(key).or_insert(Failures {
@@ -374,5 +369,27 @@ mod tests {
             .expect("admitted")
             .keep();
         assert_eq!(lock(&guard.ips).len(), 1);
+    }
+
+    #[test]
+    fn a_full_map_never_drops_a_live_counter() {
+        let (_, guard) = guard(&AuthConfig::default());
+        guard
+            .admit(&client("203.0.113.7"))
+            .expect("admitted")
+            .keep();
+        for index in 1..MAX_ENTRIES {
+            let index = u32::try_from(index).expect("small") + (10 << 24);
+            let client = ClientInfo::new(Some(IpAddr::V4(index.into())), "");
+            guard.admit(&client).expect("admitted").keep();
+        }
+        // A new address counts under the shared overflow key instead of evicting a counter.
+        guard
+            .admit(&client("198.51.100.1"))
+            .expect("admitted")
+            .keep();
+        assert_eq!(counted(&guard, "203.0.113.7"), 1);
+        assert_eq!(counted(&guard, "0.0.0.0"), 1);
+        assert_eq!(lock(&guard.ips).len(), MAX_ENTRIES + 1);
     }
 }
