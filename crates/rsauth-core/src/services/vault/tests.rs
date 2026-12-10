@@ -611,6 +611,69 @@ async fn disabling_deletes_the_vault() {
 }
 
 #[tokio::test]
+async fn epochs_keep_rising_after_a_vault_is_disabled() {
+    let setup = created().await;
+    assert_eq!(setup.vault.next(&setup.caller).await.expect("next"), 2);
+    let change = VaultChange::new(1, proof(1), seal(2)).remove(RECOVERY_SLOT);
+    setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect("changed");
+    setup
+        .vault
+        .disable(&setup.caller, 2, &proof(1))
+        .await
+        .expect("disabled");
+    assert_eq!(setup.vault.next(&setup.caller).await.expect("next"), 3);
+    // A start epoch at or below the disabled vault's is a conflict: read `next` again.
+    for epoch in [1, 2] {
+        let error = setup
+            .vault
+            .create(&setup.caller, new_vault().epoch(epoch))
+            .await
+            .expect_err("not above the retired epoch");
+        assert!(matches!(error, AuthError::VaultConflict), "{error:?}");
+    }
+    let error = setup
+        .vault
+        .create(&setup.caller, new_vault().epoch(0))
+        .await
+        .expect_err("zero");
+    assert_eq!(field(&error), "epoch");
+    let vault = setup
+        .vault
+        .create(&setup.caller, new_vault().epoch(3))
+        .await
+        .expect("created again");
+    assert_eq!(vault.epoch, 3);
+    assert_eq!(setup.vault.next(&setup.caller).await.expect("next"), 4);
+    // The next disable keeps the higher epoch.
+    setup
+        .vault
+        .disable(&setup.caller, 3, &proof(1))
+        .await
+        .expect("disabled");
+    assert_eq!(setup.vault.next(&setup.caller).await.expect("next"), 4);
+}
+
+#[tokio::test]
+async fn clients_without_a_start_epoch_still_start_at_one() {
+    let setup = created().await;
+    setup
+        .vault
+        .disable(&setup.caller, 1, &proof(1))
+        .await
+        .expect("disabled");
+    let vault = setup
+        .vault
+        .create(&setup.caller, new_vault())
+        .await
+        .expect("created again");
+    assert_eq!(vault.epoch, 1);
+}
+
+#[tokio::test]
 async fn used_slots_record_the_time() {
     let setup = created().await;
     let now: DateTime<Utc> = setup.harness.fakes.clock.now();
@@ -731,6 +794,9 @@ impl VaultRepository for Sealed {
         panic!("the vault storage was called while the vault is off")
     }
     async fn delete(&self, _: UserId, _: i64, _: DateTime<Utc>) -> AuthResult<bool> {
+        panic!("the vault storage was called while the vault is off")
+    }
+    async fn retired(&self, _: UserId) -> AuthResult<i64> {
         panic!("the vault storage was called while the vault is off")
     }
     async fn touch(&self, _: UserId, _: SlotId, _: DateTime<Utc>) -> AuthResult<bool> {

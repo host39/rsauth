@@ -138,12 +138,35 @@ describe("the test vectors", () => {
 });
 
 describe("a vault's life", () => {
+  test("a vault created again is sealed for its start epoch", () => {
+    const keys = generateKeys();
+    const recovery = newRecoveryKey();
+    const id = newSlotId();
+    const created = createVault(keys, [recoverySlot(keys, id, "Recovery key", recovery)], 5);
+    assert.equal(created.epoch, 5);
+    const header: Header = { ...created, epoch: 5 };
+    assert.equal(open(header, id, { kind: "recovery_key", recovery }, 4), keys);
+    // Read as epoch 1 (a server that ignored the start epoch), the seal does not match.
+    assert.throws(
+      () => open({ ...created, epoch: 1 }, id, { kind: "recovery_key", recovery }, null),
+      (error) => isVaultError(error, "Seal")
+    );
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      assert.throws(() => createVault(keys, [recoverySlot(keys, id, "R", recovery)], bad));
+    }
+  });
+
   test("create, change, rotate, encrypt and disable", () => {
     const keys = generateKeys();
     const recovery = newRecoveryKey();
     const recoveryId = newSlotId();
-    const created = createVault(keys, [recoverySlot(keys, recoveryId, "Recovery key", recovery)]);
+    const created = createVault(
+      keys,
+      [recoverySlot(keys, recoveryId, "Recovery key", recovery)],
+      1
+    );
     assert.equal(created.kid, keyId(keys));
+    assert.equal(created.epoch, undefined);
     const header: Header = { ...created, epoch: 1 };
     assert.equal(open(header, recoveryId, { kind: "recovery_key", recovery }, null), keys);
 

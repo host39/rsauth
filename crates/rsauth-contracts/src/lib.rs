@@ -48,7 +48,7 @@ pub use crate::opaque::{
 pub use crate::user::{UserResponse, UserRole};
 pub use crate::vault::{
     ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
-    VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+    VaultNextResponse, VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
 };
 pub use crate::webauthn::{
     PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,

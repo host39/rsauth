@@ -686,7 +686,7 @@ One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); bina
 | `credential_id` | `text` | null; unique per vault where set |
 | `wrap` | `text` | not null; `nonce.ciphertext` |
 
-A partial unique index allows one `passphrase` slot per account (`vault_slots_passphrase_key`), and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on.
+A partial unique index allows one `passphrase` slot per account (`vault_slots_passphrase_key`), and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`; migration `20261211120000_create_vault_epochs`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
 
 ## HTTP (`rsauth-axum`)
 
@@ -760,7 +760,8 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/email/confirm` | email | user | `code`; the address becomes the caller's verified email; returns the user |
 | `POST /auth/email/setup` | email | email session, pending too; rate limited | `setupToken`; the caller becomes the first administrator |
 | `GET /auth/vault` | vault | user | the vault: `{ kid, epoch, verifier, seal, slots, createdAt, updatedAt }`; `404 VAULT_MISSING` |
-| `POST /auth/vault` | vault | user, recent sign-in | `kid`, `verifier`, `seal` (for epoch 1), `slots`; `201` with the vault; `REAUTH_REQUIRED`, `VAULT_EXISTS` |
+| `GET /auth/vault/next` | vault | user | `{ epoch }`: the start epoch of a new vault, above the current and every disabled vault's |
+| `POST /auth/vault` | vault | user, recent sign-in | `kid`, `verifier`, `seal` (for `epoch`), `slots`, `epoch` (1 when absent, above the last disabled vault's); `201` with the vault; `REAUTH_REQUIRED`, `VAULT_EXISTS`, `VAULT_CONFLICT` |
 | `PATCH /auth/vault` | vault | user, proof | `epoch`, `proof`, `seal`, `add`, `replace`, `remove`; returns the vault; `PROOF_INVALID`, `VAULT_CONFLICT`, `LAST_SLOT` |
 | `POST /auth/vault/rotate` | vault | user, proof | `epoch`, `proof`, new `kid`, `verifier`, `seal`, `slots`; returns the vault under the new key |
 | `POST /auth/vault/disable` | vault | user, proof | `epoch`, `proof`; deletes the vault; `204` |

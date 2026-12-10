@@ -31,13 +31,14 @@ import {
 
 await loadVault(); // in Node: loadVault(readFileSync(".../rsauth_vault_wasm_bg.wasm"))
 
-// Create: the body of POST /auth/vault.
+// Create: the body of POST /auth/vault, sealed for the start epoch: the higher of the
+// `epoch` of GET /auth/vault/next and one above the highest epoch stored for the account.
 const keys = generateKeys(); // `kid.key`: a secret, keep it in the platform's secret store
 const recovery = newRecoveryKey(); // show once
 const body = createVault(keys, [
   passphraseSlot(keys, newSlotId(), "Passphrase", passphrase),
   recoverySlot(keys, newSlotId(), "Recovery key", recovery),
-]);
+], startEpoch);
 
 // Unlock: `header` is the `data` of GET /auth/vault.
 // `seenEpoch`: the highest epoch stored for the account, `null` only on this device's first read.

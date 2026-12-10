@@ -6,8 +6,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_contracts::{
     ChangeVaultRequest, CreateVaultRequest, DetailsResponse, DisableVaultRequest, ErrorResponse,
-    RotateVaultRequest, VaultKdf, VaultResponse, VaultSlotKind, VaultSlotRequest,
-    VaultSlotResponse,
+    RotateVaultRequest, VaultKdf, VaultNextResponse, VaultResponse, VaultSlotKind,
+    VaultSlotRequest, VaultSlotResponse,
 };
 use rsauth_core::{
     AuthError, KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange,
@@ -115,6 +115,29 @@ pub(crate) async fn get(
     Ok(Json(to_vault(&vault)?))
 }
 
+/// The epoch a new vault of the caller starts at, so epochs never go back for the life of the
+/// account, also after the vault was disabled.
+#[utoipa::path(
+    get,
+    path = "/auth/vault/next",
+    operation_id = "rsauth_vault_next",
+    tag = "rsauth.auth",
+    security(("bearerAuth" = [])),
+    responses(
+        (status = 200, description = "The start epoch of a new vault", body = DetailsResponse<VaultNextResponse>),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn next(
+    State(state): State<AuthState>,
+    user: AuthUser,
+) -> Result<Json<DetailsResponse<VaultNextResponse>>, HttpError> {
+    let epoch = state.vault()?.next(&user).await?;
+    Ok(Json(DetailsResponse {
+        data: VaultNextResponse { epoch },
+    }))
+}
+
 /// Creates the caller's vault. Needs a recent sign-in.
 #[utoipa::path(
     post,
@@ -124,10 +147,10 @@ pub(crate) async fn get(
     security(("bearerAuth" = [])),
     request_body = CreateVaultRequest,
     responses(
-        (status = 201, description = "Vault created at epoch 1", body = DetailsResponse<VaultResponse>),
+        (status = 201, description = "Vault created at its start epoch", body = DetailsResponse<VaultResponse>),
         (status = 400, description = "A bad value or slot set, or a malformed body (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 401, description = "Missing token (`UNAUTHORIZED`), or the sign-in is too old (`REAUTH_REQUIRED`)", body = ErrorResponse),
-        (status = 409, description = "The caller already has a vault (`VAULT_EXISTS`)", body = ErrorResponse),
+        (status = 409, description = "The caller already has a vault (`VAULT_EXISTS`), or the epoch is not above the last disabled vault's (`VAULT_CONFLICT`)", body = ErrorResponse),
     )
 )]
 pub(crate) async fn create(
@@ -135,12 +158,15 @@ pub(crate) async fn create(
     user: AuthUser,
     JsonBody(body): JsonBody<CreateVaultRequest>,
 ) -> Result<(StatusCode, Json<DetailsResponse<VaultResponse>>), HttpError> {
-    let input = NewVault::new(
+    let mut input = NewVault::new(
         body.kid,
         body.verifier,
         body.seal,
         body.slots.into_iter().map(to_input).collect(),
     );
+    if let Some(epoch) = body.epoch {
+        input = input.epoch(epoch);
+    }
     let vault = state.vault()?.create(&user, input).await?;
     Ok((StatusCode::CREATED, Json(to_vault(&vault)?)))
 }
