@@ -4,6 +4,7 @@
 //! usernames without one, and identity links with first-run setup).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -12,9 +13,9 @@ use chrono::{DateTime, Utc};
 
 use crate::entities::{
     Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
-    Lockout, MfaChallenge, NewPassword, NewRecord, NewUser, OpaquePurpose, OpaqueRecord,
-    OpaqueState, Passkey, PasswordCredential, Purpose, RegisterPolicy, Removal, Reservation,
-    Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Lockout, MfaChallenge, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
+    OpaqueRecord, OpaqueState, Passkey, PasswordCredential, Purpose, RegisterPolicy, Removal,
+    Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -59,6 +60,8 @@ struct State {
     records: HashMap<UserId, OpaqueRecord>,
     /// OPAQUE states between round trips, by token hash.
     opaque_states: HashMap<TokenHash, OpaqueState>,
+    /// Pending OPAQUE enrollments, by account.
+    enrollments: HashMap<UserId, OpaqueEnrollment>,
 }
 
 impl State {
@@ -197,10 +200,14 @@ impl MemoryStore {
         self.state().ceremonies.values().cloned().collect()
     }
 
-    /// Every stored account, for assertions.
     /// Every stored OPAQUE state, for tests.
     pub fn all_opaque_states(&self) -> Vec<OpaqueState> {
         self.state().opaque_states.values().cloned().collect()
+    }
+
+    /// Every pending OPAQUE enrollment, for tests.
+    pub fn all_enrollments(&self) -> Vec<OpaqueEnrollment> {
+        self.state().enrollments.values().cloned().collect()
     }
 
     /// The account's classic password credential, for tests.
@@ -208,6 +215,12 @@ impl MemoryStore {
         self.state().credentials.get(&user).cloned()
     }
 
+    /// The account's OPAQUE record, for tests.
+    pub fn record(&self, user: UserId) -> Option<OpaqueRecord> {
+        self.state().records.get(&user).cloned()
+    }
+
+    /// Every stored account, for assertions.
     pub fn all_users(&self) -> Vec<User> {
         self.state().users.values().cloned().collect()
     }
@@ -323,6 +336,7 @@ impl UserRepository for MemoryStore {
         state
             .opaque_states
             .retain(|_, opaque| opaque.user_id != Some(id));
+        state.enrollments.remove(&id);
         Ok(true)
     }
 
@@ -334,9 +348,13 @@ impl UserRepository for MemoryStore {
         Ok(self.open()?.administrators())
     }
 
+    /// Also deletes the account's OPAQUE record and pending enrollment, as the Postgres adapter
+    /// does in the same transaction.
     async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {
         let mut state = self.open()?;
         state.user(user)?;
+        state.records.remove(&user);
+        state.enrollments.remove(&user);
         state.credentials.insert(
             user,
             PasswordCredential {
@@ -464,11 +482,87 @@ impl OpaqueRepository for MemoryStore {
             .records
             .insert(user, to_record(user, record, created_at));
         state.credentials.remove(&user);
+        state.enrollments.remove(&user);
         Ok(())
     }
 
-    async fn delete(&self, user: UserId) -> AuthResult<bool> {
-        Ok(self.open()?.records.remove(&user).is_some())
+    async fn invite(&self, user: NewUser, enrollment: &OpaqueEnrollment) -> AuthResult<User> {
+        let mut state = self.open()?;
+        let role = user.role;
+        let user = state.add(user, role, false)?;
+        state.enrollments.insert(user.id, enrollment.clone());
+        Ok(user)
+    }
+
+    async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        let mut state = self.open()?;
+        let user = enrollment.user_id;
+        state.user(user)?;
+        state.records.remove(&user);
+        state.credentials.remove(&user);
+        state.enrollments.insert(user, enrollment.clone());
+        Ok(())
+    }
+
+    async fn enrollment(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(User, OpaqueEnrollment)>> {
+        let state = self.open()?;
+        Ok(state
+            .enrollments
+            .values()
+            .find(|enrollment| enrollment.token_hash == *hash && enrollment.expires_at > at)
+            .and_then(|enrollment| {
+                let user = state.users.get(&enrollment.user_id)?;
+                Some((user.clone(), enrollment.clone()))
+            }))
+    }
+
+    async fn enroll(&self, user: UserId, hash: &TokenHash, record: NewRecord) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        let open = state.enrollments.get(&user).is_some_and(|enrollment| {
+            enrollment.token_hash == *hash && enrollment.expires_at > record.at
+        });
+        if !open || !state.users.contains_key(&user) {
+            return Ok(false);
+        }
+        state.enrollments.remove(&user);
+        let created_at = state
+            .records
+            .get(&user)
+            .map_or(record.at, |existing| existing.created_at);
+        state
+            .records
+            .insert(user, to_record(user, record, created_at));
+        state.credentials.remove(&user);
+        Ok(true)
+    }
+
+    async fn release(
+        &self,
+        user: UserId,
+        ip: IpAddr,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Vec<OpaqueState>> {
+        let mut state = self.open()?;
+        let matches = |opaque: &OpaqueState| {
+            opaque.user_id == Some(user)
+                && opaque.purpose == OpaquePurpose::Login
+                && opaque.ip.is_some_and(|(key, _)| key == ip)
+                && opaque.expires_at > at
+        };
+        let hashes: Vec<TokenHash> = state
+            .opaque_states
+            .values()
+            .filter(|opaque| matches(opaque))
+            .map(|opaque| opaque.token_hash)
+            .collect();
+        Ok(hashes
+            .iter()
+            .filter_map(|hash| state.opaque_states.remove(hash))
+            .collect())
     }
 
     async fn start(&self, opaque: &OpaqueState) -> AuthResult<()> {
@@ -502,11 +596,14 @@ impl OpaqueRepository for MemoryStore {
 
     async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
         let mut state = self.open()?;
-        let count = state.opaque_states.len();
+        let count = state.opaque_states.len() + state.enrollments.len();
         state
             .opaque_states
             .retain(|_, opaque| opaque.expires_at >= before);
-        Ok((count - state.opaque_states.len()) as u64)
+        state
+            .enrollments
+            .retain(|_, enrollment| enrollment.expires_at >= before);
+        Ok((count - state.opaque_states.len() - state.enrollments.len()) as u64)
     }
 }
 

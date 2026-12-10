@@ -79,9 +79,10 @@ pub enum AuthError {
     MethodDisabled { method: &'static str },
 
     /// Password sign-in is enabled, but not with the protocol this operation belongs to
-    /// (`AUTH_PASSWORD_PROTOCOL`, ADR-011): a classic operation while the server runs OPAQUE
-    /// only, or the move of a classic password to OPAQUE while the classic protocol is off.
-    /// Maps to 403.
+    /// (`AUTH_PASSWORD_PROTOCOL`, ADR-011): a classic operation (a temporary password set by an
+    /// administrator included) while the server runs OPAQUE only, the move of a classic password
+    /// to OPAQUE while the classic protocol is off, or an enrollment while it runs the classic
+    /// protocol only. Maps to 403.
     #[error("Passwords on this server use the {protocol} protocol only.")]
     ProtocolDisabled { protocol: &'static str },
 

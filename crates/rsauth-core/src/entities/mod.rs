@@ -29,7 +29,9 @@ pub use crate::entities::mfa::{
     Factors, MfaChallenge, MfaPurpose, RECOVERY_CHARS, RECOVERY_CODES, TotpFactor,
     display_recovery, read_recovery, recovery_code,
 };
-pub use crate::entities::opaque::{NewRecord, OpaquePurpose, OpaqueRecord, OpaqueState};
+pub use crate::entities::opaque::{
+    NewRecord, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueState,
+};
 pub use crate::entities::passkey::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
     ES256, Expectation, KeyDescriptor, MAX_PASSKEYS, NewCredential, PUBLIC_KEY, Passkey, RS256,

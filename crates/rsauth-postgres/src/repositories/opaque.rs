@@ -1,11 +1,14 @@
-//! `SqlxOpaqueRepository`: OPAQUE records in `auth.opaque_credentials` and the server's states
-//! between round trips in `auth.opaque_states` (ADR-011).
+//! `SqlxOpaqueRepository`: OPAQUE records in `auth.opaque_credentials`, the server's states
+//! between round trips in `auth.opaque_states`, and administrators' enrollments in
+//! `auth.opaque_enrollments` (ADR-011).
+
+use std::net::IpAddr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    AuthError, AuthResult, NewRecord, NewUser, OpaquePurpose, OpaqueRecord, OpaqueRepository,
-    OpaqueState, RegisterPolicy, TokenHash, User, UserId, Username,
+    AuthError, AuthResult, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord,
+    OpaqueRepository, OpaqueState, RegisterPolicy, TokenHash, User, UserId, Username,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -16,7 +19,9 @@ use crate::repositories::users::SqlxUserRepository;
 
 /// [`OpaqueRepository`] on Postgres, with runtime-checked queries (builds never need a
 /// database). Self-registration takes the same advisory lock as the classic registration, so
-/// the two protocols decide the first administrator together.
+/// the two protocols decide the first administrator together. Every change of an existing
+/// account's credentials locks its `auth.users` row first, as `set_password` does, so a move to
+/// OPAQUE and an administrator's reset cannot interleave.
 #[derive(Clone, Debug)]
 pub struct SqlxOpaqueRepository {
     pool: PgPool,
@@ -58,6 +63,38 @@ impl SqlxOpaqueRepository {
                 AuthError::internal(key, error)
             }
         })?;
+        Ok(())
+    }
+
+    /// Deletes the account's classic password credential on `conn`.
+    async fn unset(conn: &mut PgConnection, user: UserId, key: &'static str) -> AuthResult<()> {
+        sqlx::query("DELETE FROM auth.password_credentials WHERE user_id = $1")
+            .bind(user.as_uuid())
+            .execute(conn)
+            .await
+            .map_err(internal(key))?;
+        Ok(())
+    }
+
+    /// Stores `enrollment` on `conn`, replacing the account's earlier one.
+    async fn offer(
+        conn: &mut PgConnection,
+        enrollment: &OpaqueEnrollment,
+        key: &'static str,
+    ) -> AuthResult<()> {
+        sqlx::query(concat!(
+            "INSERT INTO auth.opaque_enrollments (created_at, expires_at, user_id, token_hash) ",
+            "VALUES ($1, $2, $3, $4) ON CONFLICT (user_id) DO UPDATE SET ",
+            "created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at, ",
+            "token_hash = EXCLUDED.token_hash"
+        ))
+        .bind(enrollment.created_at)
+        .bind(enrollment.expires_at)
+        .bind(enrollment.user_id.as_uuid())
+        .bind(enrollment.token_hash.as_bytes().as_slice())
+        .execute(conn)
+        .await
+        .map_err(internal(key))?;
         Ok(())
     }
 }
@@ -121,6 +158,17 @@ struct StateRow {
     username: Option<String>,
     identifier: Option<Vec<u8>>,
     state: Option<Vec<u8>>,
+    enrollment: Option<Vec<u8>>,
+    ip_window: Option<DateTime<Utc>>,
+    ip: Option<String>,
+}
+
+/// The columns of [`StateRow`], for `RETURNING`.
+macro_rules! state_columns {
+    () => {
+        "created_at, expires_at, locked_until, failures, user_id, token_hash, purpose, \
+         username, identifier, state, enrollment, ip_window, host(ip) AS ip"
+    };
 }
 
 impl TryFrom<StateRow> for OpaqueState {
@@ -138,9 +186,48 @@ impl TryFrom<StateRow> for OpaqueState {
             state: row.state,
             failures: u32::try_from(row.failures).map_err(|error| decode(error.to_string()))?,
             locked_until: row.locked_until,
+            enrollment: row
+                .enrollment
+                .map(|hash| TokenHash::try_from(hash.as_slice()))
+                .transpose()
+                .map_err(|error| decode(error.to_string()))?,
+            ip: match (row.ip, row.ip_window) {
+                (Some(ip), Some(window)) => Some((
+                    ip.parse::<IpAddr>()
+                        .map_err(|error| decode(error.to_string()))?,
+                    window,
+                )),
+                _ => None,
+            },
             created_at: row.created_at,
             expires_at: row.expires_at,
         })
+    }
+}
+
+/// A user with the columns of its enrollment.
+#[derive(sqlx::FromRow)]
+struct EnrollmentRow {
+    #[sqlx(flatten)]
+    user: UserRow,
+    enrollment_created_at: DateTime<Utc>,
+    enrollment_expires_at: DateTime<Utc>,
+    enrollment_hash: Vec<u8>,
+}
+
+impl EnrollmentRow {
+    fn decode(self) -> AuthResult<(User, OpaqueEnrollment)> {
+        let user = User::try_from(self.user)?;
+        let token_hash = TokenHash::try_from(self.enrollment_hash.as_slice()).map_err(|error| {
+            AuthError::internal("rsauth.opaque-enrollments.decode.failed", error.to_string())
+        })?;
+        let enrollment = OpaqueEnrollment {
+            user_id: user.id,
+            token_hash,
+            created_at: self.enrollment_created_at,
+            expires_at: self.enrollment_expires_at,
+        };
+        Ok((user, enrollment))
     }
 }
 
@@ -182,8 +269,10 @@ impl OpaqueRepository for SqlxOpaqueRepository {
     async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()> {
         const KEY: &str = "rsauth.opaque-credentials.save.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        SqlxUserRepository::hold(&mut tx, user, KEY).await?;
         Self::upsert(&mut tx, user, &record, KEY).await?;
-        sqlx::query("DELETE FROM auth.password_credentials WHERE user_id = $1")
+        Self::unset(&mut tx, user, KEY).await?;
+        sqlx::query("DELETE FROM auth.opaque_enrollments WHERE user_id = $1")
             .bind(user.as_uuid())
             .execute(&mut *tx)
             .await
@@ -192,20 +281,102 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         Ok(())
     }
 
-    async fn delete(&self, user: UserId) -> AuthResult<bool> {
-        let result = sqlx::query("DELETE FROM auth.opaque_credentials WHERE user_id = $1")
-            .bind(user.as_uuid())
-            .execute(&self.pool)
-            .await
-            .map_err(internal("rsauth.opaque-credentials.delete.failed"))?;
-        Ok(result.rows_affected() > 0)
+    async fn invite(&self, user: NewUser, enrollment: &OpaqueEnrollment) -> AuthResult<User> {
+        const KEY: &str = "rsauth.opaque-enrollments.invite.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        let role = user.role;
+        let user = SqlxUserRepository::add(&mut tx, user, role, false).await?;
+        Self::offer(&mut tx, enrollment, KEY).await?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(user)
+    }
+
+    async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        const KEY: &str = "rsauth.opaque-enrollments.reset.failed";
+        let user = enrollment.user_id;
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        SqlxUserRepository::hold(&mut tx, user, KEY).await?;
+        SqlxUserRepository::forget(&mut tx, user, KEY).await?;
+        Self::unset(&mut tx, user, KEY).await?;
+        Self::offer(&mut tx, enrollment, KEY).await?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(())
+    }
+
+    async fn enrollment(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(User, OpaqueEnrollment)>> {
+        let row: Option<EnrollmentRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            user_columns!(),
+            ", e.created_at AS enrollment_created_at, e.expires_at AS enrollment_expires_at, ",
+            "e.token_hash AS enrollment_hash FROM auth.opaque_enrollments e ",
+            "JOIN auth.users u ON u.id = e.user_id WHERE e.token_hash = $1 AND e.expires_at > $2"
+        ))
+        .bind(hash.as_bytes().as_slice())
+        .bind(at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal("rsauth.opaque-enrollments.find.failed"))?;
+        row.map(EnrollmentRow::decode).transpose()
+    }
+
+    /// One transaction: the account's row lock, then the enrollment is deleted (spent) and the
+    /// record stored only when the delete found it.
+    async fn enroll(&self, user: UserId, hash: &TokenHash, record: NewRecord) -> AuthResult<bool> {
+        const KEY: &str = "rsauth.opaque-enrollments.enroll.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        match SqlxUserRepository::hold(&mut tx, user, KEY).await {
+            Err(AuthError::NotFound { .. }) => return Ok(false),
+            other => other?,
+        }
+        let spent = sqlx::query(concat!(
+            "DELETE FROM auth.opaque_enrollments ",
+            "WHERE user_id = $1 AND token_hash = $2 AND expires_at > $3"
+        ))
+        .bind(user.as_uuid())
+        .bind(hash.as_bytes().as_slice())
+        .bind(record.at)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal(KEY))?;
+        if spent.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::upsert(&mut tx, user, &record, KEY).await?;
+        Self::unset(&mut tx, user, KEY).await?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(true)
+    }
+
+    async fn release(
+        &self,
+        user: UserId,
+        ip: IpAddr,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Vec<OpaqueState>> {
+        let rows: Vec<StateRow> = sqlx::query_as(concat!(
+            "DELETE FROM auth.opaque_states WHERE user_id = $1 AND purpose = $2 ",
+            "AND ip = $3::inet AND expires_at > $4 RETURNING ",
+            state_columns!()
+        ))
+        .bind(user.as_uuid())
+        .bind(OpaquePurpose::Login.as_str())
+        .bind(ip.to_string())
+        .bind(at)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal("rsauth.opaque-states.release.failed"))?;
+        rows.into_iter().map(OpaqueState::try_from).collect()
     }
 
     async fn start(&self, state: &OpaqueState) -> AuthResult<()> {
         sqlx::query(concat!(
             "INSERT INTO auth.opaque_states (created_at, expires_at, locked_until, failures, ",
-            "user_id, token_hash, purpose, username, identifier, state) ",
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+            "user_id, token_hash, purpose, username, identifier, state, enrollment, ip_window, ",
+            "ip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::inet)"
         ))
         .bind(state.created_at)
         .bind(state.expires_at)
@@ -217,6 +388,14 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         .bind(state.username.as_ref().map(Username::as_str))
         .bind(state.identifier.as_deref())
         .bind(state.state.as_deref())
+        .bind(
+            state
+                .enrollment
+                .as_ref()
+                .map(|hash| hash.as_bytes().to_vec()),
+        )
+        .bind(state.ip.map(|(_, window)| window))
+        .bind(state.ip.map(|(ip, _)| ip.to_string()))
         .execute(&self.pool)
         .await
         .map_err(|error| {
@@ -238,8 +417,8 @@ impl OpaqueRepository for SqlxOpaqueRepository {
     ) -> AuthResult<Option<OpaqueState>> {
         let row: Option<StateRow> = sqlx::query_as(concat!(
             "DELETE FROM auth.opaque_states WHERE token_hash = $1 AND purpose = $2 ",
-            "AND expires_at > $3 RETURNING created_at, expires_at, locked_until, failures, ",
-            "user_id, token_hash, purpose, username, identifier, state"
+            "AND expires_at > $3 RETURNING ",
+            state_columns!()
         ))
         .bind(hash.as_bytes().as_slice())
         .bind(purpose.as_str())
@@ -251,11 +430,18 @@ impl OpaqueRepository for SqlxOpaqueRepository {
     }
 
     async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
-        let result = sqlx::query("DELETE FROM auth.opaque_states WHERE expires_at < $1")
-            .bind(before)
-            .execute(&self.pool)
-            .await
-            .map_err(internal("rsauth.opaque-states.purge.failed"))?;
-        Ok(result.rows_affected())
+        let mut purged = 0;
+        for statement in [
+            "DELETE FROM auth.opaque_states WHERE expires_at < $1",
+            "DELETE FROM auth.opaque_enrollments WHERE expires_at < $1",
+        ] {
+            let result = sqlx::query(statement)
+                .bind(before)
+                .execute(&self.pool)
+                .await
+                .map_err(internal("rsauth.opaque-states.purge.failed"))?;
+            purged += result.rows_affected();
+        }
+        Ok(purged)
     }
 }

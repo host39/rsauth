@@ -10,6 +10,13 @@ use crate::values::base64;
 
 pub(crate) const PROTOCOL: &str = "AUTH_PASSWORD_PROTOCOL";
 pub(crate) const SETUP: &str = "AUTH_OPAQUE_SETUP";
+pub(crate) const ENROLL_HOURS: &str = "AUTH_OPAQUE_ENROLL_HOURS";
+
+/// How long an enrollment an administrator hands out stays usable by default (three days).
+pub(crate) const DEFAULT_ENROLL_HOURS: u32 = 72;
+/// The longest enrollment lifetime accepted (30 days): an enrollment is a password-equivalent
+/// secret in transit, so it should not live for months.
+pub(crate) const MAX_ENROLL_HOURS: u32 = 720;
 
 /// Fewer bytes cannot hold an OPRF seed and a key pair; the adapter checks the exact form.
 const MIN_SETUP_BYTES: usize = 32;

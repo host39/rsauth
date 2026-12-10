@@ -42,9 +42,9 @@ pub use crate::entities::{
 };
 pub use crate::entities::{
     Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
-    MfaChallenge, MfaPurpose, NewPassword, NewRecord, NewUser, OpaquePurpose, OpaqueRecord,
-    OpaqueState, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy, Reservation,
-    Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    MfaChallenge, MfaPurpose, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
+    OpaqueRecord, OpaqueState, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy,
+    Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
@@ -55,11 +55,11 @@ pub use crate::ports::{
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MfaProof, MfaService,
-    MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault, OidcProvider, OidcService,
-    OpaqueChange, OpaqueService, OpaqueStep, PasswordService, RateLimiter, Registration, Rotation,
-    SessionService, SetupStatus, SignIn, SignedIn, Slot, SlotInput, TotpSetup, UserChanges,
-    VaultChange, VaultService,
+    AdminService, AuthService, Delivery, EmailService, Enrollment, Invitee, KdfInput, LoginGuard,
+    MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault,
+    OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, PasswordService,
+    RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn, SignedIn, Slot,
+    SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,

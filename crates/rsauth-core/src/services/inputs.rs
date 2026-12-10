@@ -109,8 +109,24 @@ impl SignIn {
 #[non_exhaustive]
 pub struct OpaqueStep {
     pub token: SessionToken,
-    /// A credential response (sign-in) or a registration response (registration, upgrade).
+    /// A credential response (sign-in) or a registration response (registration, upgrade,
+    /// enrollment).
     pub response: Vec<u8>,
+    pub expires_at: DateTime<Utc>,
+    /// An enrollment's: the account's username, so the client can show whose password it sets
+    /// and sign in with it afterwards. `None` for the other operations.
+    pub username: Option<Username>,
+}
+
+/// An enrollment an administrator handed out (ADR-011): the account, the single-use token the
+/// user registers an OPAQUE password with (shown once; only its hash is stored), and when it
+/// expires. Deliver the token to the person, for example in the fragment of a link to the
+/// application's enrollment page. `Debug` hides the token.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Enrollment {
+    pub user: User,
+    pub token: SessionToken,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -209,6 +225,26 @@ impl NewAccount {
             display_name: DisplayName::new(display_name)?,
             password: Password::new(temporary_password)
                 .map_err(|error| error.with_field("temporaryPassword"))?,
+            role,
+        })
+    }
+}
+
+/// An account an administrator invites under OPAQUE (ADR-011): created without a credential,
+/// with an [`Enrollment`] the person sets their password with.
+#[derive(Clone, Debug)]
+pub struct Invitee {
+    pub(crate) username: Username,
+    pub(crate) display_name: DisplayName,
+    pub(crate) role: Role,
+}
+
+impl Invitee {
+    /// Validates every field.
+    pub fn new(username: &str, display_name: &str, role: Role) -> AuthResult<Self> {
+        Ok(Self {
+            username: Username::new(username)?,
+            display_name: DisplayName::new(display_name)?,
             role,
         })
     }

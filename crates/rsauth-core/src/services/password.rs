@@ -16,12 +16,13 @@ use crate::entities::{
     NewPassword, NewUser, PasswordCredential, Principal, RegisterPolicy, Session, Subject, User,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::ports::Ports;
+use crate::ports::{OpaqueRepository, Ports};
 use crate::services::guard::{LoginGuard, Slot};
 use crate::services::inputs::{Registration, SignIn, SignedIn};
 use crate::services::mfa::MfaService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::shared::ip_key;
 use crate::services::stepup::StepUp;
 use crate::values::{AuthMethod, ClientInfo, Password, Role, SessionId, UserId, Username};
 
@@ -41,6 +42,9 @@ pub struct PasswordService {
     /// A real hash of a random password: unknown usernames are verified against it so they cost
     /// the same hashing time as real accounts. `None` while the classic protocol is off.
     dummy: Option<String>,
+    /// OPAQUE states, while both protocols run: a classic sign-in that succeeds releases the
+    /// OPAQUE attempts of the account from the same client IP that it follows.
+    records: Option<Arc<dyn OpaqueRepository>>,
 }
 
 impl PasswordService {
@@ -61,6 +65,12 @@ impl PasswordService {
             None
         };
         let step = StepUp::new(&ports, &config);
+        let protocol = config.password_protocol();
+        let records = if protocol.classic() && protocol.opaque() {
+            ports.opaque_records.clone()
+        } else {
+            None
+        };
         Ok(Self {
             ports,
             config,
@@ -70,6 +80,7 @@ impl PasswordService {
             mfa,
             step,
             dummy,
+            records,
         })
     }
 
@@ -182,6 +193,7 @@ impl PasswordService {
             slot.keep();
             return Err(self.guard.fail(client, &subject, seen).await);
         }
+        self.release(user.id, client).await?;
         let outcome = match self
             .complete(&subject, user, credential.as_ref(), client, issue)
             .await
@@ -194,6 +206,34 @@ impl PasswordService {
             tracing::info!(user_id = %signed.user.id, ip = ?client.ip(), "rsauth.login.succeeded");
         }
         Ok(outcome)
+    }
+
+    /// Whether a classic sign-in that succeeded should offer the move to OPAQUE (ADR-011): while
+    /// both protocols run (`both`). Every credential change leaves an account with exactly one
+    /// of a classic password and an OPAQUE record, so an account that just signed in with a
+    /// classic password has no OPAQUE record. The axum router answers it as `passwordUpgrade`.
+    pub fn upgradable(&self) -> bool {
+        self.records.is_some()
+    }
+
+    /// Releases the account's open OPAQUE sign-in starts from the client's IP after a correct
+    /// classic password (while both protocols run): a client that tried OPAQUE first and fell
+    /// back to the classic protocol gets back the IP failure each start counted. The account's
+    /// own count is cleared by the sign-in itself.
+    async fn release(&self, user: UserId, client: &ClientInfo) -> AuthResult<()> {
+        let (Some(records), Some(ip)) = (&self.records, client.ip()) else {
+            return Ok(());
+        };
+        let states = records
+            .release(user, ip_key(ip), self.ports.clock.now())
+            .await?;
+        for state in &states {
+            self.guard.forgive(state.ip);
+        }
+        if !states.is_empty() {
+            tracing::info!(user_id = %user, count = states.len(), "rsauth.opaque.released");
+        }
+        Ok(())
     }
 
     /// The rest of a sign-in after the correct password: clears the failures (a lock set during

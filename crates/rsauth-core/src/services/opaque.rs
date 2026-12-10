@@ -8,6 +8,12 @@
 //! is `opaque` or `both`. Sign-ins share the classic protocol's brute-force protection
 //! ([`LoginGuard`]) and its sessions (method `password`), and answer the same [`SignIn`]
 //! outcome, so a second factor still follows.
+//!
+//! The starts of registration ([`OpaqueService::register_start`]) and of an enrollment
+//! ([`OpaqueService::enroll_start`]) have no rate limit of their own here: each stores a state
+//! (deleted by `AuthService::purge` once it expires), so applications that call them without
+//! the axum router (whose public routes are rate limited per client IP) must limit them
+//! themselves, for example with [`crate::RateLimiter`].
 
 use std::sync::Arc;
 
@@ -142,7 +148,7 @@ impl OpaqueService {
             }
             other => other?,
         };
-        slot.keep();
+        let counted = slot.defer();
         let locked_until = self.guard.hold(&subject, seen).await?;
         let user_id = found.as_ref().map(|(user, _)| user.id);
         let record = found
@@ -169,11 +175,13 @@ impl OpaqueService {
         draft.state = Some(state);
         draft.failures = seen.failed_count;
         draft.locked_until = locked_until;
+        draft.ip = counted;
         self.records.start(&draft).await?;
         Ok(OpaqueStep {
             token,
             response,
             expires_at: draft.expires_at,
+            username: None,
         })
     }
 
@@ -182,7 +190,9 @@ impl OpaqueService {
     /// used token, and a record replaced meanwhile all fail with `InvalidCredentials` (or
     /// `AccountLocked` when this attempt locked the account); a disabled account fails with
     /// `Forbidden` only after the correct password. While `AUTH_MFA` is on, an account that
-    /// needs a second step gets its challenge instead of a session.
+    /// needs a second step gets its challenge instead of a session, unless its record was
+    /// replaced (a password change or reset) since the start: that change revoked the
+    /// account's challenges, and this attempt proved the old password.
     pub async fn login_finish(
         &self,
         login: &str,
@@ -211,14 +221,18 @@ impl OpaqueService {
             Err(AuthError::NotFound { .. }) => return Err(AuthError::InvalidCredentials),
             other => other?,
         }
-        self.guard.forgive(client);
+        self.guard.forgive(state.ip);
         if user.is_disabled() {
             return Err(AuthError::forbidden("This account is disabled."));
         }
-        if let Some(mfa) = &self.mfa
-            && let Some(step) = mfa.screen(&user, AuthMethod::Password, true).await?
-        {
-            return Ok(step);
+        if let Some(mfa) = &self.mfa {
+            if !self.unchanged(&user, state.identifier.as_deref()).await? {
+                tracing::info!(user_id = %user.id, "rsauth.login.superseded");
+                return Err(AuthError::InvalidCredentials);
+            }
+            if let Some(step) = mfa.screen(&user, AuthMethod::Password, true).await? {
+                return Ok(step);
+            }
         }
         let signed = self
             .sessions
@@ -260,6 +274,7 @@ impl OpaqueService {
             token,
             response,
             expires_at: draft.expires_at,
+            username: None,
         })
     }
 
@@ -323,7 +338,9 @@ impl OpaqueService {
     /// credential request) and the registration of the new one (its registration request) in
     /// one round trip. The current password counts toward the lockout as at sign-in. While the
     /// account has a second factor, the caller needs a recent `aal2` session
-    /// (`StepUpRequired`).
+    /// (`StepUpRequired`). An account without a usable OPAQUE record (a classic account, or a
+    /// record of another suite or setup) fails at once with a validation error on `current`,
+    /// before anything counts: the caller is signed in, so this reveals nothing.
     pub async fn change_start(
         &self,
         principal: &Principal,
@@ -332,24 +349,25 @@ impl OpaqueService {
         client: &ClientInfo,
     ) -> AuthResult<OpaqueChange> {
         self.step.check(principal).await?;
-        let slot = self.guard.admit(client)?;
         let Some((user, record)) = self.caller(principal).await? else {
             return Err(AuthError::Unauthorized);
         };
+        let Some(record) = record.filter(|record| self.usable(record)) else {
+            return Err(AuthError::validation(
+                "current",
+                "This account has no OPAQUE password to change.",
+            ));
+        };
+        let slot = self.guard.admit(client)?;
         let subject = Subject::User(user.id);
         let seen = self.guard.begin(&subject).await.map_err(stale)?;
-        slot.keep();
+        let counted = slot.defer();
         let locked_until = self.guard.hold(&subject, seen).await?;
-        let record = record.as_ref().filter(|record| self.usable(record));
-        let current = match record {
-            Some(record) => record.identifier.clone(),
-            None => unknown(&user.username),
-        };
         let Some((state, credential_response)) = self.server.start(
             self.secret.bytes(),
-            record.map(|record| record.record.as_slice()),
+            Some(record.record.as_slice()),
             credential_request,
-            &current,
+            &record.identifier,
         )?
         else {
             return Err(malformed("credentialRequest"));
@@ -368,6 +386,7 @@ impl OpaqueService {
         draft.state = Some(state);
         draft.failures = seen.failed_count;
         draft.locked_until = locked_until;
+        draft.ip = counted;
         self.records.start(&draft).await?;
         Ok(OpaqueChange {
             token,
@@ -413,7 +432,7 @@ impl OpaqueService {
             ));
         }
         self.lift(&subject, &state).await.map_err(stale)?;
-        self.guard.forgive(client);
+        self.guard.forgive(state.ip);
         let identifier = state.identifier.ok_or_else(broken)?;
         self.records
             .save(principal.user_id, self.new_record(identifier, record))
@@ -495,12 +514,14 @@ impl OpaqueService {
             token,
             response,
             expires_at: draft.expires_at,
+            username: None,
         })
     }
 
     /// Finishes the move to OPAQUE: stores the record and deletes the classic password in one
-    /// transaction, so the account signs in with OPAQUE only from now on (no downgrade). The
-    /// caller's sessions stay.
+    /// transaction, so the account signs in with OPAQUE only from now on (no downgrade). Like a
+    /// password change, it revokes the caller's other sessions (the current one stays) and the
+    /// account's open second-step challenges.
     pub async fn upgrade_finish(
         &self,
         principal: &Principal,
@@ -526,11 +547,82 @@ impl OpaqueService {
             .save(principal.user_id, self.new_record(identifier, record))
             .await
             .map_err(stale)?;
-        tracing::info!(user_id = %principal.user_id, "rsauth.password.upgraded");
+        let revoked = self
+            .ports
+            .sessions
+            .delete_all(principal.user_id, principal.session_id)
+            .await?;
+        self.step.revoke(principal.user_id).await?;
+        tracing::info!(user_id = %principal.user_id, revoked, "rsauth.password.upgraded");
         Ok(())
     }
 
-    /// Deletes server states of protocol runs that expired; returns how many.
+    /// Starts an enrollment: the first OPAQUE password of an account an administrator invited
+    /// or reset ([`crate::AdminService::invite`], [`crate::AdminService::enroll`]), with the
+    /// enrollment token the administrator handed out and the client's registration request.
+    /// The token is checked, not spent: it stays usable until a finish stores a record with
+    /// it, so a client that loses the second round trip can start again. An unknown, expired,
+    /// spent, or replaced token fails with a validation error on `enrollment`. The answer names
+    /// the account's username.
+    pub async fn enroll_start(&self, enrollment: &str, request: &[u8]) -> AuthResult<OpaqueStep> {
+        let now = self.ports.clock.now();
+        let hash = self.ports.tokens.hash(enrollment);
+        let Some((user, offer)) = self.records.enrollment(&hash, now).await? else {
+            return Err(expired_enrollment());
+        };
+        let identifier = self.identifier();
+        let Some(response) = self
+            .server
+            .register(self.secret.bytes(), request, &identifier)?
+        else {
+            return Err(malformed("registrationRequest"));
+        };
+        let (token, mut draft) = self.draft(OpaquePurpose::Enroll);
+        draft.user_id = Some(user.id);
+        draft.username = Some(user.username.clone());
+        draft.identifier = Some(identifier);
+        draft.enrollment = Some(hash);
+        draft.expires_at = draft.expires_at.min(offer.expires_at);
+        self.records.start(&draft).await?;
+        Ok(OpaqueStep {
+            token,
+            response,
+            expires_at: draft.expires_at,
+            username: Some(user.username),
+        })
+    }
+
+    /// Finishes an enrollment: spends the enrollment token and stores the record in one
+    /// transaction (any classic password goes with it). Fails with a validation error on
+    /// `registration` for an unknown, expired, or used state, and on `enrollment` when the
+    /// token was spent, expired, or replaced by a newer one meanwhile. No session: the person
+    /// signs in with the new password next, so a second factor still applies.
+    pub async fn enroll_finish(&self, registration: &str, upload: &[u8]) -> AuthResult<()> {
+        let record = self
+            .server
+            .record(upload)
+            .ok_or_else(|| malformed("registrationRecord"))?;
+        let state = self
+            .take(registration, OpaquePurpose::Enroll, None)
+            .await?
+            .ok_or_else(|| expired("registration"))?;
+        let (Some(user), Some(identifier), Some(enrollment)) =
+            (state.user_id, state.identifier, state.enrollment)
+        else {
+            return Err(broken());
+        };
+        if !self
+            .records
+            .enroll(user, &enrollment, self.new_record(identifier, record))
+            .await?
+        {
+            return Err(expired_enrollment());
+        }
+        tracing::info!(user_id = %user, protocol = "opaque", "rsauth.password.enrolled");
+        Ok(())
+    }
+
+    /// Deletes server states of protocol runs and enrollments that expired; returns how many.
     pub async fn purge(&self) -> AuthResult<u64> {
         self.records.purge(self.ports.clock.now()).await
     }
@@ -589,12 +681,7 @@ impl OpaqueService {
     /// Withdraws a new session whose record was replaced while the sign-in ran (a password
     /// change or reset revoked the account's sessions before this one existed).
     async fn confirm(&self, signed: &SignedIn, identifier: Option<&[u8]>) -> AuthResult<()> {
-        let current = self.records.find(&signed.user.username).await?;
-        let unchanged = current.is_some_and(|(user, record)| {
-            user.id == signed.user.id
-                && record.as_ref().map(|record| record.identifier.as_slice()) == identifier
-        });
-        if unchanged {
+        if self.unchanged(&signed.user, identifier).await? {
             return Ok(());
         }
         self.sessions.withdraw(signed).await?;
@@ -604,6 +691,15 @@ impl OpaqueService {
             "rsauth.login.superseded"
         );
         Err(AuthError::InvalidCredentials)
+    }
+
+    /// Whether `user` still has the record whose credential `identifier` the sign-in proved.
+    async fn unchanged(&self, user: &User, identifier: Option<&[u8]>) -> AuthResult<bool> {
+        let current = self.records.find(&user.username).await?;
+        Ok(current.is_some_and(|(found, record)| {
+            found.id == user.id
+                && record.as_ref().map(|record| record.identifier.as_slice()) == identifier
+        }))
     }
 
     /// A new state for `purpose` with its token, expiring in a minute.
@@ -619,6 +715,8 @@ impl OpaqueService {
             state: None,
             failures: 0,
             locked_until: None,
+            enrollment: None,
+            ip: None,
             created_at: now,
             expires_at: now + TimeDelta::seconds(STATE_TTL_SECS),
         };
@@ -691,6 +789,13 @@ fn malformed(field: &str) -> AuthError {
 
 fn expired(field: &str) -> AuthError {
     AuthError::validation(field, "This step expired or was already used. Start again.")
+}
+
+fn expired_enrollment() -> AuthError {
+    AuthError::validation(
+        "enrollment",
+        "This enrollment expired or was already used. Ask an administrator for a new one.",
+    )
 }
 
 fn broken() -> AuthError {

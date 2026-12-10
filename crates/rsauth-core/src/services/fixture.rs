@@ -26,8 +26,13 @@ impl Harness {
     /// The services with `config` (which must enable password sign-in) plus the test setup
     /// token.
     pub async fn with(config: AuthConfigBuilder) -> Self {
+        Self::on(Fakes::new(), config).await
+    }
+
+    /// The services with `config` over existing `fakes`: a restart with other settings over
+    /// the same storage.
+    pub async fn on(fakes: Fakes, config: AuthConfigBuilder) -> Self {
         let config = config.setup_token(SETUP).build().expect("valid config");
-        let fakes = Fakes::new();
         let admin = AdminService::new(fakes.ports(), &config);
         let auth = AuthService::new(fakes.ports(), config)
             .await

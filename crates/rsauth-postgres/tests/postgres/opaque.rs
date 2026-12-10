@@ -1,14 +1,20 @@
 //! `SqlxOpaqueRepository`: OPAQUE self-registration decides the first administrator under the
 //! shared lock, a record round-trips and replaces the classic credential, a replacement keeps
-//! `created_at`, states are taken once and only for their purpose before they expire, purge
-//! deletes expired states, and deleting an account takes its record and states.
+//! `created_at`, a classic password set deletes the record, states are taken once and only for
+//! their purpose before they expire, a classic sign-in releases the sign-in states of its
+//! account and IP, enrollments are spent once and replaced by newer ones, credential changes
+//! of one account queue on its row, purge deletes expired states and enrollments, and deleting
+//! an account takes its record, states, and enrollment.
+
+use std::net::IpAddr;
+use std::time::Duration;
 
 use rsauth_core::{
-    AuthError, NewRecord, OpaquePurpose, OpaqueRepository, OpaqueState, RegisterPolicy, Role,
-    TokenHash, UserId, UserRepository, Username,
+    AuthError, NewRecord, OpaqueEnrollment, OpaquePurpose, OpaqueRepository, OpaqueState,
+    RegisterPolicy, Role, TokenHash, UserId, UserRepository, Username,
 };
 use rsauth_postgres::{SqlxOpaqueRepository, SqlxUserRepository};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::support::{at, create, new_user};
 
@@ -37,9 +43,36 @@ fn state(seed: u8, purpose: OpaquePurpose, user: Option<UserId>) -> OpaqueState 
         state: Some(vec![seed; 192]),
         failures: 3,
         locked_until: Some(at(10)),
+        enrollment: None,
+        ip: Some((address("203.0.113.7"), at(0))),
         created_at: at(0),
         expires_at: at(1),
     }
+}
+
+fn address(text: &str) -> IpAddr {
+    text.parse().expect("valid address")
+}
+
+fn enrollment(seed: u8, user: UserId, minutes: i64) -> OpaqueEnrollment {
+    OpaqueEnrollment {
+        user_id: user,
+        token_hash: TokenHash::new([seed; TokenHash::LEN]),
+        created_at: at(0),
+        expires_at: at(minutes),
+    }
+}
+
+async fn count(pool: &PgPool, table: &str) -> i64 {
+    let query = match table {
+        "credentials" => "SELECT count(*) FROM auth.opaque_credentials",
+        "passwords" => "SELECT count(*) FROM auth.password_credentials",
+        _ => "SELECT count(*) FROM auth.opaque_enrollments",
+    };
+    sqlx::query_scalar(query)
+        .fetch_one(pool)
+        .await
+        .expect("counted")
 }
 
 async fn states(pool: &PgPool) -> i64 {
@@ -149,8 +182,27 @@ async fn a_saved_record_replaces_the_classic_credential(pool: PgPool) {
         .expect_err("an unknown suite");
     assert!(matches!(rejected, AuthError::Internal { .. }));
 
-    assert!(records.delete(alice.id).await.expect("deleted"));
-    assert!(!records.delete(alice.id).await.expect("deleted once"));
+    // A classic password set (a change, or an administrator's reset) deletes the record in the
+    // same transaction, whatever the protocol.
+    users
+        .set_password(alice.id, "new-hash".to_owned(), at(10))
+        .await
+        .expect("set");
+    let (_, stored) = OpaqueRepository::find(&records, &name)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert!(stored.is_none(), "the old OPAQUE password cannot come back");
+    let (_, classic) = UserRepository::find(&users, &name)
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(classic.expect("a classic credential").hash, "new-hash");
+    let missing = users
+        .set_password(UserId::generate(), "hash".to_owned(), at(10))
+        .await
+        .expect_err("no account");
+    assert!(matches!(missing, AuthError::NotFound { .. }), "{missing:?}");
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -188,6 +240,8 @@ async fn states_are_taken_once_for_their_purpose_before_they_expire(pool: PgPool
     assert_eq!(taken.state, Some(vec![1; 192]));
     assert_eq!(taken.failures, 3);
     assert_eq!(taken.locked_until, Some(at(10)));
+    assert_eq!(taken.ip, Some((address("203.0.113.7"), at(0))));
+    assert_eq!(taken.enrollment, None);
     assert_eq!((taken.created_at, taken.expires_at), (at(0), at(1)));
     assert!(
         records
@@ -203,6 +257,8 @@ async fn states_are_taken_once_for_their_purpose_before_they_expire(pool: PgPool
         username: None,
         identifier: None,
         state: None,
+        ip: None,
+        enrollment: Some(TokenHash::new([9; TokenHash::LEN])),
         ..state(2, OpaquePurpose::Register, None)
     };
     records.start(&unknown).await.expect("stored");
@@ -239,4 +295,231 @@ async fn deleting_an_account_takes_its_record_and_states(pool: PgPool) {
         .expect("counted");
     assert_eq!(count, 0);
     assert_eq!(states(&pool).await, 0);
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_classic_sign_in_releases_its_accounts_states_from_its_ip(pool: PgPool) {
+    let records = SqlxOpaqueRepository::new(pool.clone());
+    let users = SqlxUserRepository::new(pool.clone());
+    let alice = create(&users, "alice", Role::User).await;
+    let bob = create(&users, "bob", Role::User).await;
+    records
+        .start(&state(1, OpaquePurpose::Login, Some(alice.id)))
+        .await
+        .expect("stored");
+    let elsewhere = OpaqueState {
+        ip: Some((address("2001:db8::"), at(0))),
+        ..state(2, OpaquePurpose::Login, Some(alice.id))
+    };
+    records.start(&elsewhere).await.expect("stored");
+    records
+        .start(&state(3, OpaquePurpose::Change, Some(alice.id)))
+        .await
+        .expect("stored");
+    records
+        .start(&state(4, OpaquePurpose::Login, Some(bob.id)))
+        .await
+        .expect("stored");
+    let released = records
+        .release(alice.id, address("203.0.113.7"), at(0))
+        .await
+        .expect("released");
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].token_hash, TokenHash::new([1; TokenHash::LEN]));
+    assert_eq!(released[0].ip, Some((address("203.0.113.7"), at(0))));
+    assert_eq!(
+        states(&pool).await,
+        3,
+        "other IPs, purposes, and accounts stay"
+    );
+    let ipv6 = records
+        .release(alice.id, address("2001:db8::"), at(0))
+        .await
+        .expect("released");
+    assert_eq!(ipv6.len(), 1);
+    assert!(
+        records
+            .release(bob.id, address("203.0.113.7"), at(1))
+            .await
+            .expect("released")
+            .is_empty(),
+        "expired"
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn enrollments_are_spent_once_and_replaced_by_newer_ones(pool: PgPool) {
+    let records = SqlxOpaqueRepository::new(pool.clone());
+    let users = SqlxUserRepository::new(pool.clone());
+    let invited = new_user("Bob", Role::Manager);
+    let id = invited.id;
+    let bob = records
+        .invite(invited, &enrollment(1, id, 60))
+        .await
+        .expect("invited");
+    assert_eq!(bob.role, Role::Manager);
+    assert_eq!(count(&pool, "passwords").await, 0, "no credential");
+    let taken = records
+        .invite(
+            new_user("bob", Role::User),
+            &enrollment(2, UserId::generate(), 60),
+        )
+        .await
+        .expect_err("taken");
+    assert!(matches!(taken, AuthError::UsernameTaken));
+    assert_eq!(count(&pool, "enrollments").await, 1);
+
+    let first = TokenHash::new([1; TokenHash::LEN]);
+    let (user, found) = records
+        .enrollment(&first, at(0))
+        .await
+        .expect("reads")
+        .expect("open");
+    assert_eq!(user.id, bob.id);
+    assert_eq!(found, enrollment(1, id, 60));
+    assert!(
+        records
+            .enrollment(&first, at(60))
+            .await
+            .expect("reads")
+            .is_none(),
+        "expired"
+    );
+    assert!(
+        !records
+            .enroll(bob.id, &first, record(1, 60))
+            .await
+            .expect("refused"),
+        "expired at the finish"
+    );
+    assert!(
+        records
+            .enroll(bob.id, &first, record(1, 5))
+            .await
+            .expect("spent")
+    );
+    assert_eq!(count(&pool, "enrollments").await, 0);
+    assert_eq!(count(&pool, "credentials").await, 1);
+    assert!(
+        !records
+            .enroll(bob.id, &first, record(2, 6))
+            .await
+            .expect("refused"),
+        "used once"
+    );
+
+    // A reset deletes the record and any classic password and replaces the enrollment.
+    users
+        .set_password(bob.id, "hash".to_owned(), at(7))
+        .await
+        .expect("set");
+    records.reset(&enrollment(3, id, 60)).await.expect("reset");
+    records
+        .reset(&enrollment(4, id, 60))
+        .await
+        .expect("replaced");
+    assert_eq!(count(&pool, "credentials").await, 0);
+    assert_eq!(count(&pool, "passwords").await, 0);
+    assert_eq!(count(&pool, "enrollments").await, 1);
+    let third = TokenHash::new([3; TokenHash::LEN]);
+    assert!(
+        records
+            .enrollment(&third, at(0))
+            .await
+            .expect("reads")
+            .is_none()
+    );
+    assert!(
+        !records
+            .enroll(bob.id, &third, record(3, 8))
+            .await
+            .expect("refused"),
+        "replaced"
+    );
+    let missing = records
+        .reset(&enrollment(5, UserId::generate(), 60))
+        .await
+        .expect_err("no account");
+    assert!(matches!(missing, AuthError::NotFound { .. }), "{missing:?}");
+
+    // A credential set by other means voids the enrollment.
+    users
+        .set_password(bob.id, "hash".to_owned(), at(9))
+        .await
+        .expect("set");
+    assert_eq!(count(&pool, "enrollments").await, 0);
+    records.reset(&enrollment(6, id, 60)).await.expect("reset");
+    records.save(bob.id, record(6, 9)).await.expect("saved");
+    assert_eq!(count(&pool, "enrollments").await, 0);
+
+    // Purge deletes expired enrollments with the states.
+    records.reset(&enrollment(7, id, 1)).await.expect("reset");
+    assert_eq!(records.purge(at(2)).await.expect("purged"), 1);
+    records.reset(&enrollment(8, id, 60)).await.expect("reset");
+    assert!(users.delete(bob.id).await.expect("deleted"));
+    assert_eq!(count(&pool, "enrollments").await, 0);
+}
+
+/// A move to OPAQUE (`save`) and an administrator's reset to a classic password
+/// (`set_password`) of the same account queue on its row: held back by a transaction that holds
+/// the row, both wait, and the account ends up with exactly one credential.
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn credential_changes_of_one_account_queue_on_its_row(pool: PgPool) {
+    let records = SqlxOpaqueRepository::new(pool.clone());
+    let users = SqlxUserRepository::new(pool.clone());
+    let alice = create(&users, "alice", Role::User).await;
+    for round in 0..3_u8 {
+        let mut gate = PgConnection::connect_with(&pool.connect_options())
+            .await
+            .expect("gate connected");
+        sqlx::query("BEGIN")
+            .execute(&mut gate)
+            .await
+            .expect("began");
+        sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+            .bind(alice.id.as_uuid())
+            .execute(&mut gate)
+            .await
+            .expect("row held");
+        let save = {
+            let records = records.clone();
+            tokio::spawn(async move { records.save(alice.id, record(round, 1)).await })
+        };
+        let reset = {
+            let users = users.clone();
+            tokio::spawn(
+                async move { users.set_password(alice.id, "hash".to_owned(), at(1)).await },
+            )
+        };
+        let mut blocked = 0;
+        for _ in 0..1000 {
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut gate)
+                .await
+                .expect("cleared");
+            blocked = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&mut gate)
+            .await
+            .expect("counted");
+            if blocked >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(blocked, 2, "both changes wait for the row");
+        sqlx::query("COMMIT")
+            .execute(&mut gate)
+            .await
+            .expect("released");
+        save.await.expect("joined").expect("saved");
+        reset.await.expect("joined").expect("set");
+        let credentials = count(&pool, "credentials").await + count(&pool, "passwords").await;
+        assert_eq!(credentials, 1, "exactly one credential in round {round}");
+    }
 }

@@ -62,6 +62,15 @@ impl Slot<'_> {
     pub fn keep(mut self) {
         self.counted = None;
     }
+
+    /// Keeps the attempt as a failure of its client IP for now, and returns the IP key and the
+    /// start of the window it counts in (`None` for a client without a known IP), so a later
+    /// request that proves the password gives back exactly this slot with
+    /// [`LoginGuard::forgive`]. For OPAQUE, whose sign-in proves the password in a second
+    /// request.
+    pub fn defer(mut self) -> Option<(IpAddr, DateTime<Utc>)> {
+        self.counted.take()
+    }
 }
 
 impl Drop for Slot<'_> {
@@ -216,19 +225,13 @@ impl LoginGuard {
         );
     }
 
-    /// Gives back one failure of the client's IP in the current window: an OPAQUE sign-in
-    /// counts against the IP when it starts and proves the password in a later request.
-    pub fn forgive(&self, client: &ClientInfo) {
-        let Some(ip) = client.ip() else {
-            return;
-        };
-        let key = ip_key(ip);
-        let mut ips = lock(&self.ips);
-        if let Some(failures) = ips.get_mut(&key) {
-            failures.count = failures.count.saturating_sub(1);
-            if failures.count == 0 {
-                ips.remove(&key);
-            }
+    /// Gives back the failure a deferred slot ([`Slot::defer`]) kept: the same IP key, and only
+    /// while its window still runs (a later window starts from zero anyway). An OPAQUE sign-in
+    /// counts against the IP when it starts and proves the password in a later request, which
+    /// may come from another address.
+    pub fn forgive(&self, counted: Option<(IpAddr, DateTime<Utc>)>) {
+        if let Some((key, start)) = counted {
+            self.release(key, start);
         }
     }
 
@@ -401,6 +404,44 @@ mod tests {
         guard.admit(&attacker).expect("new window").keep();
         drop(old);
         assert_eq!(counted(&guard, "203.0.113.7"), 1);
+    }
+
+    #[test]
+    fn forgiving_gives_back_exactly_the_deferred_slot() {
+        let (fakes, guard) = guard(&AuthConfig::default());
+        let first = guard
+            .admit(&client("203.0.113.7"))
+            .expect("admitted")
+            .defer();
+        guard
+            .admit(&client("198.51.100.1"))
+            .expect("admitted")
+            .keep();
+        // Proven from another address: the slot of the start is given back, not this one.
+        guard.forgive(first);
+        assert_eq!(counted(&guard, "203.0.113.7"), 0);
+        assert_eq!(counted(&guard, "198.51.100.1"), 1);
+        // A slot of an earlier window gives nothing back in the next one.
+        let old = guard
+            .admit(&client("203.0.113.7"))
+            .expect("admitted")
+            .defer();
+        fakes.clock.advance(TimeDelta::minutes(16));
+        guard
+            .admit(&client("203.0.113.7"))
+            .expect("admitted")
+            .keep();
+        guard.forgive(old);
+        assert_eq!(counted(&guard, "203.0.113.7"), 1);
+        // Clients without a known IP have nothing to give back.
+        assert!(
+            guard
+                .admit(&ClientInfo::default())
+                .expect("admitted")
+                .defer()
+                .is_none()
+        );
+        guard.forgive(None);
     }
 
     #[test]

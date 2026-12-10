@@ -2,6 +2,7 @@
 //! (ADR-011). Every byte string here is opaque to the core: the OPAQUE port makes and reads it.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -66,8 +67,9 @@ impl fmt::Debug for NewRecord {
     }
 }
 
-/// What a protocol run started for: a sign-in, a new account, a password change, or the move
-/// of a classic password to OPAQUE.
+/// What a protocol run started for: a sign-in, a new account, a password change, the move of a
+/// classic password to OPAQUE, or the first password of an account an administrator invited or
+/// reset (an enrollment).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum OpaquePurpose {
@@ -75,6 +77,7 @@ pub enum OpaquePurpose {
     Register,
     Change,
     Upgrade,
+    Enroll,
 }
 
 impl OpaquePurpose {
@@ -84,6 +87,7 @@ impl OpaquePurpose {
             Self::Register => "register",
             Self::Change => "change",
             Self::Upgrade => "upgrade",
+            Self::Enroll => "enroll",
         }
     }
 }
@@ -103,6 +107,7 @@ impl FromStr for OpaquePurpose {
             "register" => Ok(Self::Register),
             "change" => Ok(Self::Change),
             "upgrade" => Ok(Self::Upgrade),
+            "enroll" => Ok(Self::Enroll),
             _ => Err(AuthError::internal(
                 "rsauth.opaque.purpose-unknown",
                 format!("unknown OPAQUE state purpose {value:?}"),
@@ -118,7 +123,7 @@ impl FromStr for OpaquePurpose {
 pub struct OpaqueState {
     pub token_hash: TokenHash,
     pub purpose: OpaquePurpose,
-    /// The account: the one signing in (when it exists) or changing its password.
+    /// The account: the one signing in (when it exists), changing its password, or enrolling.
     pub user_id: Option<UserId>,
     /// The username a sign-in or a new account runs for.
     pub username: Option<Username>,
@@ -133,6 +138,12 @@ pub struct OpaqueState {
     /// The lock this sign-in's reservation set when it reached the threshold, lifted again
     /// when it proves the password.
     pub locked_until: Option<DateTime<Utc>>,
+    /// An enrollment's: the hash of the enrollment token it runs under, spent at the finish.
+    pub enrollment: Option<TokenHash>,
+    /// The client IP key the start counted a failure against (a sign-in or a password change),
+    /// with the start of that failure window, so a proven password gives back exactly that
+    /// slot. `None` when the client's IP was unknown.
+    pub ip: Option<(IpAddr, DateTime<Utc>)>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -145,6 +156,28 @@ impl fmt::Debug for OpaqueState {
             .field("user_id", &self.user_id)
             .field("failures", &self.failures)
             .field("locked_until", &self.locked_until)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An account's pending enrollment (ADR-011): a single-use token an administrator handed out
+/// with a new account or a password reset, with which the user registers an OPAQUE password.
+/// Only the token's hash is stored; a newer enrollment of the account replaces it.
+#[derive(Clone, Eq, PartialEq)]
+pub struct OpaqueEnrollment {
+    pub user_id: UserId,
+    pub token_hash: TokenHash,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for OpaqueEnrollment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueEnrollment")
+            .field("user_id", &self.user_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()

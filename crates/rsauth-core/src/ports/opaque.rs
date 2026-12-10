@@ -3,11 +3,14 @@
 //! the classic password operations that hand an account over to OPAQUE) use them, and only
 //! while `AUTH_PASSWORD_PROTOCOL` includes OPAQUE (ADR-011).
 
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
-    NewRecord, NewUser, OpaquePurpose, OpaqueRecord, OpaqueState, RegisterPolicy, User,
+    NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueState, RegisterPolicy,
+    User,
 };
 use crate::error::AuthResult;
 use crate::values::{TokenHash, UserId, Username};
@@ -57,8 +60,13 @@ pub trait OpaqueServer: Send + Sync {
     fn finish(&self, state: &[u8], finalization: &[u8]) -> bool;
 }
 
-/// Storage for OPAQUE records (`auth.opaque_credentials`) and the server's states between
-/// round trips (`auth.opaque_states`).
+/// Storage for OPAQUE records (`auth.opaque_credentials`), the server's states between round
+/// trips (`auth.opaque_states`), and the enrollments administrators hand out
+/// (`auth.opaque_enrollments`).
+///
+/// Every write that changes an account's credentials (here, and `UserRepository::set_password`)
+/// runs in one transaction that first locks the account's row, so concurrent changes queue and
+/// an account never ends up with both a classic password and an OPAQUE record.
 #[async_trait]
 pub trait OpaqueRepository: Send + Sync {
     /// The account and its OPAQUE record (if any), matched case-insensitively.
@@ -76,13 +84,41 @@ pub trait OpaqueRepository: Send + Sync {
     ) -> AuthResult<User>;
 
     /// Stores the account's record (or replaces it, keeping `created_at`) and deletes its
-    /// classic password credential, in one transaction, so the account cannot sign in with the
-    /// classic protocol again. `NotFound` when the account is missing.
+    /// classic password credential and any pending enrollment, in one transaction, so the
+    /// account cannot sign in with the classic protocol again. `NotFound` when the account is
+    /// missing.
     async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()>;
 
-    /// Deletes the account's record (an administrator's reset to a classic password); `false`
-    /// when it had none.
-    async fn delete(&self, user: UserId) -> AuthResult<bool>;
+    /// Creates an account an administrator invites: no credential, only `enrollment` (for
+    /// `user.id`), in one transaction. `UsernameTaken` when the username is in use.
+    async fn invite(&self, user: NewUser, enrollment: &OpaqueEnrollment) -> AuthResult<User>;
+
+    /// An administrator's reset to an enrollment: deletes the account's record and classic
+    /// password and stores `enrollment` in place of any earlier one, in one transaction.
+    /// `NotFound` when the account is missing.
+    async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()>;
+
+    /// The account and its enrollment stored under `hash`, if it has not expired at `at`.
+    async fn enrollment(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(User, OpaqueEnrollment)>>;
+
+    /// Spends the account's enrollment stored under `hash` (unexpired at `record.at`) and stores
+    /// the record in place of any credential, in one transaction; `false` (nothing changed)
+    /// when no such enrollment is left: used, expired, or replaced by a newer one.
+    async fn enroll(&self, user: UserId, hash: &TokenHash, record: NewRecord) -> AuthResult<bool>;
+
+    /// Deletes and returns the account's open sign-in states that counted a failure against
+    /// the client IP key `ip` (unexpired at `at`): a classic sign-in that succeeded releases
+    /// the OPAQUE attempts it follows.
+    async fn release(
+        &self,
+        user: UserId,
+        ip: IpAddr,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Vec<OpaqueState>>;
 
     /// Stores a state under its token hash.
     async fn start(&self, state: &OpaqueState) -> AuthResult<()>;
@@ -96,6 +132,6 @@ pub trait OpaqueRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> AuthResult<Option<OpaqueState>>;
 
-    /// Deletes states that expired before `before`; returns how many.
+    /// Deletes states and enrollments that expired before `before`; returns how many.
     async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64>;
 }
