@@ -9,6 +9,7 @@ mod identities;
 mod mfa;
 mod migrate;
 mod newer;
+mod passkeys;
 mod replays;
 mod services;
 mod sessions;

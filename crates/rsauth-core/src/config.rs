@@ -7,6 +7,7 @@ mod email;
 mod mfa;
 mod microsoft;
 mod oidc;
+mod webauthn;
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
 };
 pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
+pub use crate::config::webauthn::{WebAuthnBuilder, WebAuthnConfig};
 
 const METHODS: &str = "AUTH_METHODS";
 const REGISTRATION_OPEN: &str = "AUTH_REGISTRATION_OPEN";
@@ -42,7 +44,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 48] = [
+const ORDER: [&str; 52] = [
     METHODS,
     REGISTRATION_OPEN,
     VAULT,
@@ -89,6 +91,10 @@ const ORDER: [&str; 48] = [
     mfa::TOTP_SKEW,
     mfa::MAX_FAILURES,
     mfa::LOCK_MINUTES,
+    webauthn::WEBAUTHN,
+    webauthn::RP_ID,
+    webauthn::RP_NAME,
+    webauthn::ORIGINS,
     FAILURE_WINDOW,
     TOUCH_INTERVAL,
 ];
@@ -866,6 +872,70 @@ mod tests {
                 "AUTH_MFA_MAX_FAILURES",
                 "AUTH_MFA_LOCK_MINUTES"
             ]
+        );
+    }
+
+    #[test]
+    fn reads_the_relying_party_only_while_security_keys_are_on() {
+        let base = [("AUTH_MFA", "true"), ("AUTH_MFA_KEY", MFA_KEY)];
+        let off = AuthConfig::parse(&env(&[
+            base[0],
+            base[1],
+            ("AUTH_WEBAUTHN_RP_ID", "not a domain"),
+        ]))
+        .expect("valid");
+        assert!(off.mfa().expect("on").webauthn().is_none());
+        let on = AuthConfig::parse(&env(&[
+            base[0],
+            base[1],
+            ("AUTH_MFA_ISSUER", "Example"),
+            ("AUTH_MFA_WEBAUTHN", "true"),
+            ("AUTH_WEBAUTHN_RP_ID", "example.com"),
+            (
+                "AUTH_WEBAUTHN_ORIGINS",
+                "https://example.com, http://localhost:4000",
+            ),
+        ]));
+        // http is accepted only for localhost, which is not under example.com.
+        assert_eq!(on.expect_err("localhost").fields, ["AUTH_WEBAUTHN_ORIGINS"]);
+        let on = AuthConfig::parse(&env(&[
+            base[0],
+            base[1],
+            ("AUTH_MFA_ISSUER", "Example"),
+            ("AUTH_MFA_WEBAUTHN", "true"),
+            ("AUTH_WEBAUTHN_RP_ID", "example.com"),
+            (
+                "AUTH_WEBAUTHN_ORIGINS",
+                "https://example.com, https://app.example.com",
+            ),
+        ]))
+        .expect("valid");
+        let webauthn = on.mfa().and_then(MfaConfig::webauthn).expect("keys on");
+        assert_eq!(webauthn.rp_id(), "example.com");
+        assert_eq!(webauthn.rp_name(), "Example");
+        assert_eq!(webauthn.origins().len(), 2);
+        assert_eq!(
+            fields(&[
+                base[0],
+                ("AUTH_MFA_KEY", "short"),
+                ("AUTH_MFA_WEBAUTHN", "true"),
+            ]),
+            [
+                "AUTH_MFA_KEY",
+                "AUTH_WEBAUTHN_RP_ID",
+                "AUTH_WEBAUTHN_ORIGINS"
+            ]
+        );
+        assert_eq!(
+            fields(&[
+                base[0],
+                base[1],
+                ("AUTH_MFA_TOTP_SKEW", "6"),
+                ("AUTH_MFA_WEBAUTHN", "true"),
+                ("AUTH_WEBAUTHN_RP_ID", "example.com"),
+                ("AUTH_WEBAUTHN_ORIGINS", "https://other.org"),
+            ]),
+            ["AUTH_MFA_TOTP_SKEW", "AUTH_WEBAUTHN_ORIGINS"]
         );
     }
 

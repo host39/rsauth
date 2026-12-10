@@ -12,6 +12,7 @@ mod identities;
 mod keyed;
 mod mailer;
 mod mfa;
+mod passkeys;
 mod replays;
 mod sessions;
 mod tokens;
@@ -27,6 +28,7 @@ pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
 pub use crate::ports::keyed::KeyedHasher;
 pub use crate::ports::mailer::{Mail, Mailer};
 pub use crate::ports::mfa::{MfaCrypto, MfaRepository};
+pub use crate::ports::passkeys::{PasskeyRepository, PasskeyVerifier};
 pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
 pub use crate::ports::tokens::TokenIssuer;
@@ -39,7 +41,7 @@ pub use crate::ports::vaults::{Digest, VaultRepository};
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
 /// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`], [`Ports::mfa`],
-/// [`Ports::mfa_crypto`]),
+/// [`Ports::mfa_crypto`], [`Ports::passkeys`], [`Ports::webauthn`]),
 /// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
@@ -77,6 +79,12 @@ pub struct Ports {
     pub mfa: Option<Arc<dyn MfaRepository>>,
     /// The cipher and MACs of two-factor authentication; needed while it is on.
     pub mfa_crypto: Option<Arc<dyn MfaCrypto>>,
+    /// Security keys and their ceremonies; needed while they are a second factor
+    /// (`AUTH_MFA_WEBAUTHN`).
+    pub passkeys: Option<Arc<dyn PasskeyRepository>>,
+    /// The WebAuthn checks; needed while security keys are a second factor (the `rsauth`
+    /// facade fills it from its `webauthn` feature when it is not set).
+    pub webauthn: Option<Arc<dyn PasskeyVerifier>>,
 }
 
 impl Ports {
@@ -104,6 +112,8 @@ impl Ports {
             digest: None,
             mfa: None,
             mfa_crypto: None,
+            passkeys: None,
+            webauthn: None,
         }
     }
 
@@ -174,6 +184,20 @@ impl Ports {
     #[must_use]
     pub fn mfa_crypto(mut self, crypto: Arc<dyn MfaCrypto>) -> Self {
         self.mfa_crypto = Some(crypto);
+        self
+    }
+
+    /// The storage of security keys.
+    #[must_use]
+    pub fn passkeys(mut self, passkeys: Arc<dyn PasskeyRepository>) -> Self {
+        self.passkeys = Some(passkeys);
+        self
+    }
+
+    /// The WebAuthn checks of security keys.
+    #[must_use]
+    pub fn webauthn(mut self, verifier: Arc<dyn PasskeyVerifier>) -> Self {
+        self.webauthn = Some(verifier);
         self
     }
 

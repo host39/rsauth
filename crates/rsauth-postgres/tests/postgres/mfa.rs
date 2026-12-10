@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use chrono::TimeDelta;
 use rsauth_core::{
-    Assurance, AuthMethod, Factors, MfaChallenge, MfaPurpose, MfaRepository, Reservation, Role,
-    SessionRepository, TokenHash, TotpFactor, User, UserId, UserRepository,
+    Assurance, AuthMethod, Factors, MfaChallenge, MfaPurpose, MfaRepository, Removal, Reservation,
+    Role, SessionRepository, TokenHash, TotpFactor, User, UserId, UserRepository,
 };
 use rsauth_postgres::{SqlxMfaRepository, SqlxSessionRepository, SqlxUserRepository};
 use sqlx::PgPool;
@@ -298,8 +298,16 @@ async fn recovery_codes_work_once_and_only_with_an_authenticator(pool: PgPool) {
             .expect("old code")
     );
     // Removing the authenticator deletes the codes too.
-    assert!(repo.remove(user.id).await.expect("removed"));
-    assert!(!repo.remove(user.id).await.expect("nothing left"));
+    assert_eq!(
+        repo.remove(user.id, false, true).await.expect("removed"),
+        Removal::Removed
+    );
+    assert_eq!(
+        repo.remove(user.id, false, true)
+            .await
+            .expect("nothing left"),
+        Removal::Missing
+    );
     assert_eq!(
         repo.factors(user.id).await.expect("read"),
         Factors::default()

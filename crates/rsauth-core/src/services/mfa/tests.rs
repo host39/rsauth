@@ -12,7 +12,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
 use crate::config::{AuthConfig, EmailConfig, MfaBuilder, MfaConfig};
-use crate::entities::{Factors, Lockout, MfaChallenge, Reservation, TotpFactor, read_code};
+use crate::entities::{
+    Factors, Lockout, MfaChallenge, Removal, Reservation, TotpFactor, read_code,
+};
 use crate::ports::{Clock, MfaCrypto, MfaRepository};
 use crate::services::fixture::{Harness, PASSWORD, SETUP, client, client_at};
 use crate::services::{AuthService, NewAccount, SignIn};
@@ -920,7 +922,7 @@ impl MfaRepository for Sealed {
     async fn advance(&self, _: &TotpFactor, _: i64, _: Option<&[u8]>) -> AuthResult<bool> {
         panic!("{SEALED}")
     }
-    async fn remove(&self, _: UserId) -> AuthResult<bool> {
+    async fn remove(&self, _: UserId, _: bool, _: bool) -> AuthResult<Removal> {
         panic!("{SEALED}")
     }
     async fn replace_codes(
@@ -1002,7 +1004,9 @@ async fn while_off_there_is_no_service_and_no_port_is_touched() {
     let ports = fakes
         .ports()
         .mfa(Arc::new(Sealed))
-        .mfa_crypto(Arc::new(Sealed));
+        .mfa_crypto(Arc::new(Sealed))
+        .passkeys(Arc::new(crate::services::mfa::keys::tests::SealedKeys))
+        .webauthn(Arc::new(crate::services::mfa::keys::tests::SealedKeys));
     let config = AuthConfig::builder()
         .methods(vec![AuthMethod::Password, AuthMethod::Email])
         .email(email_settings())

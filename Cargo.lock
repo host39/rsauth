@@ -1229,6 +1229,7 @@ dependencies = [
  "rsauth-oidc",
  "rsauth-postgres",
  "rsauth-vault",
+ "rsauth-webauthn",
  "serde_json",
  "sqlx",
  "thiserror",
@@ -1265,6 +1266,7 @@ name = "rsauth-contracts"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rsauth-core",
  "serde",
  "serde_json",
  "ts-rs",
@@ -1387,6 +1389,16 @@ dependencies = [
  "serde-wasm-bindgen",
  "wasm-bindgen",
  "zeroize",
+]
+
+[[package]]
+name = "rsauth-webauthn"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rsauth-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
