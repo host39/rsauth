@@ -2,6 +2,11 @@
 import type { VaultSlotRequest } from "./VaultSlotRequest";
 
 /**
- * `POST /auth/vault`: a new vault, sealed for epoch 1.
+ * `POST /auth/vault`: a new vault, sealed for its start epoch (`epoch`, 1 when absent).
  */
-export type CreateVaultRequest = { kid: string, verifier: string, seal: string, slots: Array<VaultSlotRequest>, };
+export type CreateVaultRequest = { kid: string, verifier: string, seal: string, slots: Array<VaultSlotRequest>, 
+/**
+ * The epoch the vault starts at and is sealed for (`GET /auth/vault/next`); 1 when absent.
+ * Must be above the epoch of the account's last disabled vault.
+ */
+epoch?: number, };

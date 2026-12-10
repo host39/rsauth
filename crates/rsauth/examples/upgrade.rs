@@ -471,7 +471,7 @@ async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result
         keys.passphrase(&mut random, &first, "Passphrase", VAULT_PASSPHRASE)?,
         keys.recovery(&mut random, &second, "Paper", &recovery)?,
     ];
-    let request = keys.create(slots)?;
+    let request = keys.create(slots, 1)?;
     let inputs = request
         .slots
         .iter()

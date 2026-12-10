@@ -209,6 +209,7 @@ fn email_routes() -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
 fn vault_routes() -> OpenApiRouter<AuthState> {
     OpenApiRouter::default()
         .routes(routes!(vault::get, vault::create, vault::change))
+        .routes(routes!(vault::next))
         .routes(routes!(vault::rotate))
         .routes(routes!(vault::disable))
         .routes(routes!(vault::used))

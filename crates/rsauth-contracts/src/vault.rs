@@ -118,9 +118,9 @@ pub struct VaultResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-/// `POST /auth/vault`: a new vault, sealed for epoch 1.
+/// `POST /auth/vault`: a new vault, sealed for its start epoch (`epoch`, 1 when absent).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schema(as = rsauth::CreateVaultRequest)]
 pub struct CreateVaultRequest {
@@ -128,6 +128,19 @@ pub struct CreateVaultRequest {
     pub verifier: String,
     pub seal: String,
     pub slots: Vec<VaultSlotRequest>,
+    /// The epoch the vault starts at and is sealed for (`GET /auth/vault/next`); 1 when absent.
+    /// Must be above the epoch of the account's last disabled vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<i64>,
+}
+
+/// `GET /auth/vault/next`: the epoch a new vault of the caller starts at.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::VaultNextResponse)]
+pub struct VaultNextResponse {
+    pub epoch: i64,
 }
 
 /// `PATCH /auth/vault`: one atomic change of the slots (removals, then replacements, then

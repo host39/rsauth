@@ -41,6 +41,8 @@ struct State {
     replays: HashMap<TokenHash, DateTime<Utc>>,
     /// End-to-end encryption vaults, by account.
     vaults: HashMap<UserId, Vault>,
+    /// The epoch of each account's last deleted vault.
+    retired: HashMap<UserId, i64>,
     /// Authenticators, by account.
     totp: HashMap<UserId, TotpFactor>,
     /// Recovery codes: account, hash, and when it was used.
@@ -294,6 +296,7 @@ impl UserRepository for MemoryStore {
         state.sessions.retain(|_, session| session.user_id != id);
         state.identities.retain(|_, user| *user != id);
         state.vaults.remove(&id);
+        state.retired.remove(&id);
         state.totp.remove(&id);
         state.codes.retain(|(user, _, _)| *user != id);
         state
@@ -743,10 +746,16 @@ impl VaultRepository for MemoryStore {
             .is_some_and(|stored| stored.epoch == epoch && stored.created_at == created_at)
         {
             state.vaults.remove(&user);
+            let retired = state.retired.entry(user).or_default();
+            *retired = (*retired).max(epoch);
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    async fn retired(&self, user: UserId) -> AuthResult<i64> {
+        Ok(self.open()?.retired.get(&user).copied().unwrap_or(0))
     }
 
     async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> AuthResult<bool> {

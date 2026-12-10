@@ -132,11 +132,14 @@ pub fn security_key_slot(
     write(&slot)
 }
 
-/// The `POST /auth/vault` body for `slots`.
+/// The `POST /auth/vault` body for `slots`, sealed for the start epoch `epoch` (1 or more).
 #[wasm_bindgen(js_name = createVault)]
-pub fn create_vault(keys_text: &str, slots: JsValue) -> Result<JsValue, JsValue> {
+pub fn create_vault(keys_text: &str, slots: JsValue, epoch: f64) -> Result<JsValue, JsValue> {
     let slots: Vec<Slot> = read(slots)?;
-    write(&keys(keys_text)?.create(slots).map_err(thrown)?)
+    let epoch = crate::epoch(epoch)
+        .filter(|epoch| *epoch >= 1)
+        .ok_or_else(|| invalid("epoch must be a whole number from 1."))?;
+    write(&keys(keys_text)?.create(slots, epoch).map_err(thrown)?)
 }
 
 /// What unlocks a slot, as the wrapper passes it.

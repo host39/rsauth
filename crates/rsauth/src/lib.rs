@@ -167,7 +167,7 @@ pub mod contracts {
     };
     pub use rsauth_contracts::{
         ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
-        VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+        VaultNextResponse, VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
     };
     pub use rsauth_contracts::{
         MfaChallengeResponse, MfaCodeRequest, MfaFactor, MfaStatus, MfaSummaryResponse,
