@@ -1146,7 +1146,7 @@ The older `login`, `verify_code`, and `verify_token` keep returning `SignedIn` a
 | Delete recovery codes | `mfa().clear(&principal, code, &client)` | `DELETE /auth/mfa/recovery-codes` |
 | Current state | `mfa().summary(&user, principal.method)`; `required` is `false` for Microsoft and OpenID Connect callers | `mfa` in `GET /auth/me` |
 
-`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request (or, with security keys on, a key's assertion: the `code` parameter takes anything that converts into `MfaProof`, and the routes take `{ "credential": ... }` instead of `{ "code": ... }`). While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. An account whose role is in `AUTH_MFA_REQUIRED_ROLES` and has no factor yet (it registered, or signed in before MFA was turned on) gets `401 MFA_ENROLLMENT_REQUIRED` for those operations instead: send the person to enrollment (`begin` and `confirm` stay open to it), then retry.
+`begin` needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`), or, while the account has a security key, a step-up (`401 STEP_UP_REQUIRED`: step up with the key, then retry). Removing the authenticator and both recovery code operations need a step-up and a fresh code in the request (or, with security keys on, a key's assertion: the `code` parameter takes anything that converts into `MfaProof`, and the routes take `{ "credential": ... }` instead of `{ "code": ... }`). While an account has a factor, changing the password, starting an address change, administrator writes, and vault writes answer `401 STEP_UP_REQUIRED` unless the session signed in with two factors or stepped up within `AUTH_RECENT_SIGNIN_MINUTES`: ask for a code, call step-up, and retry. An account whose role is in `AUTH_MFA_REQUIRED_ROLES` and has no factor yet (it registered, or signed in before MFA was turned on) gets `401 MFA_ENROLLMENT_REQUIRED` for those operations instead: send the person to enrollment (`begin` and `confirm` stay open to it), then retry.
 
 A password change, an administrator's change to the account (a reset, disabling it, a role change), and signing out the other sessions also delete the account's open challenges, so a first step that passed before cannot finish after.
 
@@ -1160,7 +1160,9 @@ With `AUTH_MFA_WEBAUTHN=true`, security keys and passkeys (WebAuthn) are a secon
 2. Set `AUTH_MFA_WEBAUTHN=true`, `AUTH_WEBAUTHN_RP_ID` (your site's domain, for example `example.com`; keys work on it and its subdomains, and changing it later makes every key unusable), and `AUTH_WEBAUTHN_ORIGINS` (the exact origins the web app runs on, for example `https://app.example.com`; `http://localhost:4000` works for development). `AUTH_WEBAUTHN_RP_NAME` defaults to `AUTH_MFA_ISSUER`.
 3. The migration `20261210120000_create_passkeys` runs with `rsauth::migrate`. With custom ports, also set `Ports::passkeys`.
 
-A key is a primary factor like the authenticator app: recovery codes stay valid while either exists, `LAST_FACTOR` protects the last one of a required role, and a role in `AUTH_MFA_REQUIRED_ROLES` can enroll a key instead of an authenticator. Registering or removing a key signs out the other sessions; removing one needs a step-up and a fresh factor, renaming a step-up. Failed assertions count toward the same lockout as wrong codes. Turning `AUTH_MFA_WEBAUTHN` off again removes the routes, but accounts that hold keys still need their second step, so they finish it with the authenticator or a recovery code.
+A key is a primary factor like the authenticator app: recovery codes stay valid while either exists, `LAST_FACTOR` protects the last one of a required role, and a role in `AUTH_MFA_REQUIRED_ROLES` can enroll a key instead of an authenticator. Registering or removing a key signs out the other sessions; removing one needs a step-up and a fresh factor, renaming a step-up. Failed assertions count toward the same lockout as wrong codes. Turning `AUTH_MFA_WEBAUTHN` off again removes the routes, but accounts that hold keys still need their second step (fail closed): they finish it with the authenticator or a recovery code when they have one, and an account whose only factor is a key and that has no recovery codes is locked out until keys are turned back on. While keys are off, a stored key does not count as the factor that stays, so a required role cannot remove its authenticator (`LAST_FACTOR`).
+
+Generate recovery codes right after the first key is registered (`mfa().generate(&principal, &assertion, &client)` with a fresh assertion, or `POST /auth/mfa/recovery-codes` with `{ "credential": ... }`) and ask the person to store them: they are the way back when the keys are lost or turned off.
 
 | Operation | Method | Route (axum) |
 | --- | --- | --- |
@@ -1205,36 +1207,36 @@ const session = signInBodySchema.parse(
 
 For a step-up or a change, POST to `authRoutes.webauthnStepUpBegin`, run `navigator.credentials.get` the same way, and send `{ credential }` to `authRoutes.webauthnStepUpFinish` or as the body of the change (for example `DELETE authRoutes.passkey(id)`). Each begin call opens one ceremony for 5 minutes; a newer begin of the same kind replaces it, and a finish without an open ceremony answers `INVALID_CODE`.
 
-**Without axum.** Build the options JSON from `CreationOptions` and `RequestOptions` (binary fields as base64url without padding; `rsauth::contracts` has the DTOs with the `contracts` feature), and turn the browser's JSON back into core types with `Attestation::decode` and `Assertion::decode`, which check the encoding and sizes and fail with `VALIDATION_ERROR` on the field:
+**Without axum.** Turn on the facade's `contracts` feature: it converts the core's options into the WebAuthn Level 3 JSON the browser expects (`WebAuthnCreationOptions::from(&options)`, `WebAuthnRequestOptions::from(&options)`, with the core's policy: `attestation: "none"`, `residentKey: "preferred"`, the `credProps` extension, `userVerification: "preferred"`), and the browser's JSON back into core types with `Attestation::try_from(&credential)` and `Assertion::try_from(&credential)`. Those run the same shape checks as the axum routes (`type` is `public-key`, `id` equals `rawId`) and decode the base64url fields with their size limits, failing with `VALIDATION_ERROR` on the field. `PasskeyResponse::from(&key)` lists a key.
 
 ```rust,ignore
+use rsauth::contracts::{
+    PasskeyResponse, WebAuthnCreationOptions, WebAuthnRegisterRequest, WebAuthnRequestOptions,
+    WebAuthnVerifyRequest,
+};
 use rsauth::{Assertion, Attestation};
 
 let mfa = auth.mfa().expect("mfa on");
-// Registration: send `options` to the browser as PublicKeyCredentialCreationOptionsJSON.
+// Registration: answer the begin request with the options JSON.
 let options = mfa.register_options(&principal).await?;
-let response = Attestation::decode(
-    &body.raw_id,
-    &body.response.client_data_json,
-    &body.response.attestation_object,
-    body.response.transports,
-    body.client_extension_results.cred_props.and_then(|props| props.rk),
-)?;
+let json = serde_json::to_value(WebAuthnCreationOptions::from(&options))?;
+// The finish request: `{ "credential": credential.toJSON(), "label": "..." }`.
+let body: WebAuthnRegisterRequest = serde_json::from_slice(&request_body)?;
+let response = Attestation::try_from(&body.credential)?;
 let key = mfa.register(&principal, &response, body.label.as_deref()).await?;
+let listed = PasskeyResponse::from(&key);
 
 // Second step of sign-in.
 let options = mfa.sign_in_options(&challenge, &client).await?;
-let assertion = Assertion::decode(
-    &credential.raw_id,
-    &credential.response.client_data_json,
-    &credential.response.authenticator_data,
-    &credential.response.signature,
-    credential.response.user_handle.as_deref(),
-)?;
-let signed = mfa.verify(&challenge, &assertion, &client).await?;
+let json = serde_json::to_value(WebAuthnRequestOptions::from(&options))?;
+let body: WebAuthnVerifyRequest = serde_json::from_slice(&request_body)?;
+let assertion = Assertion::try_from(&body.credential)?;
+let signed = mfa.verify(&body.challenge, &assertion, &client).await?;
 ```
 
-Check that the credential's `id` equals its `rawId` and its `type` is `public-key` before decoding, as the axum routes do. In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fakes::new().ports()` wires): `FakeKeys::attestation` and `FakeKeys::assertion` build responses for a challenge, and `RsAuthBuilder::webauthn_verifier` (feature `testing`) uses it against a real database.
+Without the `contracts` feature, read the JSON yourself, call `rsauth::check_credential(kind, id, raw_id)` first, then `Attestation::decode` or `Assertion::decode` with the base64url text fields, and build the options JSON from `CreationOptions` and `RequestOptions` with `rsauth::base64url::encode` for the binary fields and the policy constants `CreationOptions::ATTESTATION`, `CreationOptions::RESIDENT_KEY`, `CreationOptions::CRED_PROPS`, and `options.verification()`.
+
+In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fakes::new().ports()` wires): `FakeKeys::attestation` and `FakeKeys::assertion` build responses for a challenge, and `RsAuthBuilder::webauthn_verifier` (feature `testing`) uses it against a real database.
 
 ### Know the Trade-Offs
 
