@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::Clock;
 use crate::request::unknown_client;
-use crate::services::shared::{MAX_ENTRIES, ip_key, lock};
+use crate::services::shared::{MAX_ENTRIES, OVERFLOW, ip_key, lock};
 
 /// One client's bucket: `tokens` as of `updated`.
 #[derive(Clone, Copy, Debug)]
@@ -63,18 +63,13 @@ impl RateLimiter {
         let now = self.clock.now();
         let capacity = self.capacity;
         let rate = capacity / self.period;
-        let key = ip_key(ip);
+        let mut key = ip_key(ip);
         let mut buckets = lock(&self.buckets);
         if !buckets.contains_key(&key) && buckets.len() >= MAX_ENTRIES {
             // A full bucket behaves like a missing one, so idle clients can go.
             buckets.retain(|_, bucket| bucket.level(now, rate, capacity) < capacity);
-            if buckets.len() >= MAX_ENTRIES
-                && let Some(oldest) = buckets
-                    .iter()
-                    .min_by_key(|(_, bucket)| bucket.updated)
-                    .map(|(ip, _)| *ip)
-            {
-                buckets.remove(&oldest);
+            if buckets.len() >= MAX_ENTRIES {
+                key = OVERFLOW;
             }
         }
         let bucket = buckets.entry(key).or_insert(Bucket {
@@ -199,5 +194,22 @@ mod tests {
         clock.advance(TimeDelta::minutes(1));
         limiter.check(ip("198.51.100.1")).expect("fresh bucket");
         assert_eq!(lock(&limiter.buckets).len(), 1);
+    }
+
+    #[test]
+    fn a_full_map_never_drops_a_live_bucket() {
+        let (_, limiter) = limiter(1);
+        limiter.check(ip("192.0.2.1")).expect("first request");
+        for index in 1..MAX_ENTRIES {
+            let index = u32::try_from(index).expect("small") + (10 << 24);
+            limiter
+                .check(Some(IpAddr::V4(index.into())))
+                .expect("fresh bucket");
+        }
+        // New clients share one bucket while the map is full of live ones.
+        limiter.check(ip("198.51.100.1")).expect("overflow bucket");
+        assert!(limiter.check(ip("198.51.100.2")).is_err());
+        // The first client's bucket is still there, still empty.
+        assert!(limiter.check(ip("192.0.2.1")).is_err());
     }
 }

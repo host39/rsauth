@@ -424,8 +424,12 @@ impl VaultService {
     pub async fn disable(&self, principal: &Principal, epoch: i64, proof: &str) -> AuthResult<()> {
         approved(principal)?;
         self.step.check(principal).await?;
-        self.unlocked(principal, proof, epoch).await?;
-        if !self.vaults.delete(principal.user_id, epoch).await? {
+        let current = self.unlocked(principal, proof, epoch).await?;
+        if !self
+            .vaults
+            .delete(principal.user_id, epoch, current.created_at)
+            .await?
+        {
             return Err(AuthError::VaultConflict);
         }
         tracing::info!(user_id = %principal.user_id, "rsauth.vault.disabled");

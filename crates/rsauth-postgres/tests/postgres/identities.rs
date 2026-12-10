@@ -327,7 +327,7 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
     );
     fakes.oidc.accept(
-        "id.jane.2",
+        "id.jane-2",
         FakeVerifier::openid("sub-jane", Some("Jane.Doe"), Some("Jane Doe"), NONCE),
     );
     // Another subject with the same preferred username is another person.
@@ -389,7 +389,7 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
         "used on another instance"
     );
     let again = oidc
-        .sign_in("id.jane.2", NONCE, &client)
+        .sign_in("id.jane-2", NONCE, &client)
         .await
         .expect("again");
     assert_eq!(again.user.id, jane.user.id);

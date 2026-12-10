@@ -704,7 +704,7 @@ impl VaultRepository for MemoryStore {
     async fn save(&self, vault: &Vault, epoch: i64) -> AuthResult<bool> {
         let mut state = self.open()?;
         match state.vaults.get_mut(&vault.user_id) {
-            Some(stored) if stored.epoch == epoch => {
+            Some(stored) if stored.epoch == epoch && stored.created_at == vault.created_at => {
                 *stored = vault.clone();
                 stored.slots.sort_by_key(|slot| slot.id);
                 Ok(true)
@@ -713,12 +713,17 @@ impl VaultRepository for MemoryStore {
         }
     }
 
-    async fn delete(&self, user: UserId, epoch: i64) -> AuthResult<bool> {
+    async fn delete(
+        &self,
+        user: UserId,
+        epoch: i64,
+        created_at: DateTime<Utc>,
+    ) -> AuthResult<bool> {
         let mut state = self.open()?;
         if state
             .vaults
             .get(&user)
-            .is_some_and(|stored| stored.epoch == epoch)
+            .is_some_and(|stored| stored.epoch == epoch && stored.created_at == created_at)
         {
             state.vaults.remove(&user);
             Ok(true)

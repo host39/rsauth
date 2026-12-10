@@ -175,10 +175,34 @@ pub fn open(header: JsValue, id: &str, secret: JsValue) -> Result<String, JsValu
 /// highest epoch the application stored (`Rollback`).
 #[wasm_bindgen]
 pub fn check(keys_text: &str, header: JsValue, seen: f64) -> Result<(), JsValue> {
+    let seen = epoch(seen).ok_or_else(|| invalid("seen must be a whole number from 0."))?;
     let header: Header = read(header)?;
-    keys(keys_text)?
-        .current(&header, seen as i64)
-        .map_err(thrown)
+    keys(keys_text)?.current(&header, seen).map_err(thrown)
+}
+
+/// The largest integer a JavaScript number holds exactly (`Number.MAX_SAFE_INTEGER`).
+const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+/// An epoch from JavaScript: a whole number from 0 to `Number.MAX_SAFE_INTEGER`. Anything else
+/// (`NaN` from `undefined`, a fraction, a negative number) would quietly turn the check off.
+fn epoch(seen: f64) -> Option<i64> {
+    (seen.fract() == 0.0 && (0.0..=MAX_SAFE).contains(&seen)).then_some(seen as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epochs_must_be_whole_safe_numbers() {
+        assert_eq!(epoch(0.0), Some(0));
+        assert_eq!(epoch(-0.0), Some(0));
+        assert_eq!(epoch(7.0), Some(7));
+        assert_eq!(epoch(MAX_SAFE), Some(9_007_199_254_740_991));
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1.5, MAX_SAFE + 2.0] {
+            assert_eq!(epoch(bad), None, "{bad}");
+        }
+    }
 }
 
 /// What a change does to the slots.
