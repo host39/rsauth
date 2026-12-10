@@ -369,3 +369,209 @@ async fn deleting_a_referenced_account_answers_409(pool: PgPool) {
     let (status, _) = send(&router, "GET", &uri, Some(&root), None).await;
     assert_eq!(status, StatusCode::OK, "the account is still there");
 }
+
+/// Security keys over HTTP on Postgres: registration, the key as the second step of sign-in,
+/// and removal with a fresh assertion, through the facade's Postgres key storage. The verifier
+/// is `FakeKeys` (`RsAuthBuilder::webauthn_verifier`), so no authenticator is needed.
+#[cfg(feature = "testing")]
+#[sqlx::test(migrations = false)]
+#[ignore = "requires Postgres: run make test-db"]
+async fn serves_security_keys_on_postgres(pool: PgPool) {
+    use std::sync::Arc;
+
+    use rsauth::testing::FakeKeys;
+    use rsauth::{MfaConfig, WebAuthnConfig};
+
+    /// base64url without padding, as browsers write binary fields.
+    fn encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let triple = chunk.iter().enumerate().fold(0u32, |acc, (index, byte)| {
+                acc | (u32::from(*byte) << (16 - 8 * index))
+            });
+            for index in 0..=chunk.len() {
+                let sextet = (triple >> (18 - 6 * index)) & 0x3f;
+                out.push(char::from(
+                    ALPHABET[usize::try_from(sextet).expect("small")],
+                ));
+            }
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let (mut bits, mut count, mut bytes) = (0u32, 0, Vec::new());
+        for symbol in text.bytes() {
+            let value = ALPHABET
+                .iter()
+                .position(|candidate| *candidate == symbol)
+                .expect("base64url");
+            bits = (bits << 6) | u32::try_from(value).expect("small");
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                bytes.push(u8::try_from((bits >> count) & 0xff).expect("byte"));
+            }
+        }
+        bytes
+    }
+
+    let challenge = |options: &Value| decode(options["data"]["challenge"].as_str().expect("set"));
+    let assertion = |options: &Value, count: u32| {
+        let made = FakeKeys::assertion(b"key-1", b"public-1", &challenge(options), count);
+        json!({
+            "id": encode(&made.credential_id),
+            "rawId": encode(&made.credential_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": encode(&made.client_data),
+                "authenticatorData": encode(&made.authenticator_data),
+                "signature": encode(&made.signature),
+            },
+        })
+    };
+
+    rsauth::migrate(&pool).await.expect("migrated");
+    let relying_party =
+        WebAuthnConfig::builder("example.com", vec!["https://example.com".to_owned()])
+            .build()
+            .expect("valid relying party");
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .mfa(
+            MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                .webauthn(relying_party)
+                .build()
+                .expect("valid"),
+        )
+        .build()
+        .expect("valid config");
+    let auth = RsAuth::builder()
+        .pool(pool.clone())
+        .config(config)
+        .webauthn_verifier(Arc::new(FakeKeys))
+        .build()
+        .await
+        .expect("built");
+    let router = app(&auth);
+    let registration = json!({
+        "username": "root",
+        "password": PASSWORD,
+        "displayName": "Root",
+        "setupToken": SETUP,
+    });
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/api/auth/register",
+        None,
+        Some(registration),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let token = body["data"]["token"].as_str().expect("token").to_owned();
+    let (status, options) = send(
+        &router,
+        "POST",
+        "/api/auth/mfa/webauthn/register/begin",
+        Some(&token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let made = FakeKeys::attestation(b"key-1", b"public-1", &challenge(&options));
+    let credential = json!({
+        "id": encode(&made.credential_id),
+        "rawId": encode(&made.credential_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": encode(&made.client_data),
+            "attestationObject": encode(&made.attestation_object),
+            "transports": ["usb"],
+        },
+        "clientExtensionResults": { "credProps": { "rk": false } },
+    });
+    let (status, key) = send(
+        &router,
+        "POST",
+        "/api/auth/mfa/webauthn/register/finish",
+        Some(&token),
+        Some(json!({ "credential": credential })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    assert_eq!(key["data"]["label"], "Security key");
+    assert_eq!(key["data"]["discoverable"], false);
+
+    let login = json!({ "username": "root", "password": PASSWORD });
+    let (status, step) = send(&router, "POST", "/api/auth/login", None, Some(login)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{step}");
+    let factors = step["data"]["factors"].as_array().expect("factors").clone();
+    assert!(factors.contains(&json!("webauthn")), "{factors:?}");
+    let step = step["data"]["challenge"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let (status, options) = send(
+        &router,
+        "POST",
+        "/api/auth/mfa/webauthn/begin",
+        None,
+        Some(json!({ "challenge": step })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    // An authenticator without a counter answers zero, which passes while the stored one is zero.
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/api/auth/mfa/webauthn/finish",
+        None,
+        Some(json!({ "challenge": step, "credential": assertion(&options, 0) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a zero counter is allowed: {body}");
+    let signed = body["data"]["token"].as_str().expect("token").to_owned();
+
+    let (status, options) = send(
+        &router,
+        "POST",
+        "/api/auth/mfa/step-up/webauthn/begin",
+        Some(&signed),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let path = format!(
+        "/api/auth/mfa/webauthn/{}",
+        key["data"]["id"].as_str().expect("id")
+    );
+    let (status, body) = send(
+        &router,
+        "DELETE",
+        &path,
+        Some(&signed),
+        Some(json!({ "credential": assertion(&options, 5) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, list) = send(
+        &router,
+        "GET",
+        "/api/auth/mfa/webauthn",
+        Some(&signed),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 0);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.webauthn_challenges")
+        .fetch_one(&pool)
+        .await
+        .expect("counted");
+    assert_eq!(left, 0, "every ceremony was single use");
+}

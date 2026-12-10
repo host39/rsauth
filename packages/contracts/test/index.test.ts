@@ -20,6 +20,8 @@ import {
   mfaVerifyRequestSchema,
   microsoftSetupRequestSchema,
   oidcSessionRequestSchema,
+  passkeyListBodySchema,
+  passkeyRenameRequestSchema,
   recoveryCodesBodySchema,
   registerRequestSchema,
   retryAfterSecs,
@@ -34,6 +36,10 @@ import {
   userListBodySchema,
   vaultBodySchema,
   vaultSlotRequestSchema,
+  webauthnCreationBodySchema,
+  webauthnRegisterRequestSchema,
+  webauthnRequestBodySchema,
+  webauthnVerifyRequestSchema,
 } from "@rsauth/contracts";
 
 const admin = {
@@ -349,16 +355,16 @@ test("two-factor sign-in answers a challenge and skips unknown factor kinds", ()
   for (const code of ["MFA_LOCKED", "STEP_UP_REQUIRED", "LAST_FACTOR"] as const) {
     assert.ok(AUTH_ERROR_CODES.includes(code));
   }
-  assert.deepEqual(MFA_FACTORS, ["totp", "recovery_code"]);
+  assert.deepEqual(MFA_FACTORS, ["totp", "webauthn", "recovery_code"]);
   const body = mfaChallengeBodySchema.parse({
     data: {
       status: "mfa_required",
       challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
-      factors: ["webauthn", "totp", "recovery_code"],
+      factors: ["push", "totp", "webauthn", "recovery_code"],
       expiresAt: "2026-12-06T18:20:34.680729334Z",
     },
   });
-  assert.deepEqual(body.data.factors, ["totp", "recovery_code"]);
+  assert.deepEqual(body.data.factors, ["totp", "webauthn", "recovery_code"]);
   const status = { ...body.data, status: "something_new" };
   assert.equal(mfaChallengeBodySchema.safeParse({ data: status }).success, false);
 });
@@ -407,12 +413,148 @@ test("two-factor responses parse", () => {
   assert.equal(setup.data.secret, "JBSWY3DPEHPK3PXP");
   const codes = recoveryCodesBodySchema.parse({ data: { codes: ["ABCDE-FGHJK"] } });
   assert.deepEqual(codes.data.codes, ["ABCDE-FGHJK"]);
-  const summary = { factors: ["totp", "webauthn"], recoveryCodes: 9, required: true };
+  const summary = { factors: ["totp", "push", "webauthn"], recoveryCodes: 9, required: true };
   const user = userBodySchema.parse({ data: { ...admin, mfa: summary } });
-  assert.deepEqual(user.data.mfa, { factors: ["totp"], recoveryCodes: 9, required: true });
+  assert.deepEqual(user.data.mfa, {
+    factors: ["totp", "webauthn"],
+    recoveryCodes: 9,
+    required: true,
+  });
   assert.equal(userBodySchema.parse({ data: admin }).data.mfa, undefined);
   assert.equal(
     retryAfterSecs({ error: "Locked.", code: "MFA_LOCKED", details: { retryAfterSecs: 900 } }),
     900
   );
+});
+
+/** An assertion as Chrome's `credential.toJSON()` writes it. */
+const assertion = {
+  id: "q2bqIGWkWXPWwpRtt5HtGg",
+  rawId: "q2bqIGWkWXPWwpRtt5HtGg",
+  type: "public-key",
+  authenticatorAttachment: "cross-platform",
+  response: {
+    clientDataJSON: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0",
+    authenticatorData: "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MBAAAABQ",
+    signature: "MEUCIQDx",
+    userHandle: null,
+  },
+  clientExtensionResults: { appid: false },
+};
+
+test("security key routes and requests follow WebAuthn Level 3 JSON", () => {
+  assert.equal(authRoutes.webauthnBegin, "/auth/mfa/webauthn/begin");
+  assert.equal(authRoutes.webauthnStepUpFinish, "/auth/mfa/step-up/webauthn/finish");
+  assert.equal(authRoutes.webauthnRegisterBegin, "/auth/mfa/webauthn/register/begin");
+  assert.equal(authRoutes.passkey("a b"), "/auth/mfa/webauthn/a%20b");
+  const verify = webauthnVerifyRequestSchema.parse({
+    challenge: "a-challenge",
+    credential: assertion,
+  });
+  assert.equal(verify.credential.response.userHandle, undefined);
+  assert.equal(verify.credential.authenticatorAttachment, "cross-platform");
+  const unknownAttachment = webauthnVerifyRequestSchema.parse({
+    challenge: "c",
+    credential: { ...assertion, authenticatorAttachment: "wearable" },
+  });
+  assert.equal(unknownAttachment.credential.authenticatorAttachment, undefined);
+  assert.deepEqual(verify.credential.clientExtensionResults, {});
+  const mismatched = { ...assertion, id: "AQID" };
+  assert.equal(
+    webauthnVerifyRequestSchema.safeParse({ challenge: "c", credential: mismatched }).success,
+    false
+  );
+  const padded = { ...assertion, response: { ...assertion.response, signature: "MEUCIQDx==" } };
+  assert.equal(
+    webauthnVerifyRequestSchema.safeParse({ challenge: "c", credential: padded }).success,
+    false
+  );
+  assert.equal(mfaCodeRequestSchema.safeParse({ credential: assertion }).success, true);
+  assert.equal(
+    issue(mfaCodeRequestSchema.safeParse({ code: "123456", credential: assertion })),
+    "Enter a code or use a security key."
+  );
+  assert.equal(issue(mfaCodeRequestSchema.safeParse({})), "Enter a code or use a security key.");
+  const registration = webauthnRegisterRequestSchema.parse({
+    label: "  Desk key ",
+    credential: {
+      id: "AQID",
+      rawId: "AQID",
+      type: "public-key",
+      authenticatorAttachment: null,
+      response: {
+        clientDataJSON: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0",
+        attestationObject: "o2NmbXRkbm9uZQ",
+        transports: ["usb"],
+        publicKeyAlgorithm: -7,
+      },
+      clientExtensionResults: { credProps: { rk: true } },
+    },
+  });
+  assert.equal(registration.label, "Desk key");
+  assert.equal(registration.credential.clientExtensionResults?.credProps?.rk, true);
+  assert.equal(issue(passkeyRenameRequestSchema.safeParse({ label: " " })), "Enter a name.");
+});
+
+test("security key responses parse", () => {
+  const creation = webauthnCreationBodySchema.parse({
+    data: {
+      rp: { id: "example.com", name: "Example" },
+      user: { id: "AZLnNf7Bc4WQLZelXn_4lA", name: "admin", displayName: "Admin" },
+      challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      pubKeyCredParams: [
+        { type: "public-key", alg: -7 },
+        { type: "public-key", alg: -8 },
+        { type: "public-key", alg: -257 },
+      ],
+      timeout: 300000,
+      excludeCredentials: [{ type: "public-key", id: "AQID", transports: ["usb"] }],
+      authenticatorSelection: {
+        residentKey: "preferred",
+        requireResidentKey: false,
+        userVerification: "preferred",
+      },
+      attestation: "none",
+      extensions: { credProps: true },
+      hints: ["security-key"],
+    },
+  });
+  assert.equal(creation.data.rp.id, "example.com");
+  assert.equal(creation.data.excludeCredentials.length, 1);
+  // What `PublicKeyCredential.parseCreationOptionsFromJSON` takes, checked by `tsc`.
+  const creationJson: PublicKeyCredentialCreationOptionsJSON = creation.data;
+  assert.equal(creationJson.attestation, "none");
+  const unknownLevel = {
+    ...creation.data,
+    authenticatorSelection: { ...creation.data.authenticatorSelection, userVerification: "always" },
+  };
+  assert.equal(webauthnCreationBodySchema.safeParse({ data: unknownLevel }).success, false);
+  const request = webauthnRequestBodySchema.parse({
+    data: {
+      challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      timeout: 300000,
+      rpId: "example.com",
+      allowCredentials: [{ type: "public-key", id: "AQID" }],
+      userVerification: "preferred",
+    },
+  });
+  assert.equal(request.data.allowCredentials[0]?.id, "AQID");
+  const requestJson: PublicKeyCredentialRequestOptionsJSON = request.data;
+  assert.equal(requestJson.userVerification, "preferred");
+  const keys = passkeyListBodySchema.parse({
+    items: [
+      {
+        id: "01a21911-ec12-7385-902d-97a55e7cf894",
+        credentialId: "AQID",
+        label: "Desk key",
+        transports: ["usb", "nfc"],
+        backupEligible: false,
+        backupState: false,
+        discoverable: true,
+        createdAt: "2026-12-06T18:15:34.353004Z",
+      },
+    ],
+    total: 1,
+  });
+  assert.equal(keys.items[0]?.lastUsedAt, undefined);
 });

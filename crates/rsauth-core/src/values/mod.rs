@@ -25,7 +25,7 @@ pub use crate::values::client::ClientInfo;
 pub use crate::values::display_name::DisplayName;
 pub use crate::values::email::Email;
 pub use crate::values::factor::FactorKind;
-pub use crate::values::ids::{ChallengeId, SessionId, UserId};
+pub use crate::values::ids::{ChallengeId, PasskeyId, SessionId, UserId};
 pub use crate::values::ip_range::IpRange;
 pub use crate::values::method::{Assurance, AuthMethod};
 pub use crate::values::page::Page;

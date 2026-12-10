@@ -1,11 +1,11 @@
-//! `FactorKind`: the kinds of second factor (ADR-008).
+//! `FactorKind`: the kinds of second factor (ADR-008, ADR-009).
 
 use std::fmt;
 
 use crate::values::AuthMethod;
 
-/// A kind of second factor. `webauthn` (security keys and passkeys) comes in a later release,
-/// so match with a wildcard arm; clients skip a kind they do not know.
+/// A kind of second factor. More may come in later releases, so match with a wildcard arm;
+/// clients skip a kind they do not know.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum FactorKind {
@@ -13,6 +13,9 @@ pub enum FactorKind {
     Totp,
     /// A single-use recovery code, valid only while a primary factor exists.
     RecoveryCode,
+    /// A security key or passkey (WebAuthn, ADR-009). A primary factor; an account may hold
+    /// several.
+    WebAuthn,
 }
 
 impl FactorKind {
@@ -20,6 +23,7 @@ impl FactorKind {
         match self {
             Self::Totp => "totp",
             Self::RecoveryCode => "recovery_code",
+            Self::WebAuthn => "webauthn",
         }
     }
 
@@ -28,6 +32,7 @@ impl FactorKind {
         match self {
             Self::Totp => AuthMethod::Totp,
             Self::RecoveryCode => AuthMethod::RecoveryCode,
+            Self::WebAuthn => AuthMethod::WebAuthn,
         }
     }
 }
@@ -46,6 +51,8 @@ mod tests {
     fn kinds_name_their_session_method() {
         assert_eq!(FactorKind::Totp.method(), AuthMethod::Totp);
         assert_eq!(FactorKind::RecoveryCode.method(), AuthMethod::RecoveryCode);
+        assert_eq!(FactorKind::WebAuthn.method(), AuthMethod::WebAuthn);
         assert_eq!(FactorKind::RecoveryCode.to_string(), "recovery_code");
+        assert_eq!(FactorKind::WebAuthn.to_string(), "webauthn");
     }
 }

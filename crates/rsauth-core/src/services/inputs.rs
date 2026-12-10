@@ -4,9 +4,38 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::entities::{Session, User, UserPatch};
+use crate::entities::{Assertion, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Password, Role, SessionToken, Username};
+
+/// A fresh second factor: a current authenticator code or an unused recovery code, or an
+/// assertion of a security key (ADR-009) answering the ceremony that
+/// `MfaService::step_up_options` (or, at sign-in, `MfaService::sign_in_options`) started.
+/// `&str` and `&String` convert into a code, `&Assertion` into a key.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum MfaProof<'a> {
+    Code(&'a str),
+    Key(&'a Assertion),
+}
+
+impl<'a> From<&'a str> for MfaProof<'a> {
+    fn from(code: &'a str) -> Self {
+        Self::Code(code)
+    }
+}
+
+impl<'a> From<&'a String> for MfaProof<'a> {
+    fn from(code: &'a String) -> Self {
+        Self::Code(code)
+    }
+}
+
+impl<'a> From<&'a Assertion> for MfaProof<'a> {
+    fn from(assertion: &'a Assertion) -> Self {
+        Self::Key(assertion)
+    }
+}
 
 /// What `GET /auth/setup` reports, for first-run and sign-in screens.
 #[derive(Clone, Debug, Eq, PartialEq)]

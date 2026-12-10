@@ -34,6 +34,10 @@ postgres = ["crypto", "migrate"]
 # In-memory fakes of every port (`rsauth::testing`), for application tests without Postgres.
 testing = ["rsauth-core/testing"]
 vault = ["dep:rsauth-vault"]
+# The WebAuthn verifier of security keys and passkeys (`rsauth::webauthn`), on ring without
+# OpenSSL and without IO. Whether security keys are a second factor is decided at startup
+# (`AUTH_MFA_WEBAUTHN`); without this feature they cannot be turned on.
+webauthn = ["dep:rsauth-webauthn"]
 # `ts_rs::TS` derives on the contracts, for applications that export TypeScript bindings.
 ts = ["contracts", "rsauth-contracts/ts"]
 
@@ -46,6 +50,7 @@ rsauth-microsoft = { workspace = true, optional = true }
 rsauth-oidc = { workspace = true, optional = true }
 rsauth-postgres = { workspace = true, optional = true }
 rsauth-vault = { workspace = true, optional = true }
+rsauth-webauthn = { workspace = true, optional = true }
 # Names `PgPool` in the builder; the application picks the TLS backend.
 sqlx = { workspace = true, optional = true, features = ["postgres"] }
 thiserror = { workspace = true }

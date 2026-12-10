@@ -1,4 +1,5 @@
-//! Identifiers: `UserId`, `SessionId`, and `ChallengeId`, UUID v7 generated in Rust.
+//! Identifiers: `UserId`, `SessionId`, `ChallengeId`, and `PasskeyId`, UUID v7 generated in
+//! Rust.
 
 use std::fmt;
 
@@ -55,6 +56,12 @@ identifier! {
     /// Identifies an email challenge (one mailed code and link). Not secret: the code and the
     /// token are.
     ChallengeId
+}
+
+identifier! {
+    /// Identifies a registered security key or passkey. Not secret, and not the WebAuthn
+    /// credential id (which the authenticator chose).
+    PasskeyId
 }
 
 #[cfg(test)]

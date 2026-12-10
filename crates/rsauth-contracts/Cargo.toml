@@ -16,6 +16,9 @@ ts = ["dep:ts-rs"]
 [dependencies]
 # Timestamps on the wire are RFC 3339 strings (`DateTime<Utc>`), ids are UUID strings.
 chrono = { workspace = true }
+# The WebAuthn conversions (`From<&CreationOptions>`, `TryFrom<&WebAuthnRegistration>`, ...), so
+# every framework sends the core's options policy and runs its shape checks.
+rsauth-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # `no-serde-warnings`: ts-rs does not read `deserialize_with` (the lenient `methods` reader),

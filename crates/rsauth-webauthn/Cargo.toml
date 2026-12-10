@@ -1,0 +1,21 @@
+[package]
+name = "rsauth-webauthn"
+description = "RsAuth WebAuthn adapter: registration and assertion checks of security keys and passkeys on ring, without OpenSSL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# SHA-256 and the ES256, EdDSA, and RS256 signature checks (ring is already in the stack through
+# rustls). CBOR, COSE keys, and the attestation certificate's key are read by this crate's own
+# small parsers, so no other crypto or parsing crate comes in.
+ring = { workspace = true }
+rsauth-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
