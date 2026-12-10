@@ -10,6 +10,7 @@ mod credential;
 mod identity;
 mod lockout;
 mod mfa;
+mod opaque;
 mod passkey;
 mod principal;
 mod session;
@@ -27,6 +28,9 @@ pub use crate::entities::lockout::{Lockout, Reservation, Subject};
 pub use crate::entities::mfa::{
     Factors, MfaChallenge, MfaPurpose, RECOVERY_CHARS, RECOVERY_CODES, TotpFactor,
     display_recovery, read_recovery, recovery_code,
+};
+pub use crate::entities::opaque::{
+    NewRecord, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueState,
 };
 pub use crate::entities::passkey::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,

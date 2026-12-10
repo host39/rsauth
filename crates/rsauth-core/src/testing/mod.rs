@@ -19,6 +19,7 @@ mod clock;
 mod hasher;
 mod keys;
 mod mailer;
+mod opaque;
 mod store;
 mod tokens;
 mod verifier;
@@ -29,6 +30,7 @@ pub use crate::testing::clock::FakeClock;
 pub use crate::testing::hasher::FakeHasher;
 pub use crate::testing::keys::{FAKE_PRESENT, FakeKeys};
 pub use crate::testing::mailer::FakeMailer;
+pub use crate::testing::opaque::FakeOpaque;
 pub use crate::testing::store::MemoryStore;
 pub use crate::testing::tokens::FakeTokens;
 pub use crate::testing::verifier::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier};
@@ -49,6 +51,8 @@ pub struct Fakes {
     pub mailer: Arc<FakeMailer>,
     /// Checks security key responses (used only while security keys are a second factor).
     pub keys: Arc<FakeKeys>,
+    /// Plays the OPAQUE server (used only while the password protocol includes OPAQUE).
+    pub opaque: Arc<FakeOpaque>,
 }
 
 impl Fakes {
@@ -62,7 +66,8 @@ impl Fakes {
     /// used only while the configuration enables its method). `store` also keeps vaults, whose
     /// proofs `tokens` hashes (used only while the vault is on), and second factors, whose
     /// cipher and MACs `tokens` fakes (used only while `AUTH_MFA` is on), and security keys,
-    /// whose responses `keys` checks (used only while `AUTH_MFA_WEBAUTHN` is on).
+    /// whose responses `keys` checks (used only while `AUTH_MFA_WEBAUTHN` is on), and OPAQUE records,
+    /// whose protocol `opaque` fakes (used only while the password protocol includes OPAQUE).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -84,5 +89,7 @@ impl Fakes {
         .mfa_crypto(self.tokens.clone())
         .passkeys(self.store.clone())
         .webauthn(self.keys.clone())
+        .opaque_records(self.store.clone())
+        .opaque(self.opaque.clone())
     }
 }

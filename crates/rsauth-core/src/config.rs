@@ -7,6 +7,7 @@ mod email;
 mod mfa;
 mod microsoft;
 mod oidc;
+mod opaque;
 mod webauthn;
 
 use std::borrow::Borrow;
@@ -25,6 +26,8 @@ pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
 };
 pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
+pub(crate) use crate::config::opaque::OpaqueSetup;
+pub use crate::config::opaque::PasswordProtocol;
 pub use crate::config::webauthn::{WebAuthnBuilder, WebAuthnConfig};
 
 const METHODS: &str = "AUTH_METHODS";
@@ -44,8 +47,11 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 52] = [
+const ORDER: [&str; 55] = [
     METHODS,
+    opaque::PROTOCOL,
+    opaque::SETUP,
+    opaque::ENROLL_HOURS,
     REGISTRATION_OPEN,
     VAULT,
     SETUP_TOKEN,
@@ -120,6 +126,11 @@ pub struct ConfigError {
 #[derive(Clone)]
 pub struct AuthConfig {
     methods: Vec<AuthMethod>,
+    password_protocol: PasswordProtocol,
+    opaque_setup: Option<OpaqueSetup>,
+    /// `AUTH_OPAQUE_SETUP` was given but does not decode (reported by `build`).
+    invalid_setup: bool,
+    opaque_enrollment: TimeDelta,
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
     email: Option<EmailConfig>,
@@ -144,6 +155,10 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             methods: vec![AuthMethod::Password],
+            password_protocol: PasswordProtocol::Classic,
+            opaque_setup: None,
+            invalid_setup: false,
+            opaque_enrollment: TimeDelta::hours(opaque::DEFAULT_ENROLL_HOURS.into()),
             microsoft: None,
             oidc: None,
             email: None,
@@ -205,6 +220,27 @@ impl AuthConfig {
         } else {
             None
         };
+        // The password protocol is read only while password sign-in is enabled, and the OPAQUE
+        // setup only while the protocol includes OPAQUE.
+        let password_protocol = if methods.contains(&AuthMethod::Password) {
+            reader.choice(opaque::PROTOCOL, PasswordProtocol::Classic)
+        } else {
+            PasswordProtocol::Classic
+        };
+        let (opaque_setup, enroll_hours) = if password_protocol.opaque() {
+            let setup = reader.text(opaque::SETUP);
+            if setup.as_deref().and_then(OpaqueSetup::parse).is_none() {
+                reader.reject(opaque::SETUP);
+            }
+            let hours = reader.number(
+                opaque::ENROLL_HOURS,
+                opaque::DEFAULT_ENROLL_HOURS,
+                opaque::MAX_ENROLL_HOURS,
+            );
+            (setup, hours)
+        } else {
+            (None, opaque::DEFAULT_ENROLL_HOURS)
+        };
         let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
         let vault = reader.flag(VAULT, defaults.vault);
         // Two-factor settings are read only while it is on.
@@ -226,6 +262,8 @@ impl AuthConfig {
 
         let mut builder = Self::builder()
             .methods(methods)
+            .password_protocol(password_protocol)
+            .opaque_enrollment(TimeDelta::hours(enroll_hours.into()))
             .registration_open(registration_open)
             .vault(vault)
             .session_ttl(TimeDelta::days(session_ttl.into()))
@@ -239,6 +277,9 @@ impl AuthConfig {
             .recent_sign_in(TimeDelta::minutes(recent_minutes.into()));
         if let Some(token) = setup_token {
             builder = builder.setup_token(token);
+        }
+        if let Some(setup) = opaque_setup {
+            builder = builder.opaque_setup(setup);
         }
         if let Some(microsoft) = microsoft {
             builder = builder.microsoft(microsoft);
@@ -269,6 +310,7 @@ impl AuthConfig {
                     oidc::CLIENT_ID,
                     email::LINK_URL,
                     email::SECRET,
+                    opaque::SETUP,
                 ];
                 for field in error.fields {
                     if !fields.contains(&field) && !read.contains(&field) {
@@ -291,6 +333,30 @@ impl AuthConfig {
     /// Whether `method` is enabled.
     pub fn enabled(&self, method: AuthMethod) -> bool {
         self.methods.contains(&method)
+    }
+
+    /// How password sign-in proves the password (`AUTH_PASSWORD_PROTOCOL`, ADR-011): `classic`
+    /// (the default), `opaque`, or `both`. Always `classic` while password sign-in is off.
+    pub fn password_protocol(&self) -> PasswordProtocol {
+        if self.enabled(AuthMethod::Password) {
+            self.password_protocol
+        } else {
+            PasswordProtocol::Classic
+        }
+    }
+
+    /// How long an enrollment an administrator hands out under OPAQUE stays usable
+    /// (`AUTH_OPAQUE_ENROLL_HOURS`, 1 to 720 hours, default 72).
+    pub fn opaque_enrollment(&self) -> TimeDelta {
+        self.opaque_enrollment
+    }
+
+    /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`) while the protocol includes OPAQUE: a root
+    /// secret that only the OPAQUE port reads.
+    pub(crate) fn opaque_setup(&self) -> Option<&OpaqueSetup> {
+        self.opaque_setup
+            .as_ref()
+            .filter(|_| self.password_protocol().opaque())
     }
 
     /// The Microsoft sign-in settings, while `microsoft` is enabled.
@@ -409,6 +475,9 @@ impl fmt::Debug for AuthConfig {
         formatter
             .debug_struct("AuthConfig")
             .field("methods", &self.methods)
+            .field("password_protocol", &self.password_protocol)
+            .field("opaque_setup", &self.opaque_setup)
+            .field("opaque_enrollment", &self.opaque_enrollment)
             .field("microsoft", &self.microsoft())
             .field("oidc", &self.oidc())
             .field("email", &self.email())
@@ -452,6 +521,30 @@ impl AuthConfigBuilder {
             }
         }
         self.config.methods = unique;
+        self
+    }
+
+    /// How password sign-in proves the password (ADR-011). With [`PasswordProtocol::Opaque`]
+    /// or [`PasswordProtocol::Both`], [`AuthConfigBuilder::opaque_setup`] is required.
+    pub fn password_protocol(mut self, protocol: PasswordProtocol) -> Self {
+        self.config.password_protocol = protocol;
+        self
+    }
+
+    /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`): base64url, with or without padding, as
+    /// `rsauth::opaque::generate_setup` writes it. A root secret: the same on every instance,
+    /// kept out of the database, and backed up.
+    pub fn opaque_setup(mut self, setup: impl AsRef<str>) -> Self {
+        let setup = OpaqueSetup::parse(setup.as_ref());
+        self.config.invalid_setup = setup.is_none();
+        self.config.opaque_setup = setup;
+        self
+    }
+
+    /// How long an enrollment an administrator hands out under OPAQUE stays usable: 1 hour to
+    /// 30 days (`AUTH_OPAQUE_ENROLL_HOURS`).
+    pub fn opaque_enrollment(mut self, lifetime: TimeDelta) -> Self {
+        self.config.opaque_enrollment = lifetime;
         self
     }
 
@@ -566,6 +659,17 @@ impl AuthConfigBuilder {
             (
                 METHODS,
                 !config.methods.is_empty() && !config.methods.iter().any(AuthMethod::is_factor),
+            ),
+            (
+                opaque::SETUP,
+                !config.password_protocol().opaque()
+                    || (config.opaque_setup.is_some() && !config.invalid_setup),
+            ),
+            (
+                opaque::ENROLL_HOURS,
+                config.opaque_enrollment >= TimeDelta::hours(1)
+                    && config.opaque_enrollment
+                        <= TimeDelta::hours(opaque::MAX_ENROLL_HOURS.into()),
             ),
             (microsoft::TENANT_ID, microsoft),
             (microsoft::CLIENT_ID, microsoft),
@@ -808,6 +912,87 @@ mod tests {
         assert_eq!(config.ip_failure_limit(), 10);
         assert_eq!(config.rate_limit_per_minute(), 120);
         assert_eq!(config.recent_sign_in(), TimeDelta::minutes(5));
+    }
+
+    #[test]
+    fn reads_the_password_protocol_and_the_opaque_setup() {
+        let setup = crate::values::base64::encode(&[9; 128]);
+        let default = AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP", "not read")])).expect("valid");
+        assert_eq!(default.password_protocol(), PasswordProtocol::Classic);
+        assert!(default.opaque_setup().is_none());
+        let both = AuthConfig::parse(&env(&[
+            ("AUTH_PASSWORD_PROTOCOL", "Both"),
+            ("AUTH_OPAQUE_SETUP", &setup),
+        ]))
+        .expect("valid");
+        assert_eq!(both.password_protocol(), PasswordProtocol::Both);
+        assert_eq!(
+            both.opaque_setup().map(|setup| setup.bytes().len()),
+            Some(128)
+        );
+        assert!(
+            !format!("{both:?}").contains(&setup),
+            "the setup is redacted"
+        );
+        assert_eq!(
+            fields(&[("AUTH_PASSWORD_PROTOCOL", "opaque")]),
+            ["AUTH_OPAQUE_SETUP"]
+        );
+        assert_eq!(
+            fields(&[
+                ("AUTH_PASSWORD_PROTOCOL", "opaque"),
+                ("AUTH_OPAQUE_SETUP", "short"),
+            ]),
+            ["AUTH_OPAQUE_SETUP"]
+        );
+        assert_eq!(
+            fields(&[("AUTH_PASSWORD_PROTOCOL", "srp")]),
+            ["AUTH_PASSWORD_PROTOCOL"]
+        );
+        assert_eq!(both.opaque_enrollment(), TimeDelta::hours(72));
+        let short = AuthConfig::parse(&env(&[
+            ("AUTH_PASSWORD_PROTOCOL", "opaque"),
+            ("AUTH_OPAQUE_SETUP", &setup),
+            ("AUTH_OPAQUE_ENROLL_HOURS", "24"),
+        ]))
+        .expect("valid");
+        assert_eq!(short.opaque_enrollment(), TimeDelta::hours(24));
+        for hours in ["0", "721", "soon"] {
+            assert_eq!(
+                fields(&[
+                    ("AUTH_PASSWORD_PROTOCOL", "opaque"),
+                    ("AUTH_OPAQUE_SETUP", &setup),
+                    ("AUTH_OPAQUE_ENROLL_HOURS", hours),
+                ]),
+                ["AUTH_OPAQUE_ENROLL_HOURS"]
+            );
+        }
+        // Not read while the protocol is classic.
+        let classic = AuthConfig::parse(&env(&[("AUTH_OPAQUE_ENROLL_HOURS", "0")])).expect("valid");
+        assert_eq!(classic.opaque_enrollment(), TimeDelta::hours(72));
+        assert_eq!(
+            AuthConfig::builder()
+                .password_protocol(PasswordProtocol::Opaque)
+                .opaque_setup(&setup)
+                .opaque_enrollment(TimeDelta::minutes(30))
+                .build()
+                .expect_err("too short")
+                .fields,
+            ["AUTH_OPAQUE_ENROLL_HOURS"]
+        );
+        // Without password sign-in neither variable is read.
+        let email = AuthConfig::parse(&env(&[
+            ("AUTH_METHODS", "email"),
+            ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+            ("AUTH_EMAIL_SECRET", "q7Zt3vLx9Rk2Wm8Pn4Hd6Fj1Bc5Gs0Ya"),
+            ("AUTH_PASSWORD_PROTOCOL", "srp"),
+        ]))
+        .expect("valid");
+        assert_eq!(email.password_protocol(), PasswordProtocol::Classic);
+        let built = AuthConfig::builder()
+            .password_protocol(PasswordProtocol::Opaque)
+            .build();
+        assert_eq!(built.expect_err("no setup").fields, ["AUTH_OPAQUE_SETUP"]);
     }
 
     const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";

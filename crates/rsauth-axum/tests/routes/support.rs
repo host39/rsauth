@@ -1,7 +1,8 @@
 //! The auth router over core's in-memory fakes, and a small request builder.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -13,6 +14,7 @@ use rsauth_core::testing::Fakes;
 use rsauth_core::{AdminService, AuthConfig, AuthConfigBuilder, AuthService, RateLimiter};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 
 pub const SETUP: &str = "setup-token-for-tests";
 pub const PASSWORD: &str = "correct horse battery";
@@ -240,5 +242,37 @@ impl Call {
         builder
             .body(self.body.unwrap_or_default())
             .expect("valid request")
+    }
+}
+
+/// Log output captured by a test subscriber.
+#[derive(Clone, Default)]
+pub struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Capture {
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("capture lock").clone()).expect("utf-8 logs")
+    }
+}
+
+impl io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("capture lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
     }
 }

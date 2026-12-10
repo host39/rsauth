@@ -12,6 +12,7 @@ mod identities;
 mod keyed;
 mod mailer;
 mod mfa;
+mod opaque;
 mod passkeys;
 mod replays;
 mod sessions;
@@ -28,6 +29,7 @@ pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
 pub use crate::ports::keyed::KeyedHasher;
 pub use crate::ports::mailer::{Mail, Mailer};
 pub use crate::ports::mfa::{MfaCrypto, MfaRepository};
+pub use crate::ports::opaque::{OpaqueRepository, OpaqueServer};
 pub use crate::ports::passkeys::{PasskeyRepository, PasskeyVerifier};
 pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
@@ -41,7 +43,8 @@ pub use crate::ports::vaults::{Digest, VaultRepository};
 /// Built with [`Ports::new`] (fields stay readable). Ports of sign-in methods added later are
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
 /// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`], [`Ports::mfa`],
-/// [`Ports::mfa_crypto`], [`Ports::passkeys`], [`Ports::webauthn`]),
+/// [`Ports::mfa_crypto`], [`Ports::passkeys`], [`Ports::webauthn`], [`Ports::opaque_records`],
+/// [`Ports::opaque`]),
 /// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
@@ -85,6 +88,12 @@ pub struct Ports {
     /// The WebAuthn checks; needed while security keys are a second factor (the `rsauth`
     /// facade fills it from its `webauthn` feature when it is not set).
     pub webauthn: Option<Arc<dyn PasskeyVerifier>>,
+    /// OPAQUE records and the server's states between round trips; needed while
+    /// `AUTH_PASSWORD_PROTOCOL` includes OPAQUE.
+    pub opaque_records: Option<Arc<dyn OpaqueRepository>>,
+    /// The server side of OPAQUE; needed while the protocol includes OPAQUE (the `rsauth`
+    /// facade fills it from its `opaque` feature when it is not set).
+    pub opaque: Option<Arc<dyn OpaqueServer>>,
 }
 
 impl Ports {
@@ -114,6 +123,8 @@ impl Ports {
             mfa_crypto: None,
             passkeys: None,
             webauthn: None,
+            opaque_records: None,
+            opaque: None,
         }
     }
 
@@ -198,6 +209,20 @@ impl Ports {
     #[must_use]
     pub fn webauthn(mut self, verifier: Arc<dyn PasskeyVerifier>) -> Self {
         self.webauthn = Some(verifier);
+        self
+    }
+
+    /// The storage of OPAQUE records and states (ADR-011).
+    #[must_use]
+    pub fn opaque_records(mut self, records: Arc<dyn OpaqueRepository>) -> Self {
+        self.opaque_records = Some(records);
+        self
+    }
+
+    /// The server side of OPAQUE (ADR-011).
+    #[must_use]
+    pub fn opaque(mut self, server: Arc<dyn OpaqueServer>) -> Self {
+        self.opaque = Some(server);
         self
     }
 

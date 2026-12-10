@@ -10,8 +10,8 @@
 //! - [`schema_status`]: compares the applied migrations with the embedded ones (the facade's
 //!   startup check).
 //! - [`SqlxUserRepository`], [`SqlxSessionRepository`], [`SqlxIdentityRepository`], and
-//!   [`SqlxEmailRepository`], [`SqlxVaultRepository`], [`SqlxMfaRepository`], and
-//!   [`SqlxPasskeyRepository`]: the repository ports.
+//!   [`SqlxEmailRepository`], [`SqlxVaultRepository`], [`SqlxMfaRepository`],
+//!   [`SqlxPasskeyRepository`], and [`SqlxOpaqueRepository`]: the repository ports.
 //!
 //! This crate must not depend on HTTP, OpenAPI, or crypto crates (`make boundaries`).
 
@@ -21,7 +21,8 @@ pub mod schema;
 
 pub use crate::migrate::{MIGRATIONS_TABLE, MIGRATOR, SCHEMA, migrate};
 pub use crate::repositories::{
-    SqlxEmailRepository, SqlxIdentityRepository, SqlxMfaRepository, SqlxPasskeyRepository,
-    SqlxReplayRepository, SqlxSessionRepository, SqlxUserRepository, SqlxVaultRepository,
+    SqlxEmailRepository, SqlxIdentityRepository, SqlxMfaRepository, SqlxOpaqueRepository,
+    SqlxPasskeyRepository, SqlxReplayRepository, SqlxSessionRepository, SqlxUserRepository,
+    SqlxVaultRepository,
 };
 pub use crate::schema::{SchemaStatus, schema_status};

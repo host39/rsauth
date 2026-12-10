@@ -95,6 +95,11 @@ pub struct MfaChallengeResponse {
     #[serde(default, deserialize_with = "known_factors")]
     pub factors: Vec<MfaFactor>,
     pub expires_at: DateTime<Utc>,
+    /// As in `SignInResponse`: `true` on a classic sign-in while the server runs both password
+    /// protocols. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub password_upgrade: Option<bool>,
 }
 
 impl fmt::Debug for MfaChallengeResponse {
@@ -105,6 +110,7 @@ impl fmt::Debug for MfaChallengeResponse {
             .field("challenge", &REDACTED)
             .field("factors", &self.factors)
             .field("expires_at", &self.expires_at)
+            .field("password_upgrade", &self.password_upgrade)
             .finish()
     }
 }
@@ -270,6 +276,7 @@ mod tests {
                 MfaFactor::RecoveryCode,
             ],
             expires_at: DateTime::UNIX_EPOCH,
+            password_upgrade: None,
         };
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(

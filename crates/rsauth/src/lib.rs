@@ -91,6 +91,9 @@
 //! - `webauthn` (opt-in): the WebAuthn verifier of security keys and passkeys (`webauthn`), on
 //!   ring without OpenSSL and without IO. Whether security keys are a second factor is decided
 //!   at startup (`AUTH_MFA_WEBAUTHN`).
+//! - `opaque` (opt-in): OPAQUE password authentication (ADR-011): the server on opaque-ke and a
+//!   Rust client of the same suite (`opaque`). Whether OPAQUE runs is decided at startup
+//!   (`AUTH_PASSWORD_PROTOCOL`).
 //! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
 //!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
@@ -129,6 +132,13 @@ pub use rsauth_core::{
 pub mod base64url {
     pub use rsauth_core::values::base64::{decode, encode};
 }
+/// OPAQUE password authentication (ADR-011): [`OpaqueService`] at `auth.opaque()` while
+/// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, the protocol setting, what the round trips
+/// return, and the enrollments administrators hand out ([`AdminService::invite`],
+/// [`AdminService::enroll`]).
+pub use rsauth_core::{
+    Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueStep, PasswordProtocol,
+};
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{
@@ -160,10 +170,10 @@ pub mod contracts {
     pub use rsauth_contracts::{
         ChangePasswordRequest, CreateUserRequest, DetailsResponse, EmailConfirmRequest,
         EmailSetupRequest, EmailStartRequest, EmailStartResponse, EmailVerifyRequest,
-        ErrorResponse, ListResponse, ListUsersQuery, LoginRequest, MicrosoftSetupRequest,
-        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, RegisterRequest,
-        SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
-        UpdateUserRequest, UserResponse, UserRole,
+        EnrollmentResponse, ErrorResponse, InviteUserRequest, ListResponse, ListUsersQuery,
+        LoginRequest, MicrosoftSetupRequest, OidcProviderResponse, OidcSessionRequest,
+        OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse, SignInMethod,
+        SignInResponse, UpdateProfileRequest, UpdateUserRequest, UserResponse, UserRole,
     };
     pub use rsauth_contracts::{
         ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
@@ -175,6 +185,13 @@ pub mod contracts {
         TotpSetupResponse,
     };
     pub use rsauth_contracts::{
+        OpaqueEnrollFinishRequest, OpaqueEnrollStartRequest, OpaqueEnrollStartResponse,
+        OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
+        OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
+        OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
+        OpaqueUpgradeFinishRequest, OpaqueUpgradeStartRequest, PasswordProtocol,
+    };
+    pub use rsauth_contracts::{
         PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
         WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
         WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
@@ -183,6 +200,11 @@ pub mod contracts {
         WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
         WebAuthnUser, WebAuthnVerifyRequest,
     };
+
+    /// Reading OPAQUE messages (base64url) with the field's name in the error.
+    pub mod opaque {
+        pub use rsauth_contracts::opaque::decode;
+    }
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes
@@ -206,6 +228,10 @@ pub mod ports {
     pub use rsauth_core::{
         Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,
     };
+    pub use rsauth_core::{
+        NewRecord, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueRepository, OpaqueServer,
+        OpaqueState,
+    };
     #[cfg(feature = "crypto")]
     pub use rsauth_crypto::{Argon2Hasher, HmacHasher, MfaCipher, RandomTokens, ShaDigest};
 }
@@ -217,7 +243,7 @@ pub mod ports {
 pub mod testing {
     pub use rsauth_core::testing::{
         FAKE_ISSUER, FAKE_PRESENT, FAKE_TENANT, FakeClock, FakeHasher, FakeKeys, FakeMailer,
-        FakeTokens, FakeVerifier, Fakes, MemoryStore,
+        FakeOpaque, FakeTokens, FakeVerifier, Fakes, MemoryStore,
     };
 }
 
@@ -244,6 +270,18 @@ pub mod webauthn {
     pub use rsauth_webauthn::WebAuthnVerifier;
 }
 
+/// OPAQUE (ADR-011): the server the builder sets while `AUTH_PASSWORD_PROTOCOL` includes OPAQUE,
+/// [`generate_setup`](opaque::generate_setup) for `AUTH_OPAQUE_SETUP`, and a Rust client of the
+/// same suite ([`Registration`](opaque::Registration), [`Login`](opaque::Login)) for native
+/// clients, tools, and tests. Browsers use `@serenity-kit/opaque` with its defaults: see
+/// `docs/integration.md`, "OPAQUE Password Authentication".
+#[cfg(feature = "opaque")]
+pub mod opaque {
+    pub use rsauth_opaque::{
+        ClientError, LoggedIn, Login, Registered, Registration, SUITE, Server, generate_setup,
+    };
+}
+
 /// The client side of the end-to-end encryption vault (ADR-007), for applications' clients
 /// (native, Tauri, WebAssembly): see `docs/integration.md`, "Encrypting Application Data".
 #[cfg(feature = "vault")]
@@ -258,6 +296,8 @@ pub mod vault {
     pub use rsauth_vault::OsRandom;
 }
 
+#[cfg(all(test, feature = "opaque"))]
+mod opaque_flow;
 #[cfg(test)]
 mod plain;
 #[cfg(all(test, feature = "axum"))]

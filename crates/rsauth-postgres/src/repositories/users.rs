@@ -135,6 +135,42 @@ impl SqlxUserRepository {
         Ok(count(total))
     }
 
+    /// Locks the account's row until the transaction on `conn` ends, so changes of its
+    /// credentials (a password set, an OPAQUE record saved, an enrollment) queue instead of
+    /// interleaving. `NotFound` when the account is missing.
+    pub(crate) async fn hold(
+        conn: &mut PgConnection,
+        user: UserId,
+        key: &'static str,
+    ) -> AuthResult<()> {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+                .bind(user.as_uuid())
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(internal(key))?;
+        found.map(|_| ()).ok_or(AuthError::not_found("User"))
+    }
+
+    /// Deletes the account's OPAQUE record and pending enrollment on `conn`.
+    pub(crate) async fn forget(
+        conn: &mut PgConnection,
+        user: UserId,
+        key: &'static str,
+    ) -> AuthResult<()> {
+        for statement in [
+            "DELETE FROM auth.opaque_credentials WHERE user_id = $1",
+            "DELETE FROM auth.opaque_enrollments WHERE user_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(user.as_uuid())
+                .execute(&mut *conn)
+                .await
+                .map_err(internal(key))?;
+        }
+        Ok(())
+    }
+
     /// The user with `id`, locked for the rest of the transaction on `conn`.
     async fn locked(
         conn: &mut PgConnection,
@@ -361,27 +397,27 @@ impl UserRepository for SqlxUserRepository {
         Self::administrators_on(&mut conn, KEY).await
     }
 
+    /// One transaction that locks the account's row (as every credential change does), deletes
+    /// its OPAQUE record and any pending enrollment, and stores the hash: an old OPAQUE password
+    /// cannot come back after a switch of protocols, whatever the protocol is now.
     async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {
-        let result = sqlx::query(concat!(
+        const KEY: &str = "rsauth.users.set-password.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        Self::hold(&mut tx, user, KEY).await?;
+        Self::forget(&mut tx, user, KEY).await?;
+        sqlx::query(concat!(
             "INSERT INTO auth.password_credentials (changed_at, user_id, hash) ",
-            "SELECT $1, id, $3 FROM auth.users WHERE id = $2 ",
+            "VALUES ($1, $2, $3) ",
             "ON CONFLICT (user_id) DO UPDATE SET changed_at = EXCLUDED.changed_at, hash = EXCLUDED.hash"
         ))
         .bind(at)
         .bind(user.as_uuid())
         .bind(hash)
-        .execute(&self.pool)
-        .await;
-        match result {
-            Ok(done) if done.rows_affected() > 0 => Ok(()),
-            Ok(_) => Err(AuthError::not_found("User")),
-            // Deleted between the SELECT and the INSERT.
-            Err(error) if orphaned(&error) => Err(AuthError::not_found("User")),
-            Err(error) => Err(AuthError::internal(
-                "rsauth.users.set-password.failed",
-                error,
-            )),
-        }
+        .execute(&mut *tx)
+        .await
+        .map_err(internal(KEY))?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(())
     }
 
     /// [`Lockout::reserve`] in one statement: an `UPDATE` of the account, or an upsert of the

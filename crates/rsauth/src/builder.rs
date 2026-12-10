@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
-    MicrosoftService, OidcService, PasswordService, Ports, RateLimiter, SessionService,
-    VaultService,
+    MicrosoftService, OidcService, OpaqueService, PasswordService, Ports, RateLimiter,
+    SessionService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -55,6 +55,11 @@ pub enum BuildError {
     #[error("Two-factor authentication is enabled but {missing}")]
     MfaUnavailable { missing: &'static str },
 
+    /// OPAQUE is on (`AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`) but custom ports have no
+    /// OPAQUE storage, or the rsauth `opaque` feature (the OPAQUE server) is off.
+    #[error("OPAQUE password authentication is enabled but {missing}")]
+    OpaqueUnavailable { missing: &'static str },
+
     /// The services could not start (for example the database is unreachable).
     #[error(transparent)]
     Auth(#[from] AuthError),
@@ -99,6 +104,13 @@ impl RsAuth {
     /// is enabled.
     pub fn password(&self) -> Option<&Arc<PasswordService>> {
         self.auth.password()
+    }
+
+    /// OPAQUE password authentication (ADR-011: registration, sign-in, password changes, and
+    /// the move of classic accounts), while password sign-in is enabled and
+    /// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`.
+    pub fn opaque(&self) -> Option<&Arc<OpaqueService>> {
+        self.auth.opaque()
     }
 
     /// Microsoft sign-in (first-run setup with a Microsoft account), while `microsoft` is
@@ -381,6 +393,13 @@ impl RsAuthBuilder {
         } else {
             ports
         };
+        // OPAQUE uses the built-in server unless the ports bring their own.
+        #[cfg(feature = "opaque")]
+        let ports = if config.password_protocol().opaque() && ports.opaque.is_none() {
+            ports.opaque(Arc::new(rsauth_opaque::Server::new()))
+        } else {
+            ports
+        };
         #[cfg(feature = "microsoft")]
         let ports = microsoft_ports(ports, &config, self.microsoft_keys)?;
         #[cfg(feature = "oidc")]
@@ -476,6 +495,18 @@ impl RsAuthBuilder {
                 });
             }
         }
+        if config.password_protocol().opaque() {
+            if ports.opaque_records.is_none() {
+                return Err(BuildError::OpaqueUnavailable {
+                    missing: "the ports have no OPAQUE storage (Ports::opaque_records)",
+                });
+            }
+            if ports.opaque.is_none() {
+                return Err(BuildError::OpaqueUnavailable {
+                    missing: "the rsauth `opaque` feature is off",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(ports.clone(), &config);
         let auth = AuthService::new(ports, config).await?;
@@ -538,8 +569,9 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
 /// OpenID Connect sign-in is, email storage while email sign-in is, vault storage while the
-/// vault is on, two-factor storage while `AUTH_MFA` is on, and security key storage while
-/// `AUTH_MFA_WEBAUTHN` is on too.
+/// vault is on, two-factor storage while `AUTH_MFA` is on, security key storage while
+/// `AUTH_MFA_WEBAUTHN` is on too, and OPAQUE storage while `AUTH_PASSWORD_PROTOCOL` includes
+/// OPAQUE.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -572,6 +604,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     };
     let ports = if webauthn(config) {
         ports.passkeys(Arc::new(rsauth_postgres::SqlxPasskeyRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if config.password_protocol().opaque() {
+        ports.opaque_records(Arc::new(rsauth_postgres::SqlxOpaqueRepository::new(
             pool.clone(),
         )))
     } else {

@@ -1,0 +1,24 @@
+[package]
+name = "rsauth-opaque"
+description = "RsAuth OPAQUE adapter (ADR-011): the server side of RFC 9807 OPAQUE-3DH on opaque-ke, and a Rust client of the same cipher suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Argon2id key stretching of the client (`Stretch`), with the parameters of @serenity-kit/opaque.
+argon2 = { workspace = true, features = ["alloc", "zeroize"] }
+# OPAQUE (RFC 9807) with ristretto255 and 3DH. opaque-ke 4 is on the RustCrypto 0.10 generation
+# (digest, sha2, hkdf, hmac, rand_core 0.6); see ADR-011 for the move to opaque-ke 5.
+opaque-ke = { workspace = true }
+rand_core = { workspace = true, features = ["getrandom"] }
+rsauth-core = { workspace = true }
+sha2-legacy = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

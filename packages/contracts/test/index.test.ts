@@ -11,8 +11,10 @@ import {
   createUserRequestSchema,
   emailStartRequestSchema,
   emailVerifyRequestSchema,
+  enrollmentBodySchema,
   errorResponseSchema,
   hasRole,
+  inviteUserRequestSchema,
   isMfaChallenge,
   MFA_FACTORS,
   mfaChallengeBodySchema,
@@ -20,6 +22,17 @@ import {
   mfaVerifyRequestSchema,
   microsoftSetupRequestSchema,
   oidcSessionRequestSchema,
+  opaqueEnrollFinishRequestSchema,
+  opaqueEnrollStartBodySchema,
+  opaqueEnrollStartRequestSchema,
+  opaqueLoginFinishRequestSchema,
+  opaqueLoginStartBodySchema,
+  opaqueLoginStartRequestSchema,
+  opaquePasswordStartBodySchema,
+  opaqueRegisterFinishRequestSchema,
+  opaqueRegisterStartBodySchema,
+  opaqueUpgradeStartRequestSchema,
+  PASSWORD_PROTOCOLS,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
   recoveryCodesBodySchema,
@@ -91,6 +104,19 @@ describe("responses", () => {
       data: { needsSetup: true, registrationOpen: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
+    assert.equal(body.data.passwordProtocol, undefined);
+  });
+
+  test("setup status names the password protocol and skips an unknown one", () => {
+    const opaque = setupStatusBodySchema.parse({
+      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque" },
+    });
+    assert.equal(opaque.data.passwordProtocol, "opaque");
+    const newer = setupStatusBodySchema.parse({
+      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque-pq" },
+    });
+    assert.equal(newer.data.passwordProtocol, undefined);
+    assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
   });
 
   test("pending accounts, and an older server's users are approved", () => {
@@ -557,4 +583,133 @@ test("security key responses parse", () => {
     total: 1,
   });
   assert.equal(keys.items[0]?.lastUsedAt, undefined);
+});
+
+test("OPAQUE routes and requests carry base64url messages", () => {
+  assert.equal(authRoutes.opaqueLoginStart, "/auth/opaque/login/start");
+  assert.equal(authRoutes.opaqueUpgradeFinish, "/auth/opaque/upgrade/finish");
+  assert.ok(AUTH_ERROR_CODES.includes("PROTOCOL_DISABLED"));
+  const start = opaqueLoginStartRequestSchema.safeParse({
+    username: "alice",
+    credentialRequest: "AQID",
+  });
+  assert.equal(start.success, true);
+  const padded = opaqueLoginStartRequestSchema.safeParse({
+    username: "alice",
+    credentialRequest: "AQID==",
+  });
+  assert.equal(issue(padded), "Must be base64url without padding.");
+  assert.equal(
+    opaqueLoginFinishRequestSchema.safeParse({ login: "token", credentialFinalization: "" })
+      .success,
+    false
+  );
+  const finish = opaqueRegisterFinishRequestSchema.parse({
+    registration: "token",
+    displayName: "  Alice  ",
+    registrationRecord: "AQID",
+  });
+  assert.equal(finish.setupToken, undefined);
+  assert.equal(
+    opaqueUpgradeStartRequestSchema.safeParse({ current: "", registrationRequest: "AQID" }).success,
+    false
+  );
+});
+
+test("OPAQUE responses parse", () => {
+  const login = opaqueLoginStartBodySchema.parse({
+    data: {
+      login: "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO",
+      credentialResponse: "AQID",
+      expiresAt: "2026-12-12T18:16:34.353004Z",
+    },
+  });
+  assert.equal(login.data.credentialResponse, "AQID");
+  const registration = opaqueRegisterStartBodySchema.parse({
+    data: {
+      registration: "token",
+      registrationResponse: "AQID",
+      expiresAt: "2026-12-12T18:16:34.353004123Z",
+      extra: true,
+    },
+  });
+  assert.equal(registration.data.registrationResponse, "AQID");
+  const change = opaquePasswordStartBodySchema.parse({
+    data: {
+      change: "token",
+      credentialResponse: "AQID",
+      registrationResponse: "BAUG",
+      expiresAt: "2026-12-12T18:16:34Z",
+    },
+  });
+  assert.equal(change.data.registrationResponse, "BAUG");
+});
+
+test("enrollments carry no password and parse", () => {
+  assert.equal(authRoutes.inviteUser, "/admin/users/invite");
+  assert.equal(authRoutes.enrollUser("a/b"), "/admin/users/a%2Fb/enroll");
+  assert.equal(authRoutes.opaqueEnrollStart, "/auth/opaque/enroll/start");
+  assert.equal(authRoutes.opaqueEnrollFinish, "/auth/opaque/enroll/finish");
+  const invite = inviteUserRequestSchema.parse({
+    username: "bob",
+    displayName: " Bob ",
+    role: "user",
+    temporaryPassword: "dropped, never sent",
+  });
+  assert.equal("temporaryPassword" in invite, false);
+  const enrollment = enrollmentBodySchema.parse({
+    data: {
+      user: {
+        id: "0193a8a4-6f1e-7b7a-9c55-2d1f4e6b8a90",
+        username: "bob",
+        displayName: "Bob",
+        role: "user",
+        disabled: false,
+        createdAt: "2026-12-06T18:15:34Z",
+        updatedAt: "2026-12-06T18:15:34Z",
+      },
+      enrollment: "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO",
+      expiresAt: "2026-12-09T18:15:34Z",
+    },
+  });
+  assert.equal(enrollment.data.user.pending, false);
+  assert.equal(
+    opaqueEnrollStartRequestSchema.safeParse({ enrollment: "", registrationRequest: "AQID" })
+      .success,
+    false
+  );
+  const start = opaqueEnrollStartBodySchema.parse({
+    data: {
+      registration: "token",
+      registrationResponse: "AQID",
+      username: "bob",
+      expiresAt: "2026-12-12T18:16:34Z",
+    },
+  });
+  assert.equal(start.data.username, "bob");
+  assert.equal(
+    opaqueEnrollFinishRequestSchema.safeParse({ registration: "token", registrationRecord: "" })
+      .success,
+    false
+  );
+});
+
+test("a classic sign-in under both protocols may hint the move", () => {
+  const user = {
+    id: "0193a8a4-6f1e-7b7a-9c55-2d1f4e6b8a90",
+    username: "root",
+    displayName: "Root",
+    role: "administrator",
+    disabled: false,
+    createdAt: "2026-12-06T18:15:34Z",
+    updatedAt: "2026-12-06T18:15:34Z",
+  };
+  const hinted = signInBodySchema.parse({
+    data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user, passwordUpgrade: true },
+  });
+  assert.equal(hinted.data.passwordUpgrade, true);
+  const older = signInBodySchema.parse({
+    data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user },
+  });
+  assert.equal(older.data.passwordUpgrade, undefined);
 });

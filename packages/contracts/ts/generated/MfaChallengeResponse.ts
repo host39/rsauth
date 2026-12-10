@@ -15,4 +15,9 @@ challenge: string,
  * The kinds the account can verify with (empty for enrollment). A kind this release does
  * not know is skipped when reading.
  */
-factors: Array<MfaFactor>, expiresAt: string, };
+factors: Array<MfaFactor>, expiresAt: string, 
+/**
+ * As in `SignInResponse`: `true` on a classic sign-in while the server runs both password
+ * protocols. Absent otherwise.
+ */
+passwordUpgrade?: boolean, };

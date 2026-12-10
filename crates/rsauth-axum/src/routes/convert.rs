@@ -5,12 +5,12 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use rsauth_contracts::{
-    DetailsResponse, MfaChallengeResponse, MfaFactor, MfaStatus, MfaSummaryResponse,
-    SessionResponse, SignInMethod, SignInResponse, UserResponse, UserRole,
+    DetailsResponse, EnrollmentResponse, MfaChallengeResponse, MfaFactor, MfaStatus,
+    MfaSummaryResponse, SessionResponse, SignInMethod, SignInResponse, UserResponse, UserRole,
 };
 use rsauth_core::{
-    AuthError, AuthMethod, AuthResult, FactorKind, MfaStep, MfaSummary, Role, Session, SessionId,
-    SignIn, SignedIn, User,
+    AuthError, AuthMethod, AuthResult, Enrollment, FactorKind, MfaStep, MfaSummary, Role, Session,
+    SessionId, SignIn, SignedIn, User,
 };
 
 /// The core role for a role sent by a client.
@@ -74,6 +74,16 @@ pub(crate) fn to_sign_in(signed: &SignedIn) -> SignInResponse {
         token: signed.token.expose().to_owned(),
         expires_at: signed.session.expires_at,
         user: to_user(&signed.user),
+        password_upgrade: None,
+    }
+}
+
+/// An enrollment an administrator handed out, with its token (shown once).
+pub(crate) fn to_enrollment(enrollment: &Enrollment) -> EnrollmentResponse {
+    EnrollmentResponse {
+        user: to_user(&enrollment.user),
+        enrollment: enrollment.token.expose().to_owned(),
+        expires_at: enrollment.expires_at,
     }
 }
 
@@ -99,26 +109,30 @@ fn to_challenge(status: MfaStatus, step: &MfaStep) -> MfaChallengeResponse {
         challenge: step.challenge.expose().to_owned(),
         factors: to_factors(&step.factors),
         expires_at: step.expires_at,
+        password_upgrade: None,
     }
 }
 
 /// The answer to a correct first factor: `200` with the session, or `202` with the second step
 /// the account needs (ADR-008). Only accounts with two-factor authentication ever see `202`.
 pub(crate) fn to_outcome(outcome: SignIn) -> AuthResult<Response> {
+    to_answer(outcome, None)
+}
+
+/// [`to_outcome`] with `passwordUpgrade` set to `upgrade` in either answer (a classic sign-in
+/// while both password protocols run).
+pub(crate) fn to_answer(outcome: SignIn, upgrade: Option<bool>) -> AuthResult<Response> {
     let challenge = |status, step: &MfaStep| {
-        (
-            StatusCode::ACCEPTED,
-            Json(DetailsResponse {
-                data: to_challenge(status, step),
-            }),
-        )
-            .into_response()
+        let mut data = to_challenge(status, step);
+        data.password_upgrade = upgrade;
+        (StatusCode::ACCEPTED, Json(DetailsResponse { data })).into_response()
     };
     match outcome {
-        SignIn::Session(signed) => Ok(Json(DetailsResponse {
-            data: to_sign_in(&signed),
-        })
-        .into_response()),
+        SignIn::Session(signed) => {
+            let mut data = to_sign_in(&signed);
+            data.password_upgrade = upgrade;
+            Ok(Json(DetailsResponse { data }).into_response())
+        }
         SignIn::MfaRequired(step) => Ok(challenge(MfaStatus::MfaRequired, &step)),
         SignIn::EnrollmentRequired(step) => Ok(challenge(MfaStatus::MfaEnrollmentRequired, &step)),
         // An outcome a newer core adds before this adapter knows it.

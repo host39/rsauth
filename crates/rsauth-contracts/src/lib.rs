@@ -17,11 +17,14 @@ pub mod email;
 pub mod envelopes;
 pub mod error;
 pub mod mfa;
+pub mod opaque;
 pub mod user;
 pub mod vault;
 pub mod webauthn;
 
-pub use crate::admin::{CreateUserRequest, ListUsersQuery, UpdateUserRequest};
+pub use crate::admin::{
+    CreateUserRequest, EnrollmentResponse, InviteUserRequest, ListUsersQuery, UpdateUserRequest,
+};
 pub use crate::auth::{
     ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
     OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
@@ -37,6 +40,13 @@ pub use crate::mfa::{
     MfaChallengeResponse, MfaCodeRequest, MfaFactor, MfaStatus, MfaSummaryResponse,
     MfaVerifyRequest, RecoveryCodesResponse, TotpBeginRequest, TotpConfirmRequest,
     TotpSetupResponse,
+};
+pub use crate::opaque::{
+    OpaqueEnrollFinishRequest, OpaqueEnrollStartRequest, OpaqueEnrollStartResponse,
+    OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
+    OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
+    OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
+    OpaqueUpgradeFinishRequest, OpaqueUpgradeStartRequest, PasswordProtocol,
 };
 pub use crate::user::{UserResponse, UserRole};
 pub use crate::vault::{

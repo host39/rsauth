@@ -4,6 +4,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
+use crate::config::PasswordProtocol;
 use crate::entities::{Assertion, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Password, Role, SessionToken, Username};
@@ -48,6 +49,9 @@ pub struct SetupStatus {
     pub registration_open: bool,
     /// The enabled sign-in methods, so a client shows only those.
     pub methods: Vec<AuthMethod>,
+    /// How password sign-in proves the password (`AUTH_PASSWORD_PROTOCOL`), while `password`
+    /// is enabled, so a client runs the classic routes or OPAQUE.
+    pub password_protocol: Option<PasswordProtocol>,
     /// Where a client signs in with OpenID Connect, while `oidc` is enabled.
     pub oidc: Option<OidcProvider>,
 }
@@ -96,6 +100,46 @@ impl SignIn {
             _ => None,
         }
     }
+}
+
+/// The server's answer to the first message of an OPAQUE run (ADR-011): the token that names
+/// the server's state (shown to the client once; only its hash is stored), the protocol
+/// message for the client, and when the state expires.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OpaqueStep {
+    pub token: SessionToken,
+    /// A credential response (sign-in) or a registration response (registration, upgrade,
+    /// enrollment).
+    pub response: Vec<u8>,
+    pub expires_at: DateTime<Utc>,
+    /// An enrollment's: the account's username, so the client can show whose password it sets
+    /// and sign in with it afterwards. `None` for the other operations.
+    pub username: Option<Username>,
+}
+
+/// An enrollment an administrator handed out (ADR-011): the account, the single-use token the
+/// user registers an OPAQUE password with (shown once; only its hash is stored), and when it
+/// expires. Deliver the token to the person, for example in the fragment of a link to the
+/// application's enrollment page. `Debug` hides the token.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Enrollment {
+    pub user: User,
+    pub token: SessionToken,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The server's answer to the start of an OPAQUE password change: the state's token, the
+/// credential response that lets the client prove the current password, and the registration
+/// response for the new one.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OpaqueChange {
+    pub token: SessionToken,
+    pub credential_response: Vec<u8>,
+    pub registration_response: Vec<u8>,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A pending second step: the challenge token (shown to the client once; only its hash is
@@ -181,6 +225,26 @@ impl NewAccount {
             display_name: DisplayName::new(display_name)?,
             password: Password::new(temporary_password)
                 .map_err(|error| error.with_field("temporaryPassword"))?,
+            role,
+        })
+    }
+}
+
+/// An account an administrator invites under OPAQUE (ADR-011): created without a credential,
+/// with an [`Enrollment`] the person sets their password with.
+#[derive(Clone, Debug)]
+pub struct Invitee {
+    pub(crate) username: Username,
+    pub(crate) display_name: DisplayName,
+    pub(crate) role: Role,
+}
+
+impl Invitee {
+    /// Validates every field.
+    pub fn new(username: &str, display_name: &str, role: Role) -> AuthResult<Self> {
+        Ok(Self {
+            username: Username::new(username)?,
+            display_name: DisplayName::new(display_name)?,
             role,
         })
     }

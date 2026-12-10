@@ -20,6 +20,7 @@ mod limiter;
 mod mfa;
 mod microsoft;
 mod oidc;
+mod opaque;
 mod password;
 mod sessions;
 mod setup;
@@ -32,13 +33,14 @@ pub use crate::services::auth::AuthService;
 pub use crate::services::email::{Delivery, EmailService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
-    MfaProof, MfaStep, MfaSummary, NewAccount, OidcProvider, Registration, SetupStatus, SignIn,
-    SignedIn, TotpSetup, UserChanges,
+    Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, NewAccount, OidcProvider, OpaqueChange,
+    OpaqueStep, Registration, SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
 };
 pub use crate::services::limiter::RateLimiter;
 pub use crate::services::mfa::MfaService;
 pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
+pub use crate::services::opaque::OpaqueService;
 pub use crate::services::password::PasswordService;
 pub use crate::services::sessions::SessionService;
 pub use crate::services::vault::{

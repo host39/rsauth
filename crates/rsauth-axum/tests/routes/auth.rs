@@ -25,7 +25,12 @@ async fn setup_status_reports_the_first_run() {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(
         reply.body,
-        json!({ "data": { "needsSetup": true, "registrationOpen": false, "methods": ["password"] } })
+        json!({ "data": {
+            "needsSetup": true,
+            "registrationOpen": false,
+            "methods": ["password"],
+            "passwordProtocol": "classic",
+        } })
     );
     app.root().await;
     let reply = app.send(get("/auth/setup")).await;

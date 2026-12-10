@@ -12,10 +12,12 @@ use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
 use crate::services::email::EmailService;
+use crate::services::guard::LoginGuard;
 use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
 use crate::services::mfa::MfaService;
 use crate::services::microsoft::MicrosoftService;
 use crate::services::oidc::OidcService;
+use crate::services::opaque::OpaqueService;
 use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
@@ -28,6 +30,7 @@ pub struct AuthService {
     config: AuthConfig,
     sessions: Option<Arc<SessionService>>,
     password: Option<Arc<PasswordService>>,
+    opaque: Option<Arc<OpaqueService>>,
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
@@ -92,19 +95,38 @@ impl AuthService {
         } else {
             None
         };
-        let password = match &sessions {
+        let (password, opaque) = match &sessions {
             Some(sessions) if config.enabled(AuthMethod::Password) => {
+                // One guard: the lockout and the per-IP failures count both protocols.
+                let guard = Arc::new(LoginGuard::new(
+                    ports.users.clone(),
+                    ports.clock.clone(),
+                    &config,
+                ));
+                let opaque = if config.password_protocol().opaque() {
+                    Some(Arc::new(OpaqueService::new(
+                        ports.clone(),
+                        config.clone(),
+                        guard.clone(),
+                        setup.clone(),
+                        sessions.clone(),
+                        mfa.clone(),
+                    )?))
+                } else {
+                    None
+                };
                 let service = PasswordService::new(
                     ports.clone(),
                     config.clone(),
+                    guard,
                     setup,
                     sessions.clone(),
                     mfa.clone(),
                 )
                 .await?;
-                Some(Arc::new(service))
+                (Some(Arc::new(service)), opaque)
             }
-            _ => None,
+            _ => (None, None),
         };
         Ok(Self {
             users: ports.users,
@@ -112,6 +134,7 @@ impl AuthService {
             config,
             sessions,
             password,
+            opaque,
             microsoft,
             oidc,
             email,
@@ -127,6 +150,12 @@ impl AuthService {
     /// Password sign-in and its sessions, while `password` is enabled.
     pub fn password(&self) -> Option<&Arc<PasswordService>> {
         self.password.as_ref()
+    }
+
+    /// Password sign-in with OPAQUE (ADR-011), while `password` is enabled and
+    /// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`.
+    pub fn opaque(&self) -> Option<&Arc<OpaqueService>> {
+        self.opaque.as_ref()
     }
 
     /// Microsoft sign-in, while `microsoft` is enabled.
@@ -168,6 +197,10 @@ impl AuthService {
             needs_setup: self.users.administrators().await? == 0,
             registration_open: self.password.is_some() && self.config.registration_open(),
             methods: self.config.methods().to_vec(),
+            password_protocol: self
+                .password
+                .is_some()
+                .then(|| self.config.password_protocol()),
             oidc: self.config.oidc().map(|oidc| OidcProvider {
                 name: oidc.name().to_owned(),
                 issuer: oidc.issuer().to_owned(),
@@ -272,7 +305,8 @@ impl AuthService {
     /// longer count, expired email challenges, the records of exchanged OpenID Connect ID tokens
     /// that no longer count, and (while `AUTH_MFA` is on) expired second-step challenges, stale
     /// unconfirmed authenticators, and second-step failures that never locked and no longer
-    /// count; returns how many rows in all. Applications call it periodically (hourly is
+    /// count, and (while the password protocol includes OPAQUE) expired OPAQUE states; returns
+    /// how many rows in all. Applications call it periodically (hourly is
     /// plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
         let purged = match (&self.password, &self.sessions) {
@@ -292,7 +326,11 @@ impl AuthService {
             Some(mfa) => mfa.purge().await?,
             None => 0,
         };
-        Ok(purged + challenges + exchanges + second)
+        let states = match &self.opaque {
+            Some(opaque) => opaque.purge().await?,
+            None => 0,
+        };
+        Ok(purged + challenges + exchanges + second + states)
     }
 
     fn password_method(&self) -> AuthResult<&PasswordService> {

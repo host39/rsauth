@@ -33,7 +33,7 @@ pub mod values;
 pub use crate::config::{
     AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
     MfaBuilder, MfaConfig, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
-    OIDC_ALGORITHMS, OidcBuilder, OidcConfig, WebAuthnBuilder, WebAuthnConfig,
+    OIDC_ALGORITHMS, OidcBuilder, OidcConfig, PasswordProtocol, WebAuthnBuilder, WebAuthnConfig,
 };
 pub use crate::entities::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
@@ -42,22 +42,24 @@ pub use crate::entities::{
 };
 pub use crate::entities::{
     Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
-    MfaChallenge, MfaPurpose, NewPassword, NewUser, PasswordCredential, Principal, Provider,
-    Purpose, RegisterPolicy, Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault,
-    VaultStatus,
+    MfaChallenge, MfaPurpose, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
+    OpaqueRecord, OpaqueState, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy,
+    Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
     Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
-    Mailer, MfaCrypto, MfaRepository, PasskeyRepository, PasskeyVerifier, PasswordHasher, Ports,
-    ReplayRepository, SessionRepository, SystemClock, TokenIssuer, UserRepository, VaultRepository,
+    Mailer, MfaCrypto, MfaRepository, OpaqueRepository, OpaqueServer, PasskeyRepository,
+    PasskeyVerifier, PasswordHasher, Ports, ReplayRepository, SessionRepository, SystemClock,
+    TokenIssuer, UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, KdfInput, LoginGuard, MfaProof, MfaService,
-    MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault, OidcProvider, OidcService,
-    PasswordService, RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn,
-    SignedIn, Slot, SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
+    AdminService, AuthService, Delivery, EmailService, Enrollment, Invitee, KdfInput, LoginGuard,
+    MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault,
+    OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, PasswordService,
+    RateLimiter, Registration, Rotation, SessionService, SetupStatus, SignIn, SignedIn, Slot,
+    SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,

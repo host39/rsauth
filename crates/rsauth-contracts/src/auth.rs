@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::opaque::{PasswordProtocol, known_protocol};
 use crate::user::UserResponse;
 
 /// What `Debug` prints instead of a secret.
@@ -79,6 +80,15 @@ pub struct SetupStatusResponse {
     /// The OpenID Connect provider to sign in with, while `oidc` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcProviderResponse>,
+    /// How passwords are proven while `password` is enabled: `classic` (`POST /auth/login`),
+    /// `opaque` (`/auth/opaque/*`), or `both`. Missing from older servers (which are classic)
+    /// and while password sign-in is off; a value this release does not know reads as missing.
+    #[serde(
+        default,
+        deserialize_with = "known_protocol",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_protocol: Option<PasswordProtocol>,
 }
 
 /// The OpenID Connect provider of a server (`GET /auth/setup`): what the sign-in screen shows,
@@ -229,6 +239,13 @@ pub struct SignInResponse {
     /// up to the absolute session lifetime.
     pub expires_at: DateTime<Utc>,
     pub user: UserResponse,
+    /// `true` on a classic sign-in (`POST /auth/login`) while the server runs both password
+    /// protocols (`AUTH_PASSWORD_PROTOCOL=both`): the account has no OPAQUE password yet, so the
+    /// client may offer the move (`POST /auth/opaque/upgrade/start`) and should remember that
+    /// this account still uses the classic protocol. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub password_upgrade: Option<bool>,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -238,6 +255,7 @@ impl fmt::Debug for SignInResponse {
             .field("token", &REDACTED)
             .field("expires_at", &self.expires_at)
             .field("user", &self.user)
+            .field("password_upgrade", &self.password_upgrade)
             .finish()
     }
 }
@@ -357,6 +375,7 @@ mod tests {
                 updated_at: at,
                 mfa: None,
             },
+            password_upgrade: None,
         };
         let setup = MicrosoftSetupRequest {
             setup_token: "secret-setup-token".to_owned(),
@@ -382,6 +401,7 @@ mod tests {
             registration_open: false,
             methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
             oidc: None,
+            password_protocol: None,
         };
         assert_eq!(
             serde_json::to_value(&status).expect("serializes"),
@@ -399,6 +419,16 @@ mod tests {
         )
         .expect("reads");
         assert_eq!(newer.methods, [SignInMethod::Microsoft]);
+        let protocol: SetupStatusResponse = serde_json::from_str(
+            r#"{"needsSetup":false,"registrationOpen":false,"passwordProtocol":"opaque"}"#,
+        )
+        .expect("reads");
+        assert_eq!(protocol.password_protocol, Some(PasswordProtocol::Opaque));
+        let unknown: SetupStatusResponse = serde_json::from_str(
+            r#"{"needsSetup":false,"registrationOpen":false,"passwordProtocol":"quantum"}"#,
+        )
+        .expect("reads");
+        assert_eq!(unknown.password_protocol, None);
         for method in SignInMethod::ALL {
             assert_eq!(SignInMethod::parse(method.as_str()), Some(method));
         }
@@ -412,7 +442,12 @@ mod tests {
                 issuer: "https://auth.example.com".to_owned(),
                 client_id: "my-app".to_owned(),
             }),
+            password_protocol: Some(PasswordProtocol::Both),
         };
+        assert_eq!(
+            serde_json::to_value(&oidc).expect("serializes")["passwordProtocol"],
+            "both"
+        );
         assert_eq!(
             serde_json::to_value(&oidc).expect("serializes")["oidc"],
             serde_json::json!({
