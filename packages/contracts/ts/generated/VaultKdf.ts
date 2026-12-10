@@ -9,7 +9,8 @@ export type VaultKdf = {
  */
 alg: string, 
 /**
- * Memory in KiB, 19456 to 131072.
+ * Memory in KiB, 19456 to 131072. A new `rsauth/v1` slot under 47104 KiB needs `t` of at
+ * least 2.
  */
 m: number, 
 /**

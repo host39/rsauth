@@ -251,6 +251,16 @@ async fn slot_sets_are_checked_on_create() {
             "slots[0].kdf.m",
         ),
         (
+            vec![passphrase(PASSPHRASE_SLOT, 1).kdf(KdfInput::new(
+                "argon2id",
+                47103,
+                1,
+                1,
+                encode(&[1; 16]),
+            ))],
+            "slots[0].kdf.t",
+        ),
+        (
             vec![SlotInput::new(
                 RECOVERY_SLOT,
                 "password",
@@ -312,6 +322,48 @@ async fn slot_sets_are_checked_on_create() {
             .expect("read"),
         None
     );
+}
+
+#[tokio::test]
+async fn new_passphrase_slots_meet_the_argon2_floor() {
+    let weak = |scheme: &str, m: u32, t: u32| {
+        SlotInput::new(PASSPHRASE_SLOT, "passphrase", scheme, "Passphrase", wrap(1))
+            .kdf(KdfInput::new("argon2id", m, t, 1, encode(&[1; 16])))
+    };
+    // OWASP's weakest settings and stronger pass; a slot another scheme wrapped keeps the
+    // wider bounds, so wraps that older clients made still move into a vault.
+    for (slot, accepted) in [
+        (weak("rsauth/v1", 19 * 1024, 2), true),
+        (weak("rsauth/v1", 46 * 1024, 1), true),
+        (weak("rsauth/v1", 46 * 1024 - 1, 1), false),
+        (weak("rsauth/v1", 19 * 1024, 1), false),
+        (weak("legacy/v1", 19 * 1024, 1), true),
+    ] {
+        let setup = setup().await;
+        let result = setup
+            .vault
+            .create(
+                &setup.caller,
+                NewVault::new(kid(1), verifier(1), seal(1), vec![slot]),
+            )
+            .await;
+        match result {
+            Ok(_) => assert!(accepted),
+            Err(error) => {
+                assert!(!accepted);
+                assert_eq!(field(&error), "slots[0].kdf.t");
+            }
+        }
+    }
+    // A change that adds or replaces a passphrase slot is held to the same floor.
+    let setup = created().await;
+    let change = VaultChange::new(1, proof(1), seal(2)).replace(weak("rsauth/v1", 19 * 1024, 1));
+    let error = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect_err("weak");
+    assert_eq!(field(&error), "replace[0].kdf.t");
 }
 
 #[tokio::test]
