@@ -261,6 +261,18 @@ async fn slot_sets_are_checked_on_create() {
             "slots[0].kdf.t",
         ),
         (
+            vec![recovery(RECOVERY_SLOT, 1).rp_id("example.com")],
+            "slots[0].rpId",
+        ),
+        (
+            vec![security_key(KEY_SLOT, 1).rp_id("https://example.com")],
+            "slots[0].rpId",
+        ),
+        (
+            vec![security_key(KEY_SLOT, 1).rp_id("Example.com")],
+            "slots[0].rpId",
+        ),
+        (
             vec![SlotInput::new(
                 RECOVERY_SLOT,
                 "password",
@@ -322,6 +334,36 @@ async fn slot_sets_are_checked_on_create() {
             .expect("read"),
         None
     );
+}
+
+/// A security key slot keeps the relying party id it was sent with, and one without it (from a
+/// client before ADR-012) is still accepted.
+#[tokio::test]
+async fn security_key_slots_store_their_relying_party() {
+    let setup = setup().await;
+    let other = "0195a2b4-7c1d-7e3f-8a9b-000000000004";
+    let input = NewVault::new(
+        kid(1),
+        verifier(1),
+        seal(1),
+        vec![
+            security_key(KEY_SLOT, 1).rp_id("vault.example.com"),
+            security_key(other, 2),
+        ],
+    );
+    let vault = setup
+        .vault
+        .create(&setup.caller, input)
+        .await
+        .expect("created");
+    let stored = setup.vault.get(&setup.caller).await.expect("stored");
+    assert_eq!(stored, vault);
+    let rp_ids: Vec<_> = stored
+        .slots
+        .iter()
+        .map(|slot| slot.rp_id.as_ref().map(RpId::as_str))
+        .collect();
+    assert_eq!(rp_ids, [Some("vault.example.com"), None]);
 }
 
 #[tokio::test]

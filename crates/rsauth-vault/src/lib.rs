@@ -6,7 +6,8 @@
 //! ([`unlock`]), which also checks the seal, so a server that changes, drops, or rolls back
 //! slots is noticed. Changes carry the proof of key possession ([`Keys::change`],
 //! [`Keys::rotate`], [`Keys::disable`]). Applications encrypt their own data with
-//! [`Keys::encrypt`] under a label of their own.
+//! [`Keys::encrypt`] under a label of their own. [`prf`] builds the WebAuthn options of security
+//! key slots and reads their PRF output from the browser's credential (ADR-012).
 //!
 //! Every primitive comes from RustCrypto (`chacha20poly1305`, `argon2`, `hkdf`, `hmac`,
 //! `sha2`); this crate fixes formats and associated data. It does no IO: the caller passes
@@ -18,6 +19,7 @@ pub mod frame;
 pub mod kdf;
 pub mod key;
 pub mod keys;
+pub mod prf;
 pub mod recovery;
 pub mod slot;
 
@@ -29,7 +31,7 @@ pub use crate::kdf::KdfParams;
 pub use crate::key::{DataKey, Kid};
 pub use crate::keys::{Change, Changes, Disable, Header, Keys, Legacy, NewVault, Rotation, unlock};
 pub use crate::recovery::RecoveryKey;
-pub use crate::slot::{SCHEME, Secret, Slot, SlotKind, new_id, new_prf_salt};
+pub use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_rp_id, new_id, new_prf_salt};
 
 /// A source of cryptographically secure random bytes: the operating system ([`OsRandom`], feature
 /// `os`) or `crypto.getRandomValues` in applications, a fixed stream only in tests. Nonces come

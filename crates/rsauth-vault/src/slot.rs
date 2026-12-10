@@ -19,6 +19,10 @@ pub const SCHEME: &str = "rsauth/v1";
 pub const LABEL_CHARS: usize = 64;
 /// Size of a new PRF salt.
 pub const PRF_SALT_BYTES: usize = 32;
+/// Size of a PRF output (WebAuthn `prf`, CTAP2 `hmac-secret`).
+pub const PRF_OUTPUT_BYTES: usize = 32;
+/// Longest relying party id (a DNS name).
+pub const RP_ID_CHARS: usize = 253;
 
 const WRAP: &str = "rsauth/vault/wrap/v1";
 
@@ -61,6 +65,11 @@ pub struct Slot {
     pub prf_salt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// The relying party id the security key's credential is bound to (ADR-012), set by
+    /// [`crate::Keys::security_key`] on every new slot (or [`Slot::bind`] on an older one).
+    /// Sealed when present; slots of earlier clients have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
 }
 
 /// What unlocks a slot.
@@ -68,7 +77,8 @@ pub enum Secret<'a> {
     /// The passphrase as typed; it is normalized to Unicode NFC.
     Passphrase(&'a str),
     RecoveryKey(&'a RecoveryKey),
-    /// The WebAuthn PRF output of the slot's credential, evaluated on its `prf_salt`.
+    /// The WebAuthn PRF output (32 bytes) of the slot's credential, evaluated on its
+    /// `prf_salt` ([`crate::prf`] reads it from the browser's credential).
     SecurityKey(&'a [u8]),
 }
 
@@ -104,6 +114,33 @@ pub(crate) fn label(text: &str) -> Result<String, VaultError> {
     Ok(text.to_owned())
 }
 
+/// Checks a relying party id: a lowercase domain name with at least one dot, or `localhost`;
+/// never an IP address, a scheme, or a port (the server's rules).
+pub fn check_rp_id(id: &str) -> Result<(), VaultError> {
+    let labels: Vec<&str> = id.split('.').collect();
+    let well_formed = !id.is_empty()
+        && id.len() <= RP_ID_CHARS
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        });
+    let numeric = labels
+        .last()
+        .is_some_and(|last| last.bytes().all(|byte| byte.is_ascii_digit()));
+    if well_formed && !numeric && (labels.len() > 1 || id == "localhost") {
+        Ok(())
+    } else {
+        Err(VaultError::invalid(
+            "rpId must be a lowercase domain name with at least one dot, or localhost",
+        ))
+    }
+}
+
 pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
     let canonical = id.len() == 36
         && id.char_indices().all(|(index, symbol)| match index {
@@ -120,6 +157,38 @@ pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
 }
 
 impl Slot {
+    /// The same security key slot bound to `rp_id`, the relying party id its credential belongs
+    /// to, so clients offer it only where that credential works. The header's seal covers it.
+    pub fn bind(mut self, rp_id: &str) -> Result<Self, VaultError> {
+        if self.kind != SlotKind::SecurityKey {
+            return Err(VaultError::invalid(
+                "only security key slots have a relying party id",
+            ));
+        }
+        check_rp_id(rp_id)?;
+        self.rp_id = Some(rp_id.to_owned());
+        Ok(self)
+    }
+
+    /// Whether a client at relying party `rp_id` may offer this slot: a security key slot of the
+    /// scheme `rsauth/v1` bound to `rp_id`, or one with no relying party id (from a client before
+    /// ADR-012). A slot of another scheme is left to its own handler.
+    pub fn serves(&self, rp_id: &str) -> bool {
+        self.kind == SlotKind::SecurityKey
+            && self.scheme == SCHEME
+            && self.rp_id.as_deref().is_none_or(|bound| bound == rp_id)
+    }
+
+    /// The decoded credential id of a security key slot.
+    pub fn credential(&self) -> Result<Vec<u8>, VaultError> {
+        self.credential_bytes()
+    }
+
+    /// The decoded PRF salt of a security key slot.
+    pub fn salt(&self) -> Result<Vec<u8>, VaultError> {
+        self.prf_salt_bytes()
+    }
+
     /// The slot's key from its secret, for the scheme `rsauth/v1`.
     fn kek(&self, secret: &Secret<'_>) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
         match (self.kind, secret) {
@@ -139,8 +208,8 @@ impl Slot {
                 Ok(hkdf(key.bytes(), None, "rsauth/vault/kek/recovery_key/v1"))
             }
             (SlotKind::SecurityKey, Secret::SecurityKey(output)) => {
-                if output.len() < KEY_BYTES {
-                    return Err(VaultError::invalid("a PRF output has at least 32 bytes"));
+                if output.len() != PRF_OUTPUT_BYTES {
+                    return Err(VaultError::invalid("a PRF output has 32 bytes"));
                 }
                 let salt = self.prf_salt_bytes()?;
                 Ok(hkdf(
@@ -275,18 +344,24 @@ impl Slot {
             .as_deref()
             .map(|id| decode(id, "credentialId"))
             .transpose()?;
-        Ok(frame(
-            "rsauth/vault/slot/v1",
-            &[
-                self.id.as_bytes(),
-                self.kind.as_str().as_bytes(),
-                self.scheme.as_bytes(),
-                self.label.as_bytes(),
-                &optional(kdf.as_deref()),
-                &optional(prf.as_deref()),
-                &optional(credential.as_deref()),
-                self.wrap.as_bytes(),
-            ],
-        ))
+        let kdf = optional(kdf.as_deref());
+        let prf = optional(prf.as_deref());
+        let credential = optional(credential.as_deref());
+        let mut parts: Vec<&[u8]> = vec![
+            self.id.as_bytes(),
+            self.kind.as_str().as_bytes(),
+            self.scheme.as_bytes(),
+            self.label.as_bytes(),
+            &kdf,
+            &prf,
+            &credential,
+            self.wrap.as_bytes(),
+        ];
+        // Appended only when present, so the seals of slots without one stay as they were; a
+        // server that drops or changes it still breaks the seal.
+        if let Some(rp_id) = &self.rp_id {
+            parts.push(rp_id.as_bytes());
+        }
+        Ok(frame("rsauth/vault/slot/v1", &parts))
     }
 }

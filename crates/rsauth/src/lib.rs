@@ -120,11 +120,12 @@ pub use rsauth_core::{
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
-/// ([`check_credential`], then [`Attestation::decode`] or [`Assertion::decode`]; with the
-/// `contracts` feature, `Attestation::try_from(&credential)` does both), and the stored keys.
+/// ([`check_credential`] and [`check_prf`], then [`Attestation::decode`] or
+/// [`Assertion::decode`]; with the `contracts` feature, `Attestation::try_from(&credential)` does
+/// all three), and the stored keys.
 pub use rsauth_core::{
     Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
-    RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential,
+    RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential, check_prf,
 };
 
 /// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
@@ -196,9 +197,9 @@ pub mod contracts {
         WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
         WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
         WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
-        WebAuthnExtensionResults, WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest,
-        WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
-        WebAuthnUser, WebAuthnVerifyRequest,
+        WebAuthnExtensionResults, WebAuthnPrfOutputs, WebAuthnRegisterBeginRequest,
+        WebAuthnRegisterRequest, WebAuthnRegistration, WebAuthnRelyingParty,
+        WebAuthnRequestOptions, WebAuthnStepUpRequest, WebAuthnUser, WebAuthnVerifyRequest,
     };
 
     /// Reading OPAQUE messages (base64url) with the field's name in the error.
@@ -222,8 +223,8 @@ pub mod ports {
         UserRepository,
     };
     pub use rsauth_core::{
-        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, Salt, Scheme, Seal, SlotId,
-        VaultRepository, Verifier, Wrap,
+        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,
+        SlotId, VaultRepository, Verifier, Wrap,
     };
     pub use rsauth_core::{
         Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,
@@ -288,8 +289,8 @@ pub mod opaque {
 pub mod vault {
     pub use rsauth_vault::{
         Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, Legacy, NewVault, Random,
-        RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, encoding, frame, new_id,
-        new_prf_salt, unlock,
+        RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, check_rp_id, encoding,
+        frame, new_id, new_prf_salt, prf, unlock,
     };
 
     #[cfg(feature = "vault-os")]

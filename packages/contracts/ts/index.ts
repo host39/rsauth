@@ -161,6 +161,7 @@ export type { WebAuthnCredentialDescriptor } from "#generated/WebAuthnCredential
 export type { WebAuthnCredentialParameters } from "#generated/WebAuthnCredentialParameters";
 export type { WebAuthnCredentialProperties } from "#generated/WebAuthnCredentialProperties";
 export type { WebAuthnExtensionResults } from "#generated/WebAuthnExtensionResults";
+export type { WebAuthnPrfOutputs } from "#generated/WebAuthnPrfOutputs";
 export type { WebAuthnRegisterBeginRequest } from "#generated/WebAuthnRegisterBeginRequest";
 export type { WebAuthnRegisterRequest } from "#generated/WebAuthnRegisterRequest";
 export type { WebAuthnRegistration } from "#generated/WebAuthnRegistration";
@@ -731,9 +732,19 @@ const attestationPreference = z.enum(["none", "indirect", "direct", "enterprise"
  */
 const authenticatorAttachment = z.enum(["platform", "cross-platform"]).optional().catch(undefined);
 
-/** Extension outputs the server reads; a browser's other outputs are dropped. */
+/**
+ * Extension outputs the server reads; a browser's other outputs are dropped. PRF `results` are a
+ * vault slot's secret (ADR-012) and fail, as on the server: send `splitCredential(credential).body`
+ * from `@rsauth/vault`, never a credential that still carries them. `prf.enabled` alone is fine.
+ */
 const webauthnExtensionResults = z.object({
   credProps: z.object({ rk: z.boolean().optional() }).optional(),
+  prf: z
+    .object({
+      enabled: z.boolean().optional(),
+      results: z.never({ error: "Must not carry PRF results: they are a vault secret." }).nullish(),
+    })
+    .optional(),
 });
 
 /** Whether a credential's `id` repeats its `rawId`, as browsers write them. */
@@ -1000,21 +1011,45 @@ export const vaultKdfSchema = z.object({
   salt: base64url,
 }) satisfies z.ZodType<VaultKdf>;
 
+/**
+ * A WebAuthn relying party id as the server accepts it: a lowercase domain name with at least one
+ * dot, or `localhost`; never an IP address.
+ */
+const relyingPartyId = z
+  .string()
+  .max(253)
+  .regex(
+    /^(localhost|(?!.*\.[0-9]+$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)$/,
+    "Must be a lowercase domain name with at least one dot, or localhost."
+  );
+
 /** A slot as the client sends it. Unknown fields fail, as on the server. */
-export const vaultSlotRequestSchema = z.strictObject({
-  id: z.uuid(),
-  kind: vaultSlotKindSchema,
-  scheme: z.string().regex(/^[a-z0-9._/-]{1,64}$/),
-  label: z
-    .string()
-    .max(64)
-    .refine((value) => value.trim() === value, "Must not start or end with whitespace.")
-    .optional(),
-  wrap: z.string().regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
-  kdf: vaultKdfSchema.optional(),
-  prfSalt: base64url.optional(),
-  credentialId: base64url.optional(),
-}) satisfies z.ZodType<VaultSlotRequest>;
+export const vaultSlotRequestSchema = z
+  .strictObject({
+    id: z.uuid(),
+    kind: vaultSlotKindSchema,
+    scheme: z.string().regex(/^[a-z0-9._/-]{1,64}$/),
+    label: z
+      .string()
+      .max(64)
+      .refine((value) => value.trim() === value, "Must not start or end with whitespace.")
+      .optional(),
+    wrap: z.string().regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
+    kdf: vaultKdfSchema.optional(),
+    prfSalt: base64url.optional(),
+    credentialId: base64url.optional(),
+    /** Security key slots only: the relying party id of the credential (ADR-012). */
+    rpId: relyingPartyId.optional(),
+  })
+  .superRefine((slot, context) => {
+    if (slot.rpId !== undefined && slot.kind !== "security_key") {
+      context.addIssue({
+        code: "custom",
+        path: ["rpId"],
+        message: "Only security key slots have a relying party id.",
+      });
+    }
+  }) satisfies z.ZodType<VaultSlotRequest>;
 
 export const vaultSlotResponseSchema = z.object({
   id: z.uuid(),
@@ -1027,6 +1062,7 @@ export const vaultSlotResponseSchema = z.object({
     .optional(),
   prfSalt: z.string().optional(),
   credentialId: z.string().optional(),
+  rpId: z.string().optional(),
   lastUsedAt: timestamp.optional(),
   createdAt: timestamp,
   updatedAt: timestamp,

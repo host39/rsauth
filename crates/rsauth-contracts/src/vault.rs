@@ -73,6 +73,10 @@ pub struct VaultSlotRequest {
     /// Security key slots only: the WebAuthn credential id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// Security key slots only, optional: the relying party id the credential is bound to
+    /// (ADR-012), a lowercase domain or `localhost`. Sealed by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
 }
 
 /// A stored slot.
@@ -92,6 +96,9 @@ pub struct VaultSlotResponse {
     pub prf_salt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+    /// The relying party id of a security key slot's credential, when the client sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
     /// When a client last reported unlocking with this slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,

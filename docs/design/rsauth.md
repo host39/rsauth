@@ -37,7 +37,6 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 | Feature | Extension point |
 | --- | --- |
 | Passkey sign-in | A `passkey` method in `AUTH_METHODS` over the same `auth.passkeys` and verifier: discoverable credentials found by the user handle (the account id), user verification required, `aal2` sessions ([ADR-009](../adr/009-security-keys.md)) |
-| One touch for the factor and the vault | Request the WebAuthn `prf` extension in the security key options, so a step-up also unlocks a vault `security_key` slot ([ADR-009](../adr/009-security-keys.md)) |
 | Second factor for provider sign-in | RsAuth's factor on top of Microsoft or OpenID Connect sign-in, or the provider's `amr` / `acr` claims read as `aal2` ([ADR-008](../adr/008-two-factor-authentication.md)) |
 | Administrator reset of factors | Opt-in `AUTH_MFA_ADMIN_RESET`: clears another account's factors, revokes its sessions, logged as `rsauth.mfa.admin-reset` |
 | Several OpenID Connect providers at once | A list of `OidcConfig`s keyed by issuer; `auth.identities` already keys by (provider, issuer, subject) |
@@ -147,7 +146,7 @@ struct Challenge {   // a mailed email sign-in or address confirmation
 struct Vault { user_id: UserId, kid: Kid, epoch: i64, verifier: Verifier, seal: Seal, slots: Vec<KeySlot>, created_at, updated_at } // one per account; all opaque
 struct KeySlot {
     id: SlotId, kind: SlotKind /* passphrase, recovery_key, security_key */, scheme: Scheme, label: Label,
-    kdf: Option<KdfParams>, prf_salt: Option<PrfSalt>, credential_id: Option<CredentialId>, wrap: Wrap,
+    kdf: Option<KdfParams>, prf_salt: Option<PrfSalt>, credential_id: Option<CredentialId>, rp_id: Option<RpId>, wrap: Wrap,
     last_used_at: Option<DateTime<Utc>>, created_at, updated_at,
 }
 struct VaultStatus { kid: Kid, epoch: i64 }
@@ -703,6 +702,7 @@ One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); bina
 | `prf_salt` | `text` | null; with `credential_id`, both set for a security key slot and both null otherwise (`CHECK`) |
 | `credential_id` | `text` | null; unique per vault where set |
 | `wrap` | `text` | not null; `nonce.ciphertext` |
+| `rp_id` | `text` | null; the relying party id of a security key slot's credential, never set on other kinds (`CHECK`); migration `20261213120000_add_vault_rp_ids` ([ADR-012](../adr/012-vault-security-keys.md)) |
 
 A partial unique index allows one `passphrase` slot per account (`vault_slots_passphrase_key`), and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`; migration `20261211120000_create_vault_epochs`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
 
@@ -878,6 +878,7 @@ Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAUL
 - **Epoch.** Every change carries the epoch it read and the server stores `epoch + 1` only while that still holds (`VAULT_CONFLICT`). Clients also remember the highest epoch they saw and refuse an older header (`Keys::current`), since the server cannot be trusted with epochs.
 - **Limits.** One to 24 slots; at most one `passphrase`, 10 `recovery_key`, and 10 `security_key` slots, one slot per security key credential. Removing a slot does not revoke a wrap someone already copied; only rotation does.
 - **Client crate.** `rsauth-vault` (facade feature `vault`, `rsauth::vault`) holds everything a client does, on plain types with randomness passed in. The byte formats, seal layout, and trust limits are in the ADR.
+- **Security keys.** A `security_key` slot stores its credential's relying party id (`rpId`, optional and sealed). The server verifies no WebAuthn ceremony for the vault: `rsauth_vault::prf` builds the creation and request options (PRF salt per slot, user verification required), reads the PRF output, and extends the second factor's options so one touch signs in and unlocks, dropping any PRF input the server set ([ADR-012](../adr/012-vault-security-keys.md)). New slots are always bound to an `rpId`. WebAuthn finish bodies that carry PRF results answer `VALIDATION_ERROR` (`check_prf`), so a client that leaks the output fails in development.
 - Logs: `rsauth.vault.created`, `rsauth.vault.changed`, `rsauth.vault.rotated`, `rsauth.vault.disabled`, `rsauth.vault.reauth-required`, `rsauth.vault.proof-invalid`; infrastructure keys `rsauth.vault.ports-missing`, `rsauth.vault.epoch-overflow`, `rsauth.vault.kind-unknown`, and `rsauth.vaults.*` in storage. Proofs, wraps, and keys are never logged.
 
 ## OPAQUE Password Authentication

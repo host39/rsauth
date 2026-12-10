@@ -49,6 +49,7 @@ fn passphrase_slot(keys: &Keys, random: &mut dyn crate::Random) -> Slot {
         kdf: Some(cheap()),
         prf_salt: None,
         credential_id: None,
+        rp_id: None,
     }
     .seal(
         random,
@@ -123,6 +124,7 @@ fn a_composed_passphrase_unlocks_like_a_decomposed_one() {
         kdf: Some(cheap()),
         prf_salt: None,
         credential_id: None,
+        rp_id: None,
     }
     .seal(
         &mut random,
@@ -295,9 +297,9 @@ fn changes_seal_the_next_epoch() {
             &mut random,
             KEY_ID,
             "Blue key",
-            &[1; 64],
-            &[2; 32],
+            &crate::prf::Target::new(&[1; 64], &[2; 32]).expect("target"),
             &[3; 32],
+            "vault.example.com",
         )
         .expect("security key slot");
     let (change, next) = vault
@@ -475,6 +477,7 @@ fn legacy_schemes_open_through_their_handler() {
         kdf: None,
         prf_salt: None,
         credential_id: None,
+        rp_id: None,
     };
     let header = keys.create(vec![slot], 1).expect("request").header();
     let error = unlock(

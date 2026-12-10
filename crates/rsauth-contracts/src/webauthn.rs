@@ -6,7 +6,8 @@
 //! `RegistrationResponseJSON`, `AuthenticationResponseJSON`), so a browser passes them to
 //! `PublicKeyCredential.parseCreationOptionsFromJSON` and friends and sends back what
 //! `credential.toJSON()` returns. Binary values are base64url without padding. Fields a browser
-//! adds that this release does not read are ignored.
+//! adds that this release does not read are ignored, except PRF results
+//! (`clientExtensionResults.prf.results`, a vault secret), which are refused.
 //!
 //! Types that carry a challenge or a signed response print `***` for it in `Debug`.
 //!
@@ -21,7 +22,7 @@ use chrono::{DateTime, Utc};
 use rsauth_core::values::base64;
 use rsauth_core::{
     Assertion, Attestation, AuthError, AuthResult, CreationOptions, KeyDescriptor, Passkey,
-    RequestOptions, check_credential,
+    RequestOptions, check_credential, check_prf,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -190,8 +191,40 @@ pub struct WebAuthnCredentialProperties {
     pub rk: Option<bool>,
 }
 
+/// The `prf` extension's output as the server accepts it: only `enabled`. PRF `results` are the
+/// secret of a vault security key slot (ADR-012); a body that carries them is refused
+/// (`VALIDATION_ERROR` on `credential.clientExtensionResults.prf`, [`check_prf`]), and they are
+/// never kept: only whether they were there.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::WebAuthnPrfOutputs)]
+pub struct WebAuthnPrfOutputs {
+    /// Whether the credential supports PRF, at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Whether the body carried `results` (refused); their value is dropped unread.
+    #[serde(
+        default,
+        rename = "results",
+        skip_serializing,
+        deserialize_with = "present"
+    )]
+    #[schema(ignore)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    pub results: bool,
+}
+
+/// Whether an optional field held a value other than `null`, without keeping it.
+fn present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde::de::IgnoredAny>::deserialize(deserializer).map(|value| value.is_some())
+}
+
 /// Extension outputs the server reads (`AuthenticationExtensionsClientOutputsJSON`); others are
-/// ignored.
+/// ignored, except PRF results, which are refused ([`WebAuthnPrfOutputs`]).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
@@ -199,6 +232,15 @@ pub struct WebAuthnCredentialProperties {
 pub struct WebAuthnExtensionResults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cred_props: Option<WebAuthnCredentialProperties>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf: Option<WebAuthnPrfOutputs>,
+}
+
+impl WebAuthnExtensionResults {
+    /// Whether the credential carried PRF results (a vault secret the server refuses).
+    pub fn prf_results(&self) -> bool {
+        self.prf.as_ref().is_some_and(|prf| prf.results)
+    }
 }
 
 /// The authenticator's answer to a registration (`AuthenticatorAttestationResponseJSON`).
@@ -501,12 +543,14 @@ impl From<&RequestOptions> for WebAuthnRequestOptions {
 }
 
 /// The core's attestation of a browser's `RegistrationResponseJSON`: the shape checks
-/// ([`check_credential`]), then [`Attestation::decode`]. `Validation` on the field at fault.
+/// ([`check_credential`], [`check_prf`]), then [`Attestation::decode`]. `Validation` on the field
+/// at fault.
 impl TryFrom<&WebAuthnRegistration> for Attestation {
     type Error = AuthError;
 
     fn try_from(credential: &WebAuthnRegistration) -> AuthResult<Self> {
         check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
+        check_prf(credential.client_extension_results.prf_results())?;
         let response = &credential.response;
         let discoverable = credential
             .client_extension_results
@@ -524,12 +568,14 @@ impl TryFrom<&WebAuthnRegistration> for Attestation {
 }
 
 /// The core's assertion of a browser's `AuthenticationResponseJSON`: the shape checks
-/// ([`check_credential`]), then [`Assertion::decode`]. `Validation` on the field at fault.
+/// ([`check_credential`], [`check_prf`]), then [`Assertion::decode`]. `Validation` on the field
+/// at fault.
 impl TryFrom<&WebAuthnAuthentication> for Assertion {
     type Error = AuthError;
 
     fn try_from(credential: &WebAuthnAuthentication) -> AuthResult<Self> {
         check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
+        check_prf(credential.client_extension_results.prf_results())?;
         let response = &credential.response;
         Assertion::decode(
             &credential.raw_id,
@@ -599,6 +645,54 @@ mod tests {
         let printed = format!("{request:?}");
         assert!(!printed.contains("eyJ0eXBl"));
         assert!(!printed.contains("o2NmbXRk"));
+    }
+
+    #[test]
+    fn prf_results_are_refused_and_never_kept() {
+        let output = "c2VjcmV0LXByZi1vdXRwdXQtb2YtdGhpcnR5LXR3by1i";
+        let mut registration = browser_registration();
+        let request: WebAuthnRegisterRequest =
+            serde_json::from_value(serde_json::json!({ "credential": registration.clone() }))
+                .expect("valid body");
+        assert!(!request.credential.client_extension_results.prf_results());
+        assert_eq!(
+            request.credential.client_extension_results.prf,
+            Some(WebAuthnPrfOutputs {
+                enabled: Some(true),
+                results: false,
+            })
+        );
+        registration["clientExtensionResults"]["prf"]["results"] =
+            serde_json::json!({ "first": output });
+        let leaked: WebAuthnRegistration =
+            serde_json::from_value(registration).expect("parses, to refuse it by field");
+        assert!(leaked.client_extension_results.prf_results());
+        let printed = format!("{leaked:?}");
+        assert!(!printed.contains(output), "{printed}");
+        let written = serde_json::to_string(&leaked).expect("json");
+        assert!(!written.contains(output), "{written}");
+        let error = Attestation::try_from(&leaked).expect_err("refused");
+        assert!(
+            matches!(&error, AuthError::Validation { field, .. }
+                if field == "credential.clientExtensionResults.prf"),
+            "{error:?}"
+        );
+        let assertion = serde_json::json!({
+            "id": "AQID", "rawId": "AQID", "type": "public-key",
+            "response": { "clientDataJSON": "e30", "authenticatorData": "AAAA", "signature": "MEUC" },
+            "clientExtensionResults": { "prf": { "results": { "first": output } } },
+        });
+        let leaked: WebAuthnAuthentication = serde_json::from_value(assertion).expect("parses");
+        let error = Assertion::try_from(&leaked).expect_err("refused");
+        assert!(
+            matches!(&error, AuthError::Validation { field, .. }
+                if field == "credential.clientExtensionResults.prf"),
+            "{error:?}"
+        );
+        let empty: WebAuthnExtensionResults =
+            serde_json::from_value(serde_json::json!({ "prf": { "results": null } }))
+                .expect("null results");
+        assert!(!empty.prf_results());
     }
 
     #[test]

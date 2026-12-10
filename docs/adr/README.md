@@ -21,3 +21,4 @@ To add a new ADR:
 - [009 - Security Keys and Passkeys as a Second Factor](./009-security-keys.md)
 - [010 - Hybrid Post-Quantum TLS for the Outbound Fetches](./010-post-quantum-tls.md)
 - [011 - OPAQUE Password Authentication](./011-opaque-password-authentication.md)
+- [012 - Security Keys and Passkeys as Vault Slots Through WebAuthn PRF](./012-vault-security-keys.md)
