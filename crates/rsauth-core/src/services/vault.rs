@@ -19,8 +19,8 @@ use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Digest, Ports, VaultRepository};
 use crate::services::stepup::StepUp;
 use crate::values::{
-    CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, Scheme, Seal, SlotId, SlotKind, UserId,
-    Verifier, Wrap,
+    CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, STRONG_MEMORY, Scheme, Seal, SlotId,
+    SlotKind, UserId, Verifier, Wrap,
 };
 
 /// Argon2id parameters of a passphrase slot, as the client sends them.
@@ -124,14 +124,17 @@ impl SlotInput {
         let needs_key = kind == SlotKind::SecurityKey;
         match (&self.kdf, needs_kdf) {
             (Some(kdf), true) => {
-                slot = slot.kdf(KdfParams::parse(
-                    &kdf.alg,
-                    kdf.m,
-                    kdf.t,
-                    kdf.p,
-                    &kdf.salt,
-                    &name("kdf"),
-                )?);
+                let params =
+                    KdfParams::parse(&kdf.alg, kdf.m, kdf.t, kdf.p, &kdf.salt, &name("kdf"))?;
+                // Every slot the server parses is a new wrap. Slots of other schemes carry
+                // parameters an older client chose, so only `rsauth/v1` ones must be strong.
+                if self.scheme == Scheme::RSAUTH_V1 && !params.strong() {
+                    return Err(AuthError::validation(
+                        name("kdf.t"),
+                        format!("Must be at least 2 when m is under {STRONG_MEMORY} KiB."),
+                    ));
+                }
+                slot = slot.kdf(params);
             }
             (None, true) => {
                 return Err(AuthError::validation(

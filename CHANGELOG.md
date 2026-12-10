@@ -134,6 +134,7 @@ Hybrid post-quantum TLS (`X25519MLKEM768`) for the outbound fetches of Microsoft
 - The in-memory per-IP limiters (`LoginGuard`, `RateLimiter`) no longer drop the oldest live counter when their map is full: new addresses share one overflow counter instead, so a client with many addresses cannot reset its own.
 - Vault writes check the vault's creation time as well as its epoch: a change or disable that read a vault which was then disabled and created again (back at epoch 1) no longer overwrites or deletes the new one. `VaultRepository::delete` takes the vault's `created_at`, and `VaultRepository::save` must compare `vault.created_at` (breaking for applications with their own vault repository).
 - `@rsauth/vault` `check` throws `Invalid` for a `seen` epoch that is not a whole number from 0 (for example `undefined`), which used to turn the rollback check off.
+- New `rsauth/v1` passphrase slots must meet OWASP's weakest Argon2id settings: one pass needs at least 47104 KiB (46 MiB), otherwise at least two passes (`VALIDATION_FAILED` on `kdf.t`). Slots of other schemes and stored slots keep the wider bounds and still open; the client's default (64 MiB, 10 passes) is unchanged. `KdfParams::strong` and `STRONG_MEMORY` are new.
 
 ### Upgrade Notes
 

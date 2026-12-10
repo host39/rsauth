@@ -36,7 +36,8 @@ pub enum VaultSlotKind {
 pub struct VaultKdf {
     /// Always `argon2id`.
     pub alg: String,
-    /// Memory in KiB, 19456 to 131072.
+    /// Memory in KiB, 19456 to 131072. A new `rsauth/v1` slot under 47104 KiB needs `t` of at
+    /// least 2.
     pub m: u32,
     /// Passes, 1 to 16.
     pub t: u32,

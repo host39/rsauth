@@ -35,6 +35,10 @@ pub const MIN_MEMORY: u32 = 19 * 1024;
 /// Most Argon2id memory accepted, in KiB (128 MiB), so a client (a phone) is never told to
 /// exhaust its memory.
 pub const MAX_MEMORY: u32 = 128 * 1024;
+/// Memory at which a single pass is enough for a new `rsauth/v1` slot, in KiB (46 MiB); below
+/// it a new slot needs at least two passes, OWASP's weakest Argon2id settings. Stored slots
+/// keep opening with the wider bounds.
+pub const STRONG_MEMORY: u32 = 46 * 1024;
 /// Most Argon2id passes accepted.
 pub const MAX_PASSES: u32 = 16;
 /// Most Argon2id lanes accepted.
@@ -319,6 +323,12 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
+    /// At least OWASP's weakest Argon2id settings: two passes, or one pass with
+    /// [`STRONG_MEMORY`]. New `rsauth/v1` slots must be strong.
+    pub fn strong(&self) -> bool {
+        self.passes >= 2 || self.memory >= STRONG_MEMORY
+    }
+
     /// Checks every parameter; `field` prefixes the name of the failing one (`field.m`).
     pub fn parse(
         alg: &str,
