@@ -186,7 +186,7 @@ export function change(
   keys: Keys,
   header: Header,
   edit: Edit,
-  seen: number | null,
+  seen: number | null
 ): { change: Change; header: Header } {
   return wasm.change(keys, header, edit, seen ?? undefined);
 }
@@ -197,7 +197,7 @@ export function rotate(
   current: Keys,
   header: Header,
   slots: Slot[],
-  seen: number | null,
+  seen: number | null
 ): Rotation {
   return wasm.rotate(next, current, header, slots, seen ?? undefined);
 }
