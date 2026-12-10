@@ -209,7 +209,8 @@ fn verification(required: bool) -> &'static str {
 /// The shape checks of a browser's credential JSON before its fields are decoded: `type` must
 /// be `public-key` (`Validation` on `credential.type`) and `id` must repeat `rawId`
 /// (`Validation` on `credential.id`). `rsauth::contracts` runs it in its conversions; callers
-/// that read the JSON themselves run it before [`Attestation::decode`] or [`Assertion::decode`].
+/// that read the JSON themselves run it, and [`check_prf`], before [`Attestation::decode`] or
+/// [`Assertion::decode`].
 pub fn check_credential(kind: &str, id: &str, raw_id: &str) -> AuthResult<()> {
     if kind != PUBLIC_KEY {
         return Err(AuthError::validation(
@@ -219,6 +220,23 @@ pub fn check_credential(kind: &str, id: &str, raw_id: &str) -> AuthResult<()> {
     }
     if id != raw_id {
         return Err(AuthError::validation("credential.id", "Must equal rawId."));
+    }
+    Ok(())
+}
+
+/// Refuses a credential whose JSON carries PRF results (`clientExtensionResults.prf.results`):
+/// `Validation` on `credential.clientExtensionResults.prf` when `results` is true. A PRF output
+/// is the secret of a vault security key slot (ADR-012) that clients strip before sending a
+/// credential; the server never reads it, and refusing it makes a client that leaks it fail in
+/// development instead of sending the secret through proxies and logs. `prf.enabled` alone is
+/// fine. `rsauth::contracts` runs it in its conversions; callers that read the JSON themselves
+/// pass whether `results` is present.
+pub fn check_prf(results: bool) -> AuthResult<()> {
+    if results {
+        return Err(AuthError::validation(
+            "credential.clientExtensionResults.prf",
+            "Must not carry PRF results: they are a vault secret. Strip them before sending.",
+        ));
     }
     Ok(())
 }
@@ -556,5 +574,18 @@ mod tests {
         }
         assert_eq!(verification(false), "preferred");
         assert_eq!(verification(true), "required");
+    }
+
+    #[test]
+    fn prf_results_are_refused() {
+        check_prf(false).expect("no results");
+        let error = check_prf(true).expect_err("a vault secret");
+        assert!(
+            matches!(&error, AuthError::Validation { field, .. }
+                if field == "credential.clientExtensionResults.prf"),
+            "{error:?}"
+        );
+        assert_eq!(error.status(), 400);
+        assert_eq!(error.code(), "VALIDATION_ERROR");
     }
 }

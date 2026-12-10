@@ -38,7 +38,7 @@ pub use crate::config::{
 pub use crate::entities::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
     ES256, Expectation, KeyDescriptor, MAX_PASSKEYS, NewCredential, PUBLIC_KEY, Passkey, RS256,
-    Rejection, Removal, RequestOptions, Verified, check_credential,
+    Rejection, Removal, RequestOptions, Verified, check_credential, check_prf,
 };
 pub use crate::entities::{
     Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,

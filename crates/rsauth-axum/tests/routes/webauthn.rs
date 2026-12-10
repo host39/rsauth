@@ -336,6 +336,83 @@ async fn malformed_credentials_fail_validation() {
         reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
         assert_eq!(reply.body["field"], field, "{}", reply.body);
     }
+    // A PRF output is a vault secret: a body that carries one fails, so the leak shows in
+    // development. `prf.enabled` alone is fine.
+    let leak = json!({ "prf": { "results": { "first": base64::encode(&[4; 32]) } } });
+    let mut leaked = blue.assertion(&options.body, 1);
+    leaked["clientExtensionResults"] = leak.clone();
+    let second = app
+        .send(
+            post("/auth/mfa/webauthn/finish")
+                .json(json!({ "challenge": challenge, "credential": leaked })),
+        )
+        .await;
+    let step_up = step_up_options(&app, &token).await;
+    let mut leaked = blue.assertion(&step_up.body, 1);
+    leaked["clientExtensionResults"] = leak.clone();
+    let stepped = app
+        .send(
+            post("/auth/mfa/step-up/webauthn/finish")
+                .token(&token)
+                .json(json!({ "credential": leaked.clone() })),
+        )
+        .await;
+    let fresh = app
+        .send(
+            post("/auth/mfa/step-up")
+                .token(&token)
+                .json(json!({ "credential": leaked })),
+        )
+        .await;
+    let red = SoftKey::new("red");
+    let begin = app
+        .send(
+            post("/auth/mfa/webauthn/register/begin")
+                .token(&token)
+                .json(json!({})),
+        )
+        .await;
+    let mut registration = red.registration(&begin.body);
+    registration["clientExtensionResults"]["prf"] =
+        json!({ "enabled": true, "results": { "first": base64::encode(&[4; 32]) } });
+    let registered = app
+        .send(
+            post("/auth/mfa/webauthn/register/finish")
+                .token(&token)
+                .json(json!({ "credential": registration })),
+        )
+        .await;
+    for reply in [second, stepped, fresh, registered] {
+        reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+        assert_eq!(
+            reply.body["field"], "credential.clientExtensionResults.prf",
+            "{}",
+            reply.body
+        );
+    }
+    let begin = app
+        .send(
+            post("/auth/mfa/webauthn/register/begin")
+                .token(&token)
+                .json(json!({})),
+        )
+        .await;
+    let mut enabled = red.registration(&begin.body);
+    enabled["clientExtensionResults"]["prf"] = json!({ "enabled": true });
+    let registered = app
+        .send(
+            post("/auth/mfa/webauthn/register/finish")
+                .token(&token)
+                .json(json!({ "credential": enabled })),
+        )
+        .await;
+    assert_eq!(
+        registered.status,
+        StatusCode::CREATED,
+        "{}",
+        registered.body
+    );
+
     // A fresh factor is a code or a credential, never both or neither.
     let both = json!({ "code": "123456", "credential": blue.assertion(&options.body, 1) });
     for body in [both, json!({})] {

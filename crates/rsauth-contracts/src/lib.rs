@@ -58,7 +58,7 @@ pub use crate::webauthn::{
     WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
     WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
     WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
-    WebAuthnExtensionResults, WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest,
-    WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
-    WebAuthnUser, WebAuthnVerifyRequest,
+    WebAuthnExtensionResults, WebAuthnPrfOutputs, WebAuthnRegisterBeginRequest,
+    WebAuthnRegisterRequest, WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions,
+    WebAuthnStepUpRequest, WebAuthnUser, WebAuthnVerifyRequest,
 };

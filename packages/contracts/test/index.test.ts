@@ -369,6 +369,10 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
   for (const rpId of ["intranet", "Example.com", "192.0.2.1", "https://example.com", ""]) {
     assert.equal(vaultSlotRequestSchema.safeParse({ ...key, rpId }).success, false, rpId);
   }
+  // Only security key slots have one, as on the server.
+  const bound = vaultSlotRequestSchema.safeParse({ ...slot, rpId: "vault.example.com" });
+  assert.equal(bound.success, false);
+  assert.deepEqual(bound.error?.issues[0]?.path, ["rpId"]);
   const change = { epoch: 1, proof: "AAAA", seal: "BBBB", remove: [slot.id] };
   assert.equal(changeVaultRequestSchema.safeParse(change).success, true);
   assert.equal(changeVaultRequestSchema.safeParse({ ...change, passphrase: "x" }).success, false);
@@ -533,6 +537,33 @@ test("security key routes and requests follow WebAuthn Level 3 JSON", () => {
   });
   assert.equal(registration.label, "Desk key");
   assert.equal(registration.credential.clientExtensionResults?.credProps?.rk, true);
+  // PRF results are a vault secret and fail, as on the server; `prf.enabled` alone is fine.
+  const enabled = webauthnRegisterRequestSchema.parse({
+    credential: {
+      ...registration.credential,
+      clientExtensionResults: { credProps: { rk: true }, prf: { enabled: true } },
+    },
+  });
+  assert.equal(enabled.credential.clientExtensionResults?.prf?.enabled, true);
+  const leak = { prf: { results: { first: "c2VjcmV0" } } };
+  assert.equal(
+    webauthnRegisterRequestSchema.safeParse({
+      credential: { ...registration.credential, clientExtensionResults: leak },
+    }).success,
+    false
+  );
+  assert.equal(
+    webauthnVerifyRequestSchema.safeParse({
+      challenge: "c",
+      credential: { ...assertion, clientExtensionResults: leak },
+    }).success,
+    false
+  );
+  assert.equal(
+    mfaCodeRequestSchema.safeParse({ credential: { ...assertion, clientExtensionResults: leak } })
+      .success,
+    false
+  );
   assert.equal(issue(passkeyRenameRequestSchema.safeParse({ label: " " })), "Enter a name.");
 });
 
