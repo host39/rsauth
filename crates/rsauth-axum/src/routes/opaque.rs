@@ -1,6 +1,7 @@
 //! `/auth/opaque/*` routes of OPAQUE password authentication (ADR-011). Mounted only while
 //! password sign-in is enabled and `AUTH_PASSWORD_PROTOCOL` includes OPAQUE; the upgrade routes
-//! only while it is `both`.
+//! only while it is `both`. No route takes a password: only OPAQUE messages, tokens, and (to
+//! move a classic account) the classic password the server already knows.
 
 use axum::Json;
 use axum::extract::State;
@@ -8,7 +9,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use rsauth_contracts::opaque::decode;
 use rsauth_contracts::{
-    DetailsResponse, ErrorResponse, MfaChallengeResponse, OpaqueLoginFinishRequest,
+    DetailsResponse, ErrorResponse, MfaChallengeResponse, OpaqueEnrollFinishRequest,
+    OpaqueEnrollStartRequest, OpaqueEnrollStartResponse, OpaqueLoginFinishRequest,
     OpaqueLoginStartRequest, OpaqueLoginStartResponse, OpaquePasswordFinishRequest,
     OpaquePasswordStartRequest, OpaquePasswordStartResponse, OpaqueRegisterFinishRequest,
     OpaqueRegisterStartRequest, OpaqueRegisterStartResponse, OpaqueUpgradeFinishRequest,
@@ -163,7 +165,7 @@ pub(crate) async fn register_finish(
     request_body = OpaquePasswordStartRequest,
     responses(
         (status = 200, description = "The credential and registration responses", body = DetailsResponse<OpaquePasswordStartResponse>),
-        (status = 400, description = "A malformed request, or an account without an OPAQUE password (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
+        (status = 400, description = "A malformed request (`VALIDATION_ERROR` with `field`), or an account without a usable OPAQUE password (`VALIDATION_ERROR` on `current`; nothing counts toward the lockout)", body = ErrorResponse),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
         (status = 429, description = "Account locked (`ACCOUNT_LOCKED`) or too many failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
@@ -269,6 +271,61 @@ pub(crate) async fn upgrade_finish(
     state
         .opaque()?
         .upgrade_finish(&user, &body.registration, &record)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Starts the enrollment of an account an administrator invited or reset: checks the enrollment
+/// token (without spending it) and answers the registration response and the username.
+#[utoipa::path(
+    post,
+    path = "/auth/opaque/enroll/start",
+    operation_id = "rsauth_opaque_enroll_start",
+    tag = "rsauth.auth",
+    request_body = OpaqueEnrollStartRequest,
+    responses(
+        (status = 200, description = "The registration response and the username", body = DetailsResponse<OpaqueEnrollStartResponse>),
+        (status = 400, description = "An unknown, expired, spent, or replaced enrollment (`VALIDATION_ERROR` on `enrollment`), or a malformed request (`VALIDATION_ERROR` on `registrationRequest`)", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this client (`RATE_LIMITED`)", body = ErrorResponse,
+            headers(("Retry-After" = u64, description = "Seconds to wait"))),
+    )
+)]
+pub(crate) async fn enroll_start(
+    State(state): State<AuthState>,
+    JsonBody(body): JsonBody<OpaqueEnrollStartRequest>,
+) -> Result<Details<OpaqueEnrollStartResponse>, HttpError> {
+    let request = decode("registrationRequest", &body.registration_request)?;
+    let step = state
+        .opaque()?
+        .enroll_start(&body.enrollment, &request)
+        .await?;
+    Ok(details(OpaqueEnrollStartResponse::from(&step)))
+}
+
+/// Finishes the enrollment: spends the enrollment and stores the record. No session: the person
+/// signs in with the new password next (`POST /auth/opaque/login/start`), so a second factor
+/// still applies.
+#[utoipa::path(
+    post,
+    path = "/auth/opaque/enroll/finish",
+    operation_id = "rsauth_opaque_enroll_finish",
+    tag = "rsauth.auth",
+    request_body = OpaqueEnrollFinishRequest,
+    responses(
+        (status = 204, description = "The password is set; sign in with it"),
+        (status = 400, description = "A malformed record, an unknown, expired, or spent `registration`, or an enrollment spent or replaced meanwhile (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this client (`RATE_LIMITED`)", body = ErrorResponse,
+            headers(("Retry-After" = u64, description = "Seconds to wait"))),
+    )
+)]
+pub(crate) async fn enroll_finish(
+    State(state): State<AuthState>,
+    JsonBody(body): JsonBody<OpaqueEnrollFinishRequest>,
+) -> Result<StatusCode, HttpError> {
+    let record = decode("registrationRecord", &body.registration_record)?;
+    state
+        .opaque()?
+        .enroll_finish(&body.registration, &record)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

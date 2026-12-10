@@ -13,7 +13,7 @@ use rsauth_core::{Password, Registration};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, JsonBody};
-use crate::routes::convert::{to_outcome, to_sign_in};
+use crate::routes::convert::{to_answer, to_sign_in};
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -54,7 +54,8 @@ pub(crate) async fn register(
 
 /// Signs in with a username and password. While two-factor authentication is on, an account
 /// with a second factor (or whose role requires one) gets `202` with a challenge instead of a
-/// session.
+/// session. While the server runs both password protocols, either answer carries
+/// `passwordUpgrade: true`: the account has no OPAQUE password yet.
 #[utoipa::path(
     post,
     path = "/auth/login",
@@ -75,11 +76,11 @@ pub(crate) async fn login(
     Client(client): Client,
     JsonBody(body): JsonBody<LoginRequest>,
 ) -> Result<Response, HttpError> {
-    let outcome = state
-        .password()?
+    let password = state.password()?;
+    let outcome = password
         .sign_in(&body.username, body.password, &client)
         .await?;
-    Ok(to_outcome(outcome)?)
+    Ok(to_answer(outcome, password.upgradable().then_some(true))?)
 }
 
 /// Changes the caller's password and signs out their other sessions.

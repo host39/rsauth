@@ -5,14 +5,14 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_contracts::{
-    CreateUserRequest, DetailsResponse, ErrorResponse, ListResponse, ListUsersQuery,
-    UpdateUserRequest, UserResponse,
+    CreateUserRequest, DetailsResponse, EnrollmentResponse, ErrorResponse, InviteUserRequest,
+    ListResponse, ListUsersQuery, UpdateUserRequest, UserResponse,
 };
-use rsauth_core::{DisplayName, NewAccount, Page, Password, UserChanges, UserId};
+use rsauth_core::{DisplayName, Invitee, NewAccount, Page, Password, UserChanges, UserId};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, IdPath, JsonBody, QueryParams};
-use crate::routes::convert::{to_role, to_user};
+use crate::routes::convert::{to_enrollment, to_role, to_user};
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -52,7 +52,9 @@ pub(crate) async fn list(
     }))
 }
 
-/// Creates an account with a temporary password and any role.
+/// Creates an account with a temporary password and any role. While the server runs OPAQUE
+/// only, the server must not see a password: `403 PROTOCOL_DISABLED` (use
+/// `POST /admin/users/invite`).
 #[utoipa::path(
     post,
     path = "/admin/users",
@@ -64,7 +66,7 @@ pub(crate) async fn list(
         (status = 201, description = "The new account", body = DetailsResponse<UserResponse>),
         (status = 400, description = "Invalid input (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`), or the server runs OPAQUE only (`PROTOCOL_DISABLED`)", body = ErrorResponse),
         (status = 409, description = "Username taken (`USERNAME_TAKEN`)", body = ErrorResponse),
     )
 )]
@@ -81,6 +83,61 @@ pub(crate) async fn create(
     )?;
     let created = state.admin().create(&user, account).await?;
     Ok((StatusCode::CREATED, details(to_user(&created))))
+}
+
+/// Creates an account without a password while the server runs OPAQUE, and answers its
+/// enrollment: a single-use token with which the person sets an OPAQUE password
+/// (`POST /auth/opaque/enroll/start` and `/finish`). The server never sees the password.
+#[utoipa::path(
+    post,
+    path = "/admin/users/invite",
+    operation_id = "rsauth_invite_user",
+    tag = "rsauth.admin",
+    security(("bearerAuth" = [])),
+    request_body = InviteUserRequest,
+    responses(
+        (status = 201, description = "The new account and its enrollment", body = DetailsResponse<EnrollmentResponse>),
+        (status = 400, description = "Invalid input (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the administrator has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 409, description = "Username taken (`USERNAME_TAKEN`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn invite(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<InviteUserRequest>,
+) -> Result<(StatusCode, Details<EnrollmentResponse>), HttpError> {
+    let invitee = Invitee::new(&body.username, &body.display_name, to_role(body.role)?)?;
+    let enrollment = state.admin().invite(&user, invitee).await?;
+    Ok((StatusCode::CREATED, details(to_enrollment(&enrollment))))
+}
+
+/// Resets the account's password to a new enrollment while the server runs OPAQUE: deletes its
+/// OPAQUE record, classic password, and earlier enrollment, clears a lockout, signs the account
+/// out everywhere, and answers the enrollment with which the person sets a new password.
+#[utoipa::path(
+    post,
+    path = "/admin/users/{id}/enroll",
+    operation_id = "rsauth_enroll_user",
+    tag = "rsauth.admin",
+    security(("bearerAuth" = [])),
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 200, description = "The account and its new enrollment", body = DetailsResponse<EnrollmentResponse>),
+        (status = 400, description = "Malformed id (`VALIDATION_ERROR`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the administrator has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 404, description = "No such account (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn enroll(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    IdPath(id): IdPath,
+) -> Result<Details<EnrollmentResponse>, HttpError> {
+    let enrollment = state.admin().enroll(&user, UserId::from(id)).await?;
+    Ok(details(to_enrollment(&enrollment)))
 }
 
 /// One account.
@@ -109,7 +166,8 @@ pub(crate) async fn get(
 }
 
 /// Changes display name, role, disabled state, or password. Any change signs the account out
-/// everywhere, and a new password also clears a lockout.
+/// everywhere, and a new password also clears a lockout. While the server runs OPAQUE only, a
+/// new password is refused (`PROTOCOL_DISABLED`; use `POST /admin/users/{id}/enroll`).
 #[utoipa::path(
     patch,
     path = "/admin/users/{id}",
@@ -122,7 +180,7 @@ pub(crate) async fn get(
         (status = 200, description = "The updated account", body = DetailsResponse<UserResponse>),
         (status = 400, description = "Invalid input (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
-        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`), or a new password while the server runs OPAQUE only (`PROTOCOL_DISABLED`)", body = ErrorResponse),
         (status = 404, description = "No such account (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
         (status = 422, description = "Would leave no enabled administrator (`LAST_ADMINISTRATOR`)", body = ErrorResponse),
     )

@@ -24,7 +24,9 @@ import type { EmailSetupRequest } from "#generated/EmailSetupRequest";
 import type { EmailStartRequest } from "#generated/EmailStartRequest";
 import type { EmailStartResponse } from "#generated/EmailStartResponse";
 import type { EmailVerifyRequest } from "#generated/EmailVerifyRequest";
+import type { EnrollmentResponse } from "#generated/EnrollmentResponse";
 import type { ErrorResponse } from "#generated/ErrorResponse";
+import type { InviteUserRequest } from "#generated/InviteUserRequest";
 import type { ListUsersQuery } from "#generated/ListUsersQuery";
 import type { LoginRequest } from "#generated/LoginRequest";
 import type { MfaChallengeResponse } from "#generated/MfaChallengeResponse";
@@ -37,6 +39,9 @@ import type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 import type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 import type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 import type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+import type { OpaqueEnrollFinishRequest } from "#generated/OpaqueEnrollFinishRequest";
+import type { OpaqueEnrollStartRequest } from "#generated/OpaqueEnrollStartRequest";
+import type { OpaqueEnrollStartResponse } from "#generated/OpaqueEnrollStartResponse";
 import type { OpaqueLoginFinishRequest } from "#generated/OpaqueLoginFinishRequest";
 import type { OpaqueLoginStartRequest } from "#generated/OpaqueLoginStartRequest";
 import type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartResponse";
@@ -92,7 +97,9 @@ export type { EmailSetupRequest } from "#generated/EmailSetupRequest";
 export type { EmailStartRequest } from "#generated/EmailStartRequest";
 export type { EmailStartResponse } from "#generated/EmailStartResponse";
 export type { EmailVerifyRequest } from "#generated/EmailVerifyRequest";
+export type { EnrollmentResponse } from "#generated/EnrollmentResponse";
 export type { ErrorResponse } from "#generated/ErrorResponse";
+export type { InviteUserRequest } from "#generated/InviteUserRequest";
 export type { ListResponse } from "#generated/ListResponse";
 export type { ListUsersQuery } from "#generated/ListUsersQuery";
 export type { LoginRequest } from "#generated/LoginRequest";
@@ -106,6 +113,9 @@ export type { MicrosoftSetupRequest } from "#generated/MicrosoftSetupRequest";
 export type { OidcProviderResponse } from "#generated/OidcProviderResponse";
 export type { OidcSessionRequest } from "#generated/OidcSessionRequest";
 export type { OidcSetupRequest } from "#generated/OidcSetupRequest";
+export type { OpaqueEnrollFinishRequest } from "#generated/OpaqueEnrollFinishRequest";
+export type { OpaqueEnrollStartRequest } from "#generated/OpaqueEnrollStartRequest";
+export type { OpaqueEnrollStartResponse } from "#generated/OpaqueEnrollStartResponse";
 export type { OpaqueLoginFinishRequest } from "#generated/OpaqueLoginFinishRequest";
 export type { OpaqueLoginStartRequest } from "#generated/OpaqueLoginStartRequest";
 export type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartResponse";
@@ -168,9 +178,9 @@ export const REQUEST_ID_HEADER = "X-Request-Id";
  * routes of the server's enabled sign-in methods exist (see `SetupStatusResponse.methods`), the
  * `mfa*`, `totp*`, and `recoveryCodes` routes only while the server turns on two-factor
  * authentication, the `webauthn*` routes only while it also turns on security keys
- * (`MfaSummaryResponse.factors` may then list `webauthn`), and the `opaque*` routes only while
- * its `SetupStatusResponse.passwordProtocol` is `opaque` or `both` (the `opaqueUpgrade*` routes
- * only while it is `both`).
+ * (`MfaSummaryResponse.factors` may then list `webauthn`), and the `opaque*`, `inviteUser`, and
+ * `enrollUser` routes only while its `SetupStatusResponse.passwordProtocol` is `opaque` or `both`
+ * (the `opaqueUpgrade*` routes only while it is `both`).
  */
 export const authRoutes = {
   setup: "/auth/setup",
@@ -186,6 +196,8 @@ export const authRoutes = {
   user: (id: string) => `/admin/users/${encodeURIComponent(id)}`,
   unlockUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/unlock`,
   approveUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/approve`,
+  inviteUser: "/admin/users/invite",
+  enrollUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/enroll`,
   microsoftSetup: "/auth/microsoft/setup",
   oidcSession: "/auth/oidc/session",
   oidcSetup: "/auth/oidc/setup",
@@ -221,6 +233,8 @@ export const authRoutes = {
   opaquePasswordFinish: "/auth/opaque/password/finish",
   opaqueUpgradeStart: "/auth/opaque/upgrade/start",
   opaqueUpgradeFinish: "/auth/opaque/upgrade/finish",
+  opaqueEnrollStart: "/auth/opaque/enroll/start",
+  opaqueEnrollFinish: "/auth/opaque/enroll/finish",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -531,6 +545,11 @@ export const signInResponseSchema = z.object({
   token: z.string(),
   expiresAt: timestamp,
   user: userResponseSchema,
+  /**
+   * `true` on a classic sign-in while the server runs both password protocols: the account has
+   * no OPAQUE password yet. Remember the account as classic and offer the move.
+   */
+  passwordUpgrade: z.boolean().optional(),
 }) satisfies z.ZodType<SignInResponse>;
 
 /** Which second step a sign-in needs. */
@@ -549,6 +568,8 @@ export const mfaChallengeResponseSchema = z.object({
   challenge: z.string(),
   factors: responseFactors,
   expiresAt: timestamp,
+  /** As in `signInResponseSchema`. */
+  passwordUpgrade: z.boolean().optional(),
 }) satisfies z.ZodType<MfaChallengeResponse>;
 
 /**
@@ -661,6 +682,36 @@ export const opaqueUpgradeFinishRequestSchema = z.object({
   registration: opaqueToken,
   registrationRecord: opaqueMessage,
 }) satisfies z.ZodType<OpaqueUpgradeFinishRequest>;
+
+/**
+ * `POST /auth/opaque/enroll/start`: the enrollment an administrator handed out (for example from
+ * the fragment of the link) and `registrationRequest` of `client.startRegistration`.
+ */
+export const opaqueEnrollStartRequestSchema = z.object({
+  enrollment: opaqueToken,
+  registrationRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaqueEnrollStartRequest>;
+
+/**
+ * The answer to an enrollment start: pass `registrationResponse` to `client.finishRegistration`;
+ * `username` is the account's, to show and to sign in with afterwards.
+ */
+export const opaqueEnrollStartResponseSchema = z.object({
+  registration: z.string(),
+  registrationResponse: z.string(),
+  username: z.string(),
+  expiresAt: timestamp,
+}) satisfies z.ZodType<OpaqueEnrollStartResponse>;
+
+/**
+ * `POST /auth/opaque/enroll/finish`: `registrationRecord` of `client.finishRegistration`. No
+ * session follows: sign in with the new password. Check the password with `newPassword`-style
+ * rules before starting, since the server never sees it.
+ */
+export const opaqueEnrollFinishRequestSchema = z.object({
+  registration: opaqueToken,
+  registrationRecord: opaqueMessage,
+}) satisfies z.ZodType<OpaqueEnrollFinishRequest>;
 
 /** The only WebAuthn credential type. */
 const publicKey = z.literal("public-key");
@@ -907,6 +958,24 @@ export const createUserRequestSchema = z.object({
   role: userRoleSchema,
 }) satisfies z.ZodType<CreateUserRequest>;
 
+/** `POST /admin/users/invite`, while the server runs OPAQUE: an account without a password. */
+export const inviteUserRequestSchema = z.object({
+  username,
+  displayName,
+  role: userRoleSchema,
+}) satisfies z.ZodType<InviteUserRequest>;
+
+/**
+ * The answer to `POST /admin/users/invite` and `POST /admin/users/{id}/enroll`. Give
+ * `enrollment` to the person only, for example as the fragment of a link to the application's
+ * enrollment page; it is single use and expires at `expiresAt`.
+ */
+export const enrollmentResponseSchema = z.object({
+  user: userResponseSchema,
+  enrollment: z.string(),
+  expiresAt: timestamp,
+}) satisfies z.ZodType<EnrollmentResponse>;
+
 export const updateUserRequestSchema = z.object({
   displayName: displayName.optional(),
   role: userRoleSchema.optional(),
@@ -1062,3 +1131,7 @@ export const opaqueRegisterStartBodySchema = detailsResponseSchema(
 export const opaquePasswordStartBodySchema = detailsResponseSchema(
   opaquePasswordStartResponseSchema
 );
+/** `POST /auth/opaque/enroll/start` */
+export const opaqueEnrollStartBodySchema = detailsResponseSchema(opaqueEnrollStartResponseSchema);
+/** `POST /admin/users/invite` (`201`) and `POST /admin/users/{id}/enroll` */
+export const enrollmentBodySchema = detailsResponseSchema(enrollmentResponseSchema);

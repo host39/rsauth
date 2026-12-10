@@ -239,6 +239,13 @@ pub struct SignInResponse {
     /// up to the absolute session lifetime.
     pub expires_at: DateTime<Utc>,
     pub user: UserResponse,
+    /// `true` on a classic sign-in (`POST /auth/login`) while the server runs both password
+    /// protocols (`AUTH_PASSWORD_PROTOCOL=both`): the account has no OPAQUE password yet, so the
+    /// client may offer the move (`POST /auth/opaque/upgrade/start`) and should remember that
+    /// this account still uses the classic protocol. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub password_upgrade: Option<bool>,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -248,6 +255,7 @@ impl fmt::Debug for SignInResponse {
             .field("token", &REDACTED)
             .field("expires_at", &self.expires_at)
             .field("user", &self.user)
+            .field("password_upgrade", &self.password_upgrade)
             .finish()
     }
 }
@@ -367,6 +375,7 @@ mod tests {
                 updated_at: at,
                 mfa: None,
             },
+            password_upgrade: None,
         };
         let setup = MicrosoftSetupRequest {
             setup_token: "secret-setup-token".to_owned(),

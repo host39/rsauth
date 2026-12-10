@@ -577,8 +577,8 @@ async fn serves_security_keys_on_postgres(pool: PgPool) {
 }
 
 /// OPAQUE over HTTP on Postgres with the real protocol: the facade's Rust client registers,
-/// signs in, fails with a wrong password, and changes the password through the routes, as a
-/// browser with `@serenity-kit/opaque` would.
+/// signs in, fails with a wrong password, changes the password, and enrolls an invited and then
+/// reset account through the routes, as a browser with `@serenity-kit/opaque` would.
 #[cfg(feature = "opaque")]
 #[sqlx::test(migrations = false)]
 #[ignore = "requires Postgres: run make test-db"]
@@ -714,6 +714,95 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(login(PASSWORD).await.is_none());
     assert!(login(new).await.is_some());
+
+    // An administrator invites an account, and the person enrolls with the real client.
+    let (status, body) = send(
+        &router,
+        "POST",
+        "/api/admin/users/invite",
+        Some(&token),
+        Some(json!({ "username": "bob", "displayName": "Bob", "role": "user" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let enrollment = body["data"]["enrollment"].clone();
+    let bob_id = body["data"]["user"]["id"].as_str().expect("id").to_owned();
+    let enroll = |enrollment: Value, password: &'static str| {
+        let router = router.clone();
+        async move {
+            let (client, request) = Registration::start(password).expect("starts");
+            let (status, body) = send(
+                &router,
+                "POST",
+                "/api/auth/opaque/enroll/start",
+                None,
+                Some(json!({ "enrollment": enrollment, "registrationRequest": encode(&request) })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"]["username"], "bob");
+            let response = decode(
+                body["data"]["registrationResponse"]
+                    .as_str()
+                    .expect("response"),
+            )
+            .expect("base64url");
+            let registered = client.finish(password, &response).expect("finishes");
+            send(
+                &router,
+                "POST",
+                "/api/auth/opaque/enroll/finish",
+                None,
+                Some(json!({
+                    "registration": body["data"]["registration"],
+                    "registrationRecord": encode(&registered.upload),
+                })),
+            )
+            .await
+        }
+    };
+    let (status, body) = enroll(enrollment.clone(), PASSWORD).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let bob_login = |password: &'static str| {
+        let router = router.clone();
+        async move {
+            let (client, request) = Login::start(password).expect("starts");
+            let (_, body) = send(
+                &router,
+                "POST",
+                "/api/auth/opaque/login/start",
+                None,
+                Some(json!({ "username": "bob", "credentialRequest": encode(&request) })),
+            )
+            .await;
+            let response = decode(
+                body["data"]["credentialResponse"]
+                    .as_str()
+                    .expect("response"),
+            )
+            .expect("base64url");
+            client.finish(password, &response).is_ok()
+        }
+    };
+    assert!(
+        bob_login(PASSWORD).await,
+        "the enrolled password opens the record"
+    );
+    // A reset hands out a new enrollment and the old password stops working.
+    let (status, body) = send(
+        &router,
+        "POST",
+        &format!("/api/admin/users/{bob_id}/enroll"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!bob_login(PASSWORD).await);
+    let (status, body) = enroll(body["data"]["enrollment"].clone(), new).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(bob_login(new).await);
+
     // The classic sign-in refuses while only OPAQUE runs.
     let (status, body) = send(
         &router,

@@ -1,5 +1,6 @@
 //! DTOs for the `/auth/opaque/*` routes of OPAQUE password authentication (ADR-011):
-//! registration, sign-in, password changes, and the move of a classic account. Each operation is
+//! registration, sign-in, password changes, the move of a classic account, and the enrollment
+//! of an account an administrator invited or reset. Each operation is
 //! two round trips: a `start` that answers with a token and the server's message, and a
 //! `finish` that sends the token back with the client's next message.
 //!
@@ -398,6 +399,98 @@ impl fmt::Debug for OpaqueUpgradeFinishRequest {
     }
 }
 
+/// `POST /auth/opaque/enroll/start`: the enrollment token an administrator handed out and the
+/// client's registration request (`client.startRegistration`: `registrationRequest`). The token
+/// is checked, not spent, so a client may start again until a finish succeeds.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueEnrollStartRequest)]
+pub struct OpaqueEnrollStartRequest {
+    /// From `POST /admin/users/invite` or `POST /admin/users/{id}/enroll`.
+    pub enrollment: String,
+    /// base64url.
+    pub registration_request: String,
+}
+
+impl fmt::Debug for OpaqueEnrollStartRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueEnrollStartRequest")
+            .field("enrollment", &REDACTED)
+            .field("registration_request", &REDACTED)
+            .finish()
+    }
+}
+
+/// The answer to `POST /auth/opaque/enroll/start`: as for a registration, plus the account's
+/// username, so the client can show whose password it sets and sign in with it afterwards.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueEnrollStartResponse)]
+pub struct OpaqueEnrollStartResponse {
+    /// Send back with `POST /auth/opaque/enroll/finish`. Used once.
+    pub registration: String,
+    /// The server's registration response (`registrationResponse` for
+    /// `client.finishRegistration`), base64url.
+    pub registration_response: String,
+    pub username: String,
+    /// When `registration` stops working (about a minute, never after the enrollment).
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<&OpaqueStep> for OpaqueEnrollStartResponse {
+    fn from(step: &OpaqueStep) -> Self {
+        Self {
+            registration: step.token.expose().to_owned(),
+            registration_response: base64::encode(&step.response),
+            username: step
+                .username
+                .as_ref()
+                .map(|username| username.as_str().to_owned())
+                .unwrap_or_default(),
+            expires_at: step.expires_at,
+        }
+    }
+}
+
+impl fmt::Debug for OpaqueEnrollStartResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueEnrollStartResponse")
+            .field("registration", &REDACTED)
+            .field("registration_response", &REDACTED)
+            .field("username", &self.username)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// `POST /auth/opaque/enroll/finish`: the token of the start and the client's registration
+/// record (`registrationRecord` of `client.finishRegistration`). Spends the enrollment; the
+/// person then signs in with the new password. The client checks the password against the
+/// policy (12 to 256 bytes): the server never sees it.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueEnrollFinishRequest)]
+pub struct OpaqueEnrollFinishRequest {
+    pub registration: String,
+    /// base64url.
+    pub registration_record: String,
+}
+
+impl fmt::Debug for OpaqueEnrollFinishRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueEnrollFinishRequest")
+            .field("registration", &REDACTED)
+            .field("registration_record", &REDACTED)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +544,20 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&upgrade).expect("serializes"),
             serde_json::json!({ "current": "secret-password", "registrationRequest": "AQID" })
+        );
+        let enroll: OpaqueEnrollStartRequest = serde_json::from_value(serde_json::json!({
+            "enrollment": "secret-enrollment",
+            "registrationRequest": "c2VjcmV0LXJlcXVlc3Q",
+        }))
+        .expect("reads");
+        let finish = OpaqueEnrollFinishRequest {
+            registration: "secret-token".to_owned(),
+            registration_record: "c2VjcmV0LXJlY29yZA".to_owned(),
+        };
+        let debug = format!("{enroll:?} {finish:?}");
+        assert!(
+            !debug.contains("secret") && !debug.contains("c2VjcmV0"),
+            "{debug}"
         );
     }
 }

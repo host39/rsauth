@@ -22,7 +22,9 @@ pub mod user;
 pub mod vault;
 pub mod webauthn;
 
-pub use crate::admin::{CreateUserRequest, ListUsersQuery, UpdateUserRequest};
+pub use crate::admin::{
+    CreateUserRequest, EnrollmentResponse, InviteUserRequest, ListUsersQuery, UpdateUserRequest,
+};
 pub use crate::auth::{
     ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
     OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
@@ -40,6 +42,7 @@ pub use crate::mfa::{
     TotpSetupResponse,
 };
 pub use crate::opaque::{
+    OpaqueEnrollFinishRequest, OpaqueEnrollStartRequest, OpaqueEnrollStartResponse,
     OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
     OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
     OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,

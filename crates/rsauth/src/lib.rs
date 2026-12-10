@@ -132,6 +132,13 @@ pub use rsauth_core::{
 pub mod base64url {
     pub use rsauth_core::values::base64::{decode, encode};
 }
+/// OPAQUE password authentication (ADR-011): [`OpaqueService`] at `auth.opaque()` while
+/// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, the protocol setting, what the round trips
+/// return, and the enrollments administrators hand out ([`AdminService::invite`],
+/// [`AdminService::enroll`]).
+pub use rsauth_core::{
+    Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueStep, PasswordProtocol,
+};
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{
@@ -143,10 +150,6 @@ pub use rsauth_core::{
     KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange, VaultService,
     VaultStatus,
 };
-/// OPAQUE password authentication (ADR-011): [`OpaqueService`] at `auth.opaque()` while
-/// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, the protocol setting, and what the round
-/// trips return.
-pub use rsauth_core::{OpaqueChange, OpaqueService, OpaqueStep, PasswordProtocol};
 
 #[cfg(feature = "axum")]
 pub use rsauth_axum::{
@@ -167,10 +170,10 @@ pub mod contracts {
     pub use rsauth_contracts::{
         ChangePasswordRequest, CreateUserRequest, DetailsResponse, EmailConfirmRequest,
         EmailSetupRequest, EmailStartRequest, EmailStartResponse, EmailVerifyRequest,
-        ErrorResponse, ListResponse, ListUsersQuery, LoginRequest, MicrosoftSetupRequest,
-        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, RegisterRequest,
-        SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
-        UpdateUserRequest, UserResponse, UserRole,
+        EnrollmentResponse, ErrorResponse, InviteUserRequest, ListResponse, ListUsersQuery,
+        LoginRequest, MicrosoftSetupRequest, OidcProviderResponse, OidcSessionRequest,
+        OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse, SignInMethod,
+        SignInResponse, UpdateProfileRequest, UpdateUserRequest, UserResponse, UserRole,
     };
     pub use rsauth_contracts::{
         ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
@@ -182,6 +185,7 @@ pub mod contracts {
         TotpSetupResponse,
     };
     pub use rsauth_contracts::{
+        OpaqueEnrollFinishRequest, OpaqueEnrollStartRequest, OpaqueEnrollStartResponse,
         OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
         OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
         OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
@@ -225,7 +229,8 @@ pub mod ports {
         Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,
     };
     pub use rsauth_core::{
-        NewRecord, OpaquePurpose, OpaqueRecord, OpaqueRepository, OpaqueServer, OpaqueState,
+        NewRecord, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueRepository, OpaqueServer,
+        OpaqueState,
     };
     #[cfg(feature = "crypto")]
     pub use rsauth_crypto::{Argon2Hasher, HmacHasher, MfaCipher, RandomTokens, ShaDigest};

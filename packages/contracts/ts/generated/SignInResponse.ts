@@ -13,4 +13,11 @@ token: string,
  * When the session ends unless it is used; each use (at most hourly) moves this forward,
  * up to the absolute session lifetime.
  */
-expiresAt: string, user: UserResponse, };
+expiresAt: string, user: UserResponse, 
+/**
+ * `true` on a classic sign-in (`POST /auth/login`) while the server runs both password
+ * protocols (`AUTH_PASSWORD_PROTOCOL=both`): the account has no OPAQUE password yet, so the
+ * client may offer the move (`POST /auth/opaque/upgrade/start`) and should remember that
+ * this account still uses the classic protocol. Absent otherwise.
+ */
+passwordUpgrade?: boolean, };

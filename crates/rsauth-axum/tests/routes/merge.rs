@@ -1,22 +1,18 @@
 //! The auth router merged into an application router with its own state, the guard on the
 //! application's routes, and the merged OpenAPI document.
 
-use std::io;
-use std::sync::{Arc, Mutex};
-
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_axum::{AuthUser, OptionalAuthUser, request_scope, router};
 use rsauth_core::{AuthError, Role};
 use serde_json::json;
-use tracing_subscriber::fmt::MakeWriter;
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Document;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::support::{App, PASSWORD, get, post, send};
+use crate::support::{App, Capture, PASSWORD, get, post, send};
 
 /// An application state the auth router knows nothing about.
 #[derive(Clone)]
@@ -356,38 +352,6 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         operation_tags,
         [rsauth_axum::ADMIN_TAG, rsauth_axum::AUTH_TAG].into()
     );
-}
-
-/// Log output captured by a test subscriber.
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl Capture {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().expect("capture lock").clone()).expect("utf-8 logs")
-    }
-}
-
-impl io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .expect("capture lock")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
 }
 
 #[test]

@@ -55,11 +55,13 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
 ///   `POST /auth/password`, and for administrators `POST /admin/users` (temporary password) and
 ///   `POST /admin/users/{id}/unlock`. While `AUTH_PASSWORD_PROTOCOL` is `opaque`, the classic
-///   ones answer `403` (`PROTOCOL_DISABLED`).
+///   ones (and a new password in `PATCH /admin/users/{id}`) answer `403` (`PROTOCOL_DISABLED`).
 /// - OPAQUE, while `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`: `POST /auth/opaque/login/start`,
-///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`, and
-///   `POST /auth/opaque/register/finish` (public, rate limited), `POST /auth/opaque/password/start`
-///   and `POST /auth/opaque/password/finish` (signed in), and while it is `both`,
+///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`,
+///   `POST /auth/opaque/register/finish`, `POST /auth/opaque/enroll/start`, and
+///   `POST /auth/opaque/enroll/finish` (public, rate limited), `POST /auth/opaque/password/start`
+///   and `POST /auth/opaque/password/finish` (signed in), for administrators
+///   `POST /admin/users/invite` and `POST /admin/users/{id}/enroll`, and while it is `both`,
 ///   `POST /auth/opaque/upgrade/start` and `POST /auth/opaque/upgrade/finish` (signed in).
 /// - Password, OpenID Connect, or email sign-in (the methods that issue sessions): `POST /auth/logout`
 ///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
@@ -109,6 +111,11 @@ where
         admin = admin
             .routes(routes!(admin::create))
             .routes(routes!(admin::unlock));
+        if state.auth().opaque().is_some() {
+            admin = admin
+                .routes(routes!(admin::invite))
+                .routes(routes!(admin::enroll));
+        }
         signed_in = signed_in.routes(routes!(password::change_password));
     }
     if sessions {
@@ -194,7 +201,9 @@ fn opaque_routes(
         .routes(routes!(opaque::login_start))
         .routes(routes!(opaque::login_finish))
         .routes(routes!(opaque::register_start))
-        .routes(routes!(opaque::register_finish));
+        .routes(routes!(opaque::register_finish))
+        .routes(routes!(opaque::enroll_start))
+        .routes(routes!(opaque::enroll_finish));
     let mut signed_in = OpenApiRouter::default()
         .routes(routes!(opaque::password_start))
         .routes(routes!(opaque::password_finish));

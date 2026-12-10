@@ -12,7 +12,9 @@
 //!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
 //!   and still accepts a change, that the account `seed` gave an authenticator app still
 //!   takes the second step (with a recovery code), and that the account `seed` moved to OPAQUE
-//!   still signs in with it (and not with its old classic password).
+//!   still signs in with it (and not with its old classic password). It checks under the
+//!   default `classic` password protocol first (what every release before OPAQUE ran), then
+//!   under `both`.
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -176,8 +178,9 @@ impl IdentityVerifier for SampleVerifier {
 }
 
 /// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`],
-/// security keys through `FakeKeys`, and both password protocols.
-async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
+/// security keys through `FakeKeys`, and the password protocol `protocol` (`both` for `seed`
+/// and the full check, `classic` for the check as an application that never turned OPAQUE on).
+async fn facade(pool: &PgPool, env: &[(&str, &str)], protocol: &str) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
     env.insert("AUTH_VAULT", "true");
@@ -188,7 +191,7 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     env.insert("AUTH_WEBAUTHN_ORIGINS", RP_ORIGIN);
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
-    env.insert("AUTH_PASSWORD_PROTOCOL", "both");
+    env.insert("AUTH_PASSWORD_PROTOCOL", protocol);
     env.insert("AUTH_OPAQUE_SETUP", OPAQUE_SETUP);
     Ok(RsAuth::builder()
         .pool(pool.clone())
@@ -266,7 +269,7 @@ async fn seed(url: &str, manifest: &Path) -> Result {
         // Long enough that the locks still hold when `check` runs.
         ("AUTH_LOCKOUT_MINUTES", "720"),
     ];
-    let auth = facade(&pool, &env).await?;
+    let auth = facade(&pool, &env, "both").await?;
     let service = auth.service();
     let password_service = passwords(&auth)?;
     let client = client();
@@ -692,7 +695,8 @@ fn entries(manifest: &Value, key: &str) -> Vec<Value> {
     manifest[key].as_array().cloned().unwrap_or_default()
 }
 
-async fn check(url: &str, manifest: &Path) -> Result {
+/// Reads the manifest, checks its format, and migrates the database to the current schema.
+async fn open(url: &str, manifest: &Path) -> Result<(PgPool, Value)> {
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(manifest)?)?;
     let format = manifest["format"].as_u64();
     if !format.is_some_and(|format| (1..=FORMAT).contains(&format)) {
@@ -702,10 +706,16 @@ async fn check(url: &str, manifest: &Path) -> Result {
     rsauth::migrate(&pool).await?;
     let status = rsauth::schema_status(&pool).await?;
     assert!(status.is_current(), "auth schema after migrate: {status:?}");
-    let auth = facade(&pool, &[]).await?;
+    Ok((pool, manifest))
+}
+
+async fn check(url: &str, manifest: &Path) -> Result {
+    let (pool, manifest) = open(url, manifest).await?;
+    let client = client();
+    check_classic(&pool, &manifest, &client).await?;
+    let auth = facade(&pool, &[], "both").await?;
     let service = auth.service();
     let password_service = passwords(&auth)?;
-    let client = client();
 
     check_sessions(service, &manifest).await?;
     let admin = check_accounts(service, password_service, &manifest, &client).await?;
@@ -726,6 +736,31 @@ async fn check(url: &str, manifest: &Path) -> Result {
         version = rsauth::VERSION,
         "upgrade.check.done"
     );
+    Ok(())
+}
+
+/// The upgraded database under the default `classic` protocol, as an application that never
+/// turned OPAQUE on (every release before OPAQUE seeded under it): sessions verify, accounts sign
+/// in with their classic passwords in their states, locked usernames stay locked, no account is
+/// lost, and an account moved to OPAQUE has no classic password to fall back to. Only checks that
+/// change nothing the full check under `both` reads afterwards.
+async fn check_classic(pool: &PgPool, manifest: &Value, client: &ClientInfo) -> Result {
+    let auth = facade(pool, &[], "classic").await?;
+    if auth.opaque().is_some() {
+        return Err("upgrade.check.failed OPAQUE runs under the classic protocol".into());
+    }
+    let password_service = passwords(&auth)?;
+    check_sessions(auth.service(), manifest).await?;
+    let admin = check_accounts(auth.service(), password_service, manifest, client).await?;
+    check_unknown(password_service, manifest, client).await?;
+    check_total(&auth, &admin, manifest).await?;
+    for entry in entries(manifest, "opaque") {
+        let username = text(&entry, "username")?;
+        let classic = password_service
+            .login(username, text(&entry, "password")?.to_owned(), client)
+            .await;
+        expect_code(&classic, "INVALID_CREDENTIALS", username)?;
+    }
     Ok(())
 }
 
@@ -938,11 +973,8 @@ async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
-/// The account with a security key (format 5 and later) still needs its second step, the
-/// options allow its key, an assertion with a higher signature counter finishes the sign-in with
-/// an `aal2` session, and the key and its recovery codes are listed.
-/// The account moved to OPAQUE signs in with it, with the export key it had, and no longer with
-/// its classic password.
+/// The account moved to OPAQUE (format 6 and later) signs in with it, with the export key it
+/// had, and no longer with its classic password.
 async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
     let client = client();
     for entry in entries(manifest, "opaque") {
@@ -974,6 +1006,9 @@ async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
+/// The account with a security key (format 5 and later) still needs its second step, the
+/// options allow its key, an assertion with a higher signature counter finishes the sign-in with
+/// an `aal2` session, and the key and its recovery codes are listed.
 async fn check_passkeys(auth: &RsAuth, manifest: &Value) -> Result {
     let mfa = auth
         .mfa()
