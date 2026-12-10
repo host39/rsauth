@@ -584,7 +584,7 @@ pub struct Credential {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    client_extension_results: Extensions,
+    client_extension_results: Option<Extensions>,
 }
 
 impl fmt::Debug for Credential {
@@ -643,7 +643,7 @@ impl Credential {
     /// no PRF (no `prf` result, or `prf.enabled` false): refuse to add such a key as a slot.
     pub fn created(&self) -> Result<Created, VaultError> {
         let credential_id = self.credential_id()?;
-        let extensions = &self.client_extension_results;
+        let extensions = self.client_extension_results.clone().unwrap_or_default();
         let prf = extensions.prf.as_ref().ok_or(VaultError::NoPrf)?;
         let output = prf
             .results
@@ -665,8 +665,8 @@ impl Credential {
         let credential_id = self.credential_id()?;
         let results = self
             .client_extension_results
-            .prf
             .as_ref()
+            .and_then(|extensions| extensions.prf.as_ref())
             .and_then(|prf| prf.results.as_ref())
             .ok_or(VaultError::NoPrf)?;
         Ok(Asserted {

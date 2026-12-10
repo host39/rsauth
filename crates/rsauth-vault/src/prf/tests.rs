@@ -392,6 +392,16 @@ fn a_new_key_becomes_a_slot() {
         )
         .and_then(|slot| slot.bind(RP))
         .expect("slot");
+    let fresh = assertion(&id, &salt).asserted().expect("fresh");
+    vault
+        .keys
+        .confirm(&slot, &fresh.output.secret())
+        .expect("unwraps before save");
+    let changed = assertion(&id, &[99; 32]).asserted().expect("other output");
+    assert_eq!(
+        vault.keys.confirm(&slot, &changed.output.secret()),
+        Err(VaultError::WrongSecret)
+    );
     let (_, next) = vault
         .keys
         .change(&vault.header, Some(1))

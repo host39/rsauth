@@ -265,6 +265,17 @@ impl Keys {
         slot.seal(source, &self.key, &self.kid, &Secret::SecurityKey(output))
     }
 
+    /// Checks that `secret` opens `slot` to this key, before the slot is sent: a new security key
+    /// slot should pass with the output of a fresh assertion, since some authenticators give a
+    /// different PRF output at creation than later ([`VaultError::WrongSecret`] otherwise).
+    pub fn confirm(&self, slot: &Slot, secret: &Secret<'_>) -> Result<(), VaultError> {
+        if slot.open(&self.kid, secret)? == self.key {
+            Ok(())
+        } else {
+            Err(VaultError::WrongSecret)
+        }
+    }
+
     /// The seal of a header with this key at `epoch` over `slots`.
     pub fn seal(&self, epoch: i64, verifier: &str, slots: &[Slot]) -> Result<String, VaultError> {
         let epoch = u64::try_from(epoch)
