@@ -149,7 +149,7 @@ describe("a vault's life", () => {
     // Read as epoch 1 (a server that ignored the start epoch), the seal does not match.
     assert.throws(
       () => open({ ...created, epoch: 1 }, id, { kind: "recovery_key", recovery }, null),
-      (error) => isVaultError(error, "Forged")
+      (error) => isVaultError(error, "Seal")
     );
     for (const bad of [0, -1, 1.5, Number.NaN]) {
       assert.throws(() => createVault(keys, [recoverySlot(keys, id, "R", recovery)], bad));
@@ -160,7 +160,11 @@ describe("a vault's life", () => {
     const keys = generateKeys();
     const recovery = newRecoveryKey();
     const recoveryId = newSlotId();
-    const created = createVault(keys, [recoverySlot(keys, recoveryId, "Recovery key", recovery)], 1);
+    const created = createVault(
+      keys,
+      [recoverySlot(keys, recoveryId, "Recovery key", recovery)],
+      1
+    );
     assert.equal(created.kid, keyId(keys));
     assert.equal(created.epoch, undefined);
     const header: Header = { ...created, epoch: 1 };
