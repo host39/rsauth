@@ -168,3 +168,45 @@ async fn invalid_values_name_their_field() {
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     assert_eq!(reply.body["field"], "slots[1].wrap", "{}", reply.body);
 }
+
+/// Every vault route works on the caller's own vault only: another account sees no vault, and
+/// the first account's proof, epoch, and slot ids get it nothing.
+#[tokio::test]
+async fn each_account_reaches_only_its_own_vault() {
+    let (app, root) = vault_app().await;
+    let reply = app
+        .send(post("/auth/vault").token(&root).json(body(&app)))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    app.create(&root, "bob", "user").await;
+    let bob = app.login("bob").await;
+
+    let reply = app.send(get("/auth/vault").token(&bob)).await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
+    let used = format!("/auth/vault/slots/{RECOVERY}/used");
+    let reply = app.send(post(&used).token(&bob)).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    let change =
+        json!({ "epoch": 1, "proof": proof(1), "seal": encode(&[6; 32]), "remove": [RECOVERY] });
+    let reply = app
+        .send(patch("/auth/vault").token(&bob).json(change))
+        .await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
+    let disable = json!({ "epoch": 1, "proof": proof(1) });
+    let reply = app
+        .send(post("/auth/vault/disable").token(&bob).json(disable))
+        .await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
+
+    // Bob's own vault may reuse the same slot ids; root's stays as it was.
+    let reply = app
+        .send(post("/auth/vault").token(&bob).json(body(&app)))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let reply = app.send(get("/auth/vault").token(&root)).await;
+    assert_eq!(reply.body["data"]["epoch"], 1);
+    assert_eq!(
+        reply.body["data"]["slots"].as_array().map(Vec::len),
+        Some(2)
+    );
+}
