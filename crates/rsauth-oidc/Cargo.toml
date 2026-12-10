@@ -13,16 +13,17 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 # The HTTPS client that fetches the provider's discovery document and key set: hyper (which axum
-# already brings) with rustls on ring. Only to the configured issuer's origin (or a pinned key
-# set URL).
+# already brings) with rustls on aws-lc-rs, hybrid post-quantum key exchange (X25519MLKEM768)
+# first. The client gets an explicit provider, so hyper-rustls needs no provider feature. Only to
+# the configured issuer's origin (or a pinned key set URL).
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
-hyper-rustls = { workspace = true, features = ["http1", "ring", "tls12"] }
+hyper-rustls = { workspace = true, features = ["http1", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 # RSA, ECDSA, and Ed25519 signature checks.
 ring = { workspace = true }
 rsauth-core = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,8 +36,12 @@ webpki-roots = { workspace = true }
 # A local discovery and key set server for the verifier tests.
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-# `test-util` pauses time for the key cache tests; `net` serves the local test provider.
-tokio = { workspace = true, features = ["macros", "net", "rt", "test-util"] }
+# A local TLS server for the post-quantum key exchange test.
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+# `test-util` pauses time for the key cache tests; `net` and `io-util` serve the local test
+# provider and TLS server.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true

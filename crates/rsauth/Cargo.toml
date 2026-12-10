@@ -19,12 +19,14 @@ contracts = ["dep:rsauth-contracts"]
 # storage.
 crypto = ["dep:rsauth-crypto"]
 # Microsoft sign-in's token verifier (`rsauth::microsoft`), with the HTTPS client that fetches
-# the tenant's signing keys. Whether Microsoft sign-in runs is decided at startup
+# the tenant's signing keys (rustls on aws-lc-rs, hybrid post-quantum key exchange first; building
+# it needs a C compiler). Whether Microsoft sign-in runs is decided at startup
 # (`AUTH_METHODS`); without this feature it cannot be enabled.
 microsoft = ["dep:rsauth-microsoft"]
 # OpenID Connect sign-in's ID token verifier (`rsauth::oidc`), with the HTTPS client that fetches
-# the provider's discovery document and signing keys. Whether it runs is decided at startup
-# (`AUTH_METHODS`); without this feature it cannot be enabled.
+# the provider's discovery document and signing keys (rustls on aws-lc-rs, like `microsoft`).
+# Whether it runs is decided at startup (`AUTH_METHODS`); without this feature it cannot be
+# enabled.
 oidc = ["dep:rsauth-oidc"]
 # The embedded `auth` schema migrations and `schema_status` only, for a crate that runs the
 # migrate step: Postgres and sqlx, without HTTP, OpenAPI, or hashing crates.

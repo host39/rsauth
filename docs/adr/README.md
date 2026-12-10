@@ -19,3 +19,4 @@ To add a new ADR:
 - [007 - End-to-End Encryption Key Vault](./007-e2ee-vault.md)
 - [008 - Two-Factor Authentication with Authenticator Apps and Recovery Codes](./008-two-factor-authentication.md)
 - [009 - Security Keys and Passkeys as a Second Factor](./009-security-keys.md)
+- [010 - Hybrid Post-Quantum TLS for the Outbound Fetches](./010-post-quantum-tls.md)
