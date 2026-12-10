@@ -362,7 +362,9 @@ async fn two_factor_sign_in_runs_without_a_framework() {
 #[tokio::test]
 async fn security_keys_run_without_a_framework() {
     use crate::base64url as base64;
-    use crate::{Assertion, Attestation, MfaConfig, SignIn, WebAuthnConfig, check_credential};
+    use crate::{
+        Assertion, Attestation, MfaConfig, SignIn, WebAuthnConfig, check_credential, check_prf,
+    };
     use rsauth_core::testing::FakeKeys;
 
     let relying_party =
@@ -445,6 +447,10 @@ async fn security_keys_run_without_a_framework() {
     let error = Assertion::decode("not base64!", "e30", "AAAA", "AAAA", None).expect_err("bad id");
     assert_eq!(error.code(), "VALIDATION_ERROR");
     let error = check_credential("public-key", "AQID", "AQIE").expect_err("id is not rawId");
+    assert_eq!(error.code(), "VALIDATION_ERROR");
+    // A body carrying PRF results (a vault secret) is refused by any framework.
+    check_prf(false).expect("no PRF results");
+    let error = check_prf(true).expect_err("PRF results");
     assert_eq!(error.code(), "VALIDATION_ERROR");
     // Without key storage the builder refuses to start; without a verifier only when the
     // `webauthn` feature cannot supply one.
@@ -545,6 +551,13 @@ async fn security_key_json_runs_without_a_framework() {
         let error = Attestation::try_from(&browser(id, kind)).expect_err("refused");
         assert_eq!(error.code(), "VALIDATION_ERROR");
     }
+    let mut leaked = browser(&raw_id, "public-key");
+    leaked.client_extension_results.prf = Some(crate::contracts::WebAuthnPrfOutputs {
+        enabled: Some(true),
+        results: true,
+    });
+    let error = Attestation::try_from(&leaked).expect_err("PRF results");
+    assert_eq!(error.code(), "VALIDATION_ERROR");
     let response = Attestation::try_from(&browser(&raw_id, "public-key")).expect("valid");
     assert_eq!(response.discoverable, Some(true));
     let key = mfa
@@ -635,7 +648,7 @@ fn the_client_and_the_server_agree_on_base64() {
 #[cfg(all(feature = "vault", feature = "crypto"))]
 #[tokio::test]
 async fn the_client_library_and_the_service_agree() {
-    use crate::vault::{Header, Keys, RecoveryKey, Secret, new_id, unlock};
+    use crate::vault::{Header, Keys, RecoveryKey, Secret, new_id, prf, unlock};
     use crate::{NewVault, SlotInput, VaultChange};
 
     fn input(slot: &crate::vault::Slot) -> SlotInput {
@@ -759,8 +772,14 @@ async fn the_client_library_and_the_service_agree() {
     // A change made by the client is accepted with its proof and checks afterwards.
     let third = new_id(&mut random);
     let added = keys
-        .security_key(&mut random, &third, "Key", &[4; 32], &[5; 32], &[6; 32])
-        .and_then(|slot| slot.bind("vault.example.com"))
+        .security_key(
+            &mut random,
+            &third,
+            "Key",
+            &prf::Target::new(&[4; 32], &[5; 32]).expect("target"),
+            &[6; 32],
+            "vault.example.com",
+        )
         .expect("slot");
     let (change, expected) = keys
         .change(&stored, Some(stored.epoch))

@@ -63,11 +63,10 @@ fn vault() -> Vault {
             &mut random,
             id,
             "Key",
-            credential,
-            salt,
+            &Target::new(credential, salt).expect("target"),
             &output(credential, salt),
+            rp,
         )
-        .and_then(|slot| slot.bind(rp))
         .expect("security key slot")
     };
     let slots = vec![
@@ -223,19 +222,45 @@ fn request_options_map_each_credential_to_its_salt() {
     );
 }
 
+/// A slot as a client before ADR-012 made it: no relying party id.
+fn legacy(keys: &Keys, id: &str) -> Slot {
+    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
+    let mut slot = keys
+        .security_key(&mut stream(1), id, "Old key", &target, &[0; 32], RP)
+        .expect("slot");
+    slot.rp_id = None;
+    slot
+}
+
+#[test]
+fn new_slots_need_a_relying_party() {
+    let keys = keys();
+    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
+    for rp in [
+        "",
+        "Example.com",
+        "intranet",
+        "192.0.2.1",
+        "https://example.com",
+    ] {
+        assert!(
+            keys.security_key(&mut stream(1), BLUE_ID, "Key", &target, &[0; 32], rp)
+                .is_err(),
+            "{rp:?}"
+        );
+    }
+    let slot = keys
+        .security_key(&mut stream(1), BLUE_ID, "Key", &target, &[0; 32], RP)
+        .expect("slot");
+    assert_eq!(slot.rp_id.as_deref(), Some(RP));
+    keys.confirm(&slot, &Secret::SecurityKey(&[0; 32]))
+        .expect("opens");
+}
+
 #[test]
 fn slots_without_a_relying_party_serve_every_one() {
     let keys = keys();
-    let legacy = keys
-        .security_key(
-            &mut stream(1),
-            BLUE_ID,
-            "Old key",
-            &[1; 48],
-            &[11; 32],
-            &[0; 32],
-        )
-        .expect("slot");
+    let legacy = legacy(&keys, BLUE_ID);
     assert!(legacy.serves(RP) && legacy.serves("example.org"));
     let bound = legacy.clone().bind(RP).expect("bound");
     assert!(bound.serves(RP) && !bound.serves("example.org"));
@@ -307,10 +332,14 @@ fn prf_outputs_must_have_32_bytes() {
     );
     // The slot refuses other lengths too.
     let keys = keys();
-    assert!(
-        keys.security_key(&mut stream(1), BLUE_ID, "", &[1; 8], &[2; 32], &[3; 64])
-            .is_err()
-    );
+    let target = Target::new(&[1; 8], &[2; 32]).expect("target");
+    for length in [31, 33, 64] {
+        assert!(
+            keys.security_key(&mut stream(1), BLUE_ID, "", &target, &vec![3; length], RP)
+                .is_err(),
+            "{length}"
+        );
+    }
 }
 
 #[test]
@@ -386,11 +415,10 @@ fn a_new_key_becomes_a_slot() {
             &mut stream(40),
             "0195a2b4-7c1d-7e3f-8a9b-000000000006",
             "Spare key",
-            &asserted.credential_id,
-            &salt,
+            &Target::new(&asserted.credential_id, &salt).expect("target"),
             asserted.output.bytes(),
+            RP,
         )
-        .and_then(|slot| slot.bind(RP))
         .expect("slot");
     let fresh = assertion(&id, &salt).asserted().expect("fresh");
     vault
@@ -431,10 +459,10 @@ fn the_seal_covers_the_relying_party() {
     assert_eq!(vault.keys.check(&dropped), Err(VaultError::Seal));
     // Adding one to a slot sealed without it breaks the seal too.
     let keys = keys();
-    let legacy = keys
-        .security_key(&mut stream(1), BLUE_ID, "", &[1; 48], &[11; 32], &[0; 32])
-        .expect("slot");
-    let header = keys.create(vec![legacy], 1).expect("created").header();
+    let header = keys
+        .create(vec![legacy(&keys, BLUE_ID)], 1)
+        .expect("created")
+        .header();
     keys.check(&header).expect("sealed without one");
     let mut added = header.clone();
     added.slots[0].rp_id = Some(RP.to_owned());
@@ -529,4 +557,119 @@ fn the_prf_result_is_stripped_before_the_server() {
     assert_eq!(json["clientExtensionResults"]["credProps"]["rk"], true);
     assert!(!strip(&mut json));
     assert!(!strip(&mut json!({ "id": "x" })));
+}
+
+#[test]
+fn server_prf_inputs_never_survive() {
+    let vault = vault();
+    // A hostile server asks a key that holds no slot for these options to evaluate a real slot's
+    // salt, hoping the client posts the output back with the assertion.
+    let hostile = json!({
+        "eval": { "first": encode(&[11; 32]) },
+        "evalByCredential": { encode(&[1; 48]): { "first": encode(&[11; 32]) } },
+    });
+    let mut none = json!({
+        "challenge": "c2VydmVy", "rpId": "example.org", "userVerification": "preferred",
+        "allowCredentials": [{ "type": "public-key", "id": encode(&[1; 48]) }],
+        "extensions": { "prf": hostile.clone(), "credProps": true },
+    });
+    assert_eq!(extend_request(&mut none, &vault.header.slots), Ok(0));
+    assert!(none["extensions"].get("prf").is_none(), "{none}");
+    assert_eq!(
+        none["extensions"]["credProps"], true,
+        "other extensions stay"
+    );
+    assert_eq!(none["userVerification"], "preferred");
+
+    let mut some = json!({
+        "challenge": "c2VydmVy", "rpId": RP,
+        "allowCredentials": [
+            { "type": "public-key", "id": encode(&[1; 48]) },
+            { "type": "public-key", "id": encode(&[7; 16]) },
+        ],
+        "extensions": { "prf": {
+            "eval": { "first": encode(&[12; 32]) },
+            "evalByCredential": { encode(&[7; 16]): { "first": encode(&[12; 32]) } },
+        } },
+    });
+    assert_eq!(extend_request(&mut some, &vault.header.slots), Ok(1));
+    assert_eq!(
+        some["extensions"]["prf"],
+        json!({ "evalByCredential": { encode(&[1; 48]): { "first": encode(&[11; 32]) } } })
+    );
+    let mut broken = json!({ "rpId": RP, "allowCredentials": [], "extensions": [] });
+    assert!(extend_request(&mut broken, &vault.header.slots).is_err());
+
+    let mut creation = json!({
+        "rp": { "id": RP, "name": "Example" },
+        "extensions": { "credProps": true, "prf": hostile },
+    });
+    extend_creation(&mut creation, &[21; 32]).expect("extended");
+    assert_eq!(
+        creation["extensions"]["prf"],
+        json!({ "eval": { "first": encode(&[21; 32]) } })
+    );
+    assert_eq!(creation["extensions"]["credProps"], true);
+}
+
+#[test]
+fn split_strips_the_body_by_construction() {
+    let vault = vault();
+    let id = [1u8; 48];
+    let json = json!({
+        "id": encode(&id), "rawId": encode(&id), "type": "public-key",
+        "response": { "clientDataJSON": "e30", "authenticatorData": "AA", "signature": "AA" },
+        "clientExtensionResults": {
+            "prf": { "results": { "first": encode(&output(&id, &[11; 32])) } },
+            "credProps": { "rk": false },
+        },
+    });
+    let (body, credential) = split(json).expect("split");
+    assert!(body["clientExtensionResults"].get("prf").is_none());
+    assert_eq!(body["clientExtensionResults"]["credProps"]["rk"], false);
+    assert_eq!(
+        body["response"]["signature"], "AA",
+        "the rest goes to the server"
+    );
+    let (opened, slot) = open(&vault.header, &credential, Some(1)).expect("unlocks");
+    assert_eq!(opened.key(), vault.keys.key());
+    assert_eq!(slot, BLUE_ID);
+    assert!(!format!("{credential:?}").contains(&encode(&output(&id, &[11; 32]))));
+    // Without a PRF result the body still goes, and the client learns there is no output.
+    let (_, bare) =
+        split(json!({ "id": "AQID", "rawId": "AQID", "type": "public-key" })).expect("split");
+    assert_eq!(bare.asserted().map(|_| ()), Err(VaultError::NoPrf));
+    assert!(split(json!({ "id": "AQID" })).is_err());
+}
+
+#[test]
+fn damaged_or_foreign_slots_are_skipped() {
+    let vault = vault();
+    let mut slots = vault.header.slots.clone();
+    let blue = slots
+        .iter()
+        .position(|slot| slot.id == BLUE_ID)
+        .expect("blue");
+    let green = slots
+        .iter()
+        .position(|slot| slot.id == GREEN_ID)
+        .expect("green");
+    slots[blue].credential_id = Some("not base64url!".to_owned());
+    let found = Target::slots(RP, &slots).expect("the others still unlock");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].credential_id, [2; 16]);
+    slots[green].scheme = "example/legacy".to_owned();
+    assert!(
+        !slots[green].serves(RP),
+        "another scheme has its own handler"
+    );
+    assert_eq!(Target::slots(RP, &slots).map(|found| found.len()), Ok(0));
+    assert_eq!(
+        request_options(
+            &mut stream(1),
+            RP,
+            &Target::slots(RP, &slots).expect("slots")
+        ),
+        Err(VaultError::MissingSlot)
+    );
 }

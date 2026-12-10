@@ -65,8 +65,9 @@ pub struct Slot {
     pub prf_salt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
-    /// The relying party id the security key's credential is bound to (ADR-012), set with
-    /// [`Slot::bind`]. Sealed when present; slots of earlier clients have none.
+    /// The relying party id the security key's credential is bound to (ADR-012), set by
+    /// [`crate::Keys::security_key`] on every new slot (or [`Slot::bind`] on an older one).
+    /// Sealed when present; slots of earlier clients have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
 }
@@ -169,10 +170,12 @@ impl Slot {
         Ok(self)
     }
 
-    /// Whether a client at relying party `rp_id` may offer this slot: a security key slot bound
-    /// to `rp_id`, or one with no relying party id (from a client before ADR-012).
+    /// Whether a client at relying party `rp_id` may offer this slot: a security key slot of the
+    /// scheme `rsauth/v1` bound to `rp_id`, or one with no relying party id (from a client before
+    /// ADR-012). A slot of another scheme is left to its own handler.
     pub fn serves(&self, rp_id: &str) -> bool {
         self.kind == SlotKind::SecurityKey
+            && self.scheme == SCHEME
             && self.rp_id.as_deref().is_none_or(|bound| bound == rp_id)
     }
 

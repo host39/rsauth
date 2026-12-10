@@ -13,6 +13,7 @@ use crate::error::VaultError;
 use crate::frame::frame;
 use crate::kdf::{KdfParams, check_passphrase};
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
+use crate::prf::Target;
 use crate::recovery::RecoveryKey;
 use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, check_rp_id, label};
 
@@ -239,18 +240,21 @@ impl Keys {
         slot.seal(source, &self.key, &self.kid, &Secret::RecoveryKey(key))
     }
 
-    /// A security key slot: `output` is the credential's PRF output on `prf_salt` (32 bytes).
-    /// Bind it to its credential's relying party id with [`Slot::bind`]; [`crate::prf`] builds
-    /// the WebAuthn options and reads `output` from the browser's credential.
+    /// A security key slot for the credential and salt of `target`: `output` is the credential's
+    /// PRF output on that salt (32 bytes), and `rp_id` the relying party id the credential is
+    /// bound to (ADR-012), sealed with the slot. Every new slot is bound; slots without one exist
+    /// only from clients before ADR-012 and stay readable. [`crate::prf`] builds the WebAuthn
+    /// options and reads `output` from the browser's credential.
     pub fn security_key(
         &self,
         source: &mut dyn Random,
         id: &str,
         label: &str,
-        credential_id: &[u8],
-        prf_salt: &[u8],
+        target: &Target,
         output: &[u8],
+        rp_id: &str,
     ) -> Result<Slot, VaultError> {
+        check_rp_id(rp_id)?;
         let slot = Slot {
             id: id.to_owned(),
             kind: SlotKind::SecurityKey,
@@ -258,16 +262,18 @@ impl Keys {
             label: label.to_owned(),
             wrap: String::new(),
             kdf: None,
-            prf_salt: Some(encode(prf_salt)),
-            credential_id: Some(encode(credential_id)),
-            rp_id: None,
+            prf_salt: Some(encode(&target.prf_salt)),
+            credential_id: Some(encode(&target.credential_id)),
+            rp_id: Some(rp_id.to_owned()),
         };
         slot.seal(source, &self.key, &self.kid, &Secret::SecurityKey(output))
     }
 
-    /// Checks that `secret` opens `slot` to this key, before the slot is sent: a new security key
-    /// slot should pass with the output of a fresh assertion, since some authenticators give a
-    /// different PRF output at creation than later ([`VaultError::WrongSecret`] otherwise).
+    /// Checks that `secret` opens `slot` to this key, before the slot is sent (the "unwrap before
+    /// save" rule; [`VaultError::WrongSecret`] otherwise). For a new security key slot, pass the
+    /// output of a fresh assertion ([`crate::prf::Target::new`], [`crate::prf::request_options`]),
+    /// never the output the creation returned: that one made the wrap, so it always passes, while
+    /// some authenticators give a different output at creation than at every later unlock.
     pub fn confirm(&self, slot: &Slot, secret: &Secret<'_>) -> Result<(), VaultError> {
         if slot.open(&self.kid, secret)? == self.key {
             Ok(())

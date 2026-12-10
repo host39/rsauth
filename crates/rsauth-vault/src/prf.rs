@@ -5,7 +5,8 @@
 //!
 //! The server verifies none of these ceremonies: unlocking needs the PRF output, not a signed
 //! assertion, so the challenges here are random and never checked. Nothing here sends the PRF
-//! output anywhere; [`strip`] removes it from a credential before one goes to the server.
+//! output anywhere; [`split`] (or [`strip`]) removes it from a credential before one goes to the
+//! server.
 //!
 //! - [`Setup::options`]: creation options for a vault-only credential, asking for `prf` with the
 //!   new slot's salt.
@@ -13,7 +14,10 @@
 //!   at one relying party (`allowCredentials` and `prf.evalByCredential`), or evaluate a new
 //!   credential's salt when creation returned no PRF result ([`Target::new`]).
 //! - [`extend_creation`] and [`extend_request`]: add the PRF inputs to options the server issued
-//!   for a second factor (ADR-009), so one touch registers or signs in and unlocks.
+//!   for a second factor (ADR-009), so one touch registers or signs in and unlocks. Any PRF input
+//!   the server put there is dropped: only the vault's own salts are evaluated.
+//! - [`split`]: the body for the server, without the PRF result, and the [`Credential`] the
+//!   client keeps.
 //! - [`Credential::created`] and [`Credential::asserted`]: the credential id and the PRF output.
 //! - [`open`]: unlock a vault with an assertion's PRF output.
 
@@ -23,7 +27,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::encoding::{decode, encode};
 use crate::error::VaultError;
@@ -381,14 +385,16 @@ impl Target {
         })
     }
 
-    /// The security key slots of `slots` that serve `rp_id` ([`Slot::serves`]).
+    /// The security key slots of `slots` that serve `rp_id` ([`Slot::serves`]). A slot whose
+    /// credential id or salt does not parse is left out instead of failing the others: it could
+    /// not unlock anyway, and one damaged slot must not lock every key out.
     pub fn slots(rp_id: &str, slots: &[Slot]) -> Result<Vec<Self>, VaultError> {
         check_rp_id(rp_id)?;
-        slots
+        Ok(slots
             .iter()
             .filter(|slot| slot.serves(rp_id))
-            .map(|slot| Self::new(&slot.credential()?, &slot.salt()?))
-            .collect()
+            .filter_map(|slot| Self::new(&slot.credential().ok()?, &slot.salt().ok()?).ok())
+            .collect())
     }
 }
 
@@ -432,8 +438,8 @@ pub fn request_options(
 
 /// Adds the PRF input `prf_salt` to creation options the server issued for a second factor
 /// (ADR-009) and requires user verification, so one registration makes both the factor and the
-/// credential of a new slot. The server reads neither; strip the result ([`strip`]) before
-/// sending the credential to it.
+/// credential of a new slot. The whole `extensions.prf` is replaced: no PRF input the server set
+/// survives. The server reads neither; send it the body of [`split`].
 pub fn extend_creation(options: &mut Value, prf_salt: &[u8]) -> Result<(), VaultError> {
     check_salt(prf_salt)?;
     let object = options
@@ -445,23 +451,33 @@ pub fn extend_creation(options: &mut Value, prf_salt: &[u8]) -> Result<(), Vault
         .as_object_mut()
         .ok_or_else(|| VaultError::invalid("authenticatorSelection must be an object"))?;
     selection.insert("userVerification".to_owned(), json!(USER_VERIFICATION));
-    prf_extension(object)?.insert("eval".to_owned(), json!({ "first": encode(prf_salt) }));
+    extensions(object)?.insert(
+        "prf".to_owned(),
+        json!({ "eval": { "first": encode(prf_salt) } }),
+    );
     Ok(())
 }
 
 /// Adds `prf.evalByCredential` to request options the server issued for a second factor or a
 /// step-up (ADR-009), for each allowed credential that holds a slot of `slots` at the options'
 /// `rpId`, and requires user verification. One touch then signs in and unlocks. Returns how many
-/// credentials got a salt; with none the options stay as they were. Strip the PRF result
-/// ([`strip`]) before sending the assertion to the server.
+/// credentials got a salt.
+///
+/// Any `extensions.prf` the server set is removed first, whatever the count: a hostile server
+/// could otherwise have a key evaluate a slot's salt (`evalByCredential`, `eval`) and read the
+/// output from a credential the client forgot to strip. With a count of 0 the options carry no
+/// PRF input and are otherwise as they were. Send the server the body of [`split`].
 pub fn extend_request(options: &mut Value, slots: &[Slot]) -> Result<usize, VaultError> {
-    let rp_id = options
+    let object = options
+        .as_object_mut()
+        .ok_or_else(|| VaultError::invalid("the request options must be an object"))?;
+    let rp_id = object
         .get("rpId")
         .and_then(Value::as_str)
         .ok_or_else(|| VaultError::invalid("the request options need rpId"))?
         .to_owned();
     let targets = Target::slots(&rp_id, slots)?;
-    let allowed: Vec<String> = options
+    let allowed: Vec<String> = object
         .get("allowCredentials")
         .and_then(Value::as_array)
         .ok_or_else(|| VaultError::invalid("the request options need allowCredentials"))?
@@ -478,40 +494,66 @@ pub fn extend_request(options: &mut Value, slots: &[Slot]) -> Result<usize, Vaul
             salts.insert(id, json!({ "first": encode(&target.prf_salt) }));
         }
     }
-    let count = salts.len();
-    if count == 0 {
-        return Ok(0);
+    match object.get_mut("extensions") {
+        None => {}
+        Some(Value::Object(extensions)) => {
+            extensions.remove("prf");
+        }
+        Some(_) => return Err(VaultError::invalid("extensions must be an object")),
     }
-    let object = options
-        .as_object_mut()
-        .ok_or_else(|| VaultError::invalid("the request options must be an object"))?;
-    object.insert("userVerification".to_owned(), json!(USER_VERIFICATION));
-    prf_extension(object)?.insert("evalByCredential".to_owned(), Value::Object(salts));
+    let count = salts.len();
+    if count > 0 {
+        object.insert("userVerification".to_owned(), json!(USER_VERIFICATION));
+        extensions(object)?.insert(
+            "prf".to_owned(),
+            json!({ "evalByCredential": Value::Object(salts) }),
+        );
+    }
     Ok(count)
 }
 
-/// `extensions.prf` of `options`, made when missing.
-fn prf_extension(options: &mut Map<String, Value>) -> Result<&mut Map<String, Value>, VaultError> {
+/// `extensions` of `options`, made when missing.
+fn extensions(options: &mut Map<String, Value>) -> Result<&mut Map<String, Value>, VaultError> {
     options
         .entry("extensions")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| VaultError::invalid("extensions must be an object"))?
-        .entry("prf")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| VaultError::invalid("extensions.prf must be an object"))
+        .ok_or_else(|| VaultError::invalid("extensions must be an object"))
 }
 
 /// Removes the PRF result from a credential's JSON (`clientExtensionResults.prf`) before it goes
-/// to the server: the output is the slot's secret, and the server never needs it. Returns whether
-/// there was one.
+/// to the server: the output is the slot's secret, and the server never needs it (the server
+/// refuses a body that carries one). The removed text is wiped. Returns whether there was one.
 pub fn strip(credential: &mut Value) -> bool {
     credential
         .get_mut("clientExtensionResults")
         .and_then(Value::as_object_mut)
         .and_then(|results| results.remove("prf"))
+        .map(wipe)
         .is_some()
+}
+
+/// Splits a credential's JSON (`credential.toJSON()`) into the body for the server, without the
+/// PRF result ([`strip`]), and the [`Credential`] that reads the output on the client
+/// ([`Credential::asserted`], [`Credential::created`], [`open`]). Post only the body: it is
+/// stripped by construction, so a client cannot forget.
+pub fn split(mut credential: Value) -> Result<(Value, Credential), VaultError> {
+    let read = Credential::deserialize(&credential);
+    strip(&mut credential);
+    let read = read.map_err(|_| {
+        VaultError::invalid("the credential must be WebAuthn JSON with id, rawId, and type")
+    })?;
+    Ok((credential, read))
+}
+
+/// Wipes the text of a JSON value that is being dropped.
+fn wipe(value: Value) {
+    match value {
+        Value::String(mut text) => text.zeroize(),
+        Value::Array(items) => items.into_iter().for_each(wipe),
+        Value::Object(fields) => fields.into_iter().for_each(|(_, field)| wipe(field)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// A PRF output: 32 bytes, wiped when dropped, never printed.
@@ -544,12 +586,13 @@ impl fmt::Debug for Output {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+/// PRF results, base64url: the text is wiped when dropped.
+#[derive(Clone, Deserialize)]
 struct Results {
-    first: String,
+    first: Zeroizing<String>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Prf {
     #[serde(default)]
     enabled: Option<bool>,
@@ -557,13 +600,13 @@ struct Prf {
     results: Option<Results>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Properties {
     #[serde(default)]
     rk: Option<bool>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Extensions {
     #[serde(default)]
@@ -574,8 +617,8 @@ struct Extensions {
 
 /// A credential as `credential.toJSON()` returns it after `navigator.credentials.create` or
 /// `get` (`RegistrationResponseJSON`, `AuthenticationResponseJSON`), with the PRF results
-/// base64url. Only `id`, `rawId`, `type`, and `clientExtensionResults` are read. `Debug` prints
-/// the id only.
+/// base64url. Only `id`, `rawId`, `type`, and `clientExtensionResults` are read; the PRF results
+/// are wiped when dropped. `Debug` prints the id only.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Credential {
@@ -643,8 +686,10 @@ impl Credential {
     /// no PRF (no `prf` result, or `prf.enabled` false): refuse to add such a key as a slot.
     pub fn created(&self) -> Result<Created, VaultError> {
         let credential_id = self.credential_id()?;
-        let extensions = self.client_extension_results.clone().unwrap_or_default();
-        let prf = extensions.prf.as_ref().ok_or(VaultError::NoPrf)?;
+        let extensions = self.client_extension_results.as_ref();
+        let prf = extensions
+            .and_then(|extensions| extensions.prf.as_ref())
+            .ok_or(VaultError::NoPrf)?;
         let output = prf
             .results
             .as_ref()
@@ -656,7 +701,9 @@ impl Credential {
         Ok(Created {
             credential_id,
             output,
-            discoverable: extensions.cred_props.as_ref().and_then(|props| props.rk),
+            discoverable: extensions
+                .and_then(|extensions| extensions.cred_props.as_ref())
+                .and_then(|props| props.rk),
         })
     }
 

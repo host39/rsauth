@@ -118,6 +118,9 @@ export type KeySetup = {
   attachment?: Attachment;
 };
 
+/** WebAuthn's requirement levels (`ResidentKeyRequirement`, `UserVerificationRequirement`). */
+export type Requirement = "discouraged" | "preferred" | "required";
+
 /** A credential descriptor of WebAuthn options. */
 export type CredentialDescriptorJson = { type: "public-key"; id: string; transports?: string[] };
 
@@ -131,12 +134,12 @@ export type CreationOptionsJson = {
   excludeCredentials: CredentialDescriptorJson[];
   authenticatorSelection: {
     authenticatorAttachment?: "platform" | "cross-platform";
-    residentKey: string;
+    residentKey: Requirement;
     requireResidentKey: boolean;
-    userVerification: string;
+    userVerification: Requirement;
   };
-  hints?: string[];
-  attestation: string;
+  hints?: ("security-key" | "client-device" | "hybrid")[];
+  attestation: "none";
   extensions: { credProps: boolean; prf: { eval: { first: string } } };
 };
 
@@ -146,7 +149,7 @@ export type RequestOptionsJson = {
   timeout: number;
   rpId: string;
   allowCredentials: CredentialDescriptorJson[];
-  userVerification: string;
+  userVerification: Requirement;
   extensions: { prf: { evalByCredential: Record<string, { first: string }> } };
 };
 
@@ -176,8 +179,28 @@ export type CredentialObject = {
   };
 };
 
-/** What `navigator.credentials.create` or `get` returned, or its JSON. */
+/** A `PublicKeyCredential` or its JSON. */
 export type CredentialInput = CredentialJson | CredentialObject;
+
+/**
+ * What `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed),
+ * a `PublicKeyCredential`, or its JSON. `null` or a credential of another type throws `NoPrf`.
+ */
+export type CredentialSource =
+  | CredentialInput
+  | { readonly id: string; readonly type: string }
+  | null;
+
+/** What `splitCredential` gives: the body for the server and what the client keeps. */
+export type SplitCredential = {
+  /** `credential.toJSON()` without `clientExtensionResults.prf`: post this, and only this. */
+  body: Record<string, unknown>;
+  /**
+   * The credential id, type, and extension results (PRF output included) for `readCreated`,
+   * `readAsserted`, and `openWithSecurityKey`. A secret: keep it on the client.
+   */
+  prf: CredentialJson;
+};
 
 /** What a credential gave: its id and, when evaluated, the PRF output (a secret). */
 export type PrfResult = { credentialId: Uint8Array; output?: Uint8Array; discoverable?: boolean };
@@ -251,7 +274,8 @@ export function recoverySlot(keys: Keys, id: string, label: string, recovery: st
 
 /**
  * A security key slot: `output` is the credential's WebAuthn PRF output on `prfSalt` (32 bytes),
- * bound to `rpId`, the relying party id of the credential (pass it for every new slot).
+ * bound to `rpId`, the relying party id of the credential (required; sealed with the slot). Slots
+ * without one come only from clients before ADR-012 and stay readable.
  */
 export function securityKeySlot(
   keys: Keys,
@@ -260,8 +284,11 @@ export function securityKeySlot(
   credentialId: Uint8Array,
   prfSalt: Uint8Array,
   output: Uint8Array,
-  rpId?: string
+  rpId: string
 ): Slot {
+  if (typeof rpId !== "string") {
+    throw failure("Invalid", "rpId is required: the relying party id of the credential.");
+  }
   return wasm.securityKeySlot(keys, id, label, credentialId, prfSalt, output, rpId);
 }
 
@@ -278,14 +305,45 @@ function base64url(data: Binary): string {
   return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function isObject(credential: CredentialInput): credential is CredentialObject {
+function isObject(credential: object): credential is CredentialObject {
   return typeof (credential as CredentialObject).getClientExtensionResults === "function";
 }
 
-/** The JSON form of a credential, reading the PRF results of a `PublicKeyCredential` directly. */
-function toJson(credential: CredentialInput): CredentialJson {
+/** A thrown error with a `VaultErrorName`, as the module throws them. */
+function failure(name: VaultErrorName, message: string): Error {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+/** The credential behind a `CredentialSource`; throws `NoPrf` for `null` or another type. */
+function toCredential(credential: CredentialSource): CredentialInput {
+  if (credential === null || credential === undefined) {
+    throw failure("NoPrf", "The browser returned no credential.");
+  }
+  if (isObject(credential) || typeof (credential as CredentialJson).rawId === "string") {
+    return credential as CredentialInput;
+  }
+  throw failure("NoPrf", "The credential is not a public key credential.");
+}
+
+/**
+ * The parts of a credential this package reads, as JSON: id, type, and extension results, with
+ * the PRF results of a `PublicKeyCredential` read through `getClientExtensionResults()`.
+ */
+function toJson(source: CredentialSource): CredentialJson {
+  const credential = toCredential(source);
   if (!isObject(credential)) {
-    return credential;
+    const results = credential.clientExtensionResults;
+    return {
+      id: credential.id,
+      rawId: credential.rawId,
+      type: credential.type,
+      clientExtensionResults: {
+        ...(results?.prf === undefined ? {} : { prf: results.prf }),
+        ...(results?.credProps === undefined ? {} : { credProps: results.credProps }),
+      },
+    };
   }
   const results = credential.getClientExtensionResults();
   const prf = results.prf;
@@ -357,7 +415,8 @@ export function securityKeyEvaluationOptions(
 /**
  * The server's second-factor creation options (`/auth/mfa/webauthn/register/begin`) with the PRF
  * input `prfSalt` and user verification required, so one registration also makes a vault slot's
- * credential. Send `withoutPrf(credential.toJSON())` to the server.
+ * credential. The whole `extensions.prf` is replaced, so no PRF input the server set survives.
+ * Send the server the `body` of `splitCredential`.
  */
 export function extendCreationOptions<T extends object>(options: T, prfSalt: Uint8Array): T {
   return wasm.extendCreationOptions(options, prfSalt);
@@ -366,8 +425,10 @@ export function extendCreationOptions<T extends object>(options: T, prfSalt: Uin
 /**
  * The server's second-factor or step-up request options with `prf.evalByCredential` for each
  * allowed credential that holds one of `slots` at the options' `rpId`, and user verification
- * required: one touch signs in and unlocks. `count` is how many credentials got a salt (0 leaves
- * the options as they were). Send `withoutPrf(credential.toJSON())` to the server.
+ * required: one touch signs in and unlocks. `count` is how many credentials got a salt. Any
+ * `extensions.prf` the server set is removed whatever the count, so only the vault's own salts
+ * are ever evaluated; with 0 the options are otherwise as they were. Send the server the `body`
+ * of `splitCredential`.
  */
 export function extendRequestOptions<T extends object>(
   options: T,
@@ -382,19 +443,39 @@ export function withoutPrf<T extends object>(credential: T): T {
 }
 
 /**
+ * Splits what `navigator.credentials.create` or `get` returned into the `body` for the server
+ * (`credential.toJSON()` without the PRF result, stripped by construction) and the `prf` parts the
+ * client keeps for `readCreated`, `readAsserted`, and `openWithSecurityKey`. Use it for every
+ * credential that goes to the server after `extendRequestOptions` or `extendCreationOptions`.
+ */
+export function splitCredential(credential: CredentialSource): SplitCredential {
+  const input = toCredential(credential);
+  const prf = toJson(input);
+  let json: unknown = input;
+  if (isObject(input)) {
+    const serializable = input as CredentialObject & { toJSON?: () => unknown };
+    if (typeof serializable.toJSON !== "function") {
+      throw failure("Invalid", "The credential has no toJSON(): pass its JSON instead.");
+    }
+    json = serializable.toJSON();
+  }
+  return { body: wasm.withoutPrf(json), prf };
+}
+
+/**
  * The credential id and, when the platform evaluated it at creation, the PRF output of a new
  * credential. Throws `NoPrf` when the browser or authenticator has no PRF: refuse that key. Without
  * `output`, evaluate it with `securityKeyEvaluationOptions` before making the slot.
  */
-export function readCreated(credential: CredentialInput): PrfResult {
+export function readCreated(credential: CredentialSource): PrfResult {
   return toResult(wasm.readCreated(toJson(credential)));
 }
 
 /** The credential id and PRF output of an assertion. Throws `NoPrf` without a PRF result. */
-export function readAsserted(credential: CredentialInput): PrfResult & { output: Uint8Array } {
+export function readAsserted(credential: CredentialSource): PrfResult & { output: Uint8Array } {
   const result = toResult(wasm.readAsserted(toJson(credential)));
   if (result.output === undefined) {
-    throw new Error("The assertion has no PRF output.");
+    throw failure("NoPrf", "The assertion has no PRF output.");
   }
   return { ...result, output: result.output };
 }
@@ -405,7 +486,7 @@ export function readAsserted(credential: CredentialInput): PrfResult & { output:
  */
 export function openWithSecurityKey(
   header: Header,
-  credential: CredentialInput,
+  credential: CredentialSource,
   seen: number | null
 ): { keys: Keys; slot: string } {
   return wasm.openWithSecurityKey(header, toJson(credential), seen ?? undefined);

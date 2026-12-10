@@ -119,7 +119,7 @@ pub fn recovery_slot(
 }
 
 /// A security key slot: `output` is the credential's WebAuthn PRF output on `prf_salt`, bound to
-/// the relying party id `rp_id` when given (ADR-012).
+/// the relying party id `rp_id` of the credential (required: ADR-012).
 #[wasm_bindgen(js_name = securityKeySlot)]
 pub fn security_key_slot(
     keys_text: &str,
@@ -128,15 +128,12 @@ pub fn security_key_slot(
     credential_id: &[u8],
     prf_salt: &[u8],
     output: &[u8],
-    rp_id: Option<String>,
+    rp_id: &str,
 ) -> Result<JsValue, JsValue> {
-    let output = Zeroizing::new(output.to_vec());
-    let mut slot = keys(keys_text)?
-        .security_key(&mut system, id, label, credential_id, prf_salt, &output)
+    let target = Target::new(credential_id, prf_salt).map_err(thrown)?;
+    let slot = keys(keys_text)?
+        .security_key(&mut system, id, label, &target, output, rp_id)
         .map_err(thrown)?;
-    if let Some(rp_id) = rp_id {
-        slot = slot.bind(&rp_id).map_err(thrown)?;
-    }
     write(&slot)
 }
 
@@ -232,8 +229,9 @@ pub fn without_prf(credential: JsValue) -> Result<JsValue, JsValue> {
 #[serde(rename_all = "camelCase")]
 struct Read {
     credential_id: Vec<u8>,
+    /// Wiped here once written out; the JavaScript copy is the caller's.
     #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<Vec<u8>>,
+    output: Option<Zeroizing<Vec<u8>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discoverable: Option<bool>,
 }
@@ -245,7 +243,10 @@ pub fn read_created(credential: JsValue) -> Result<JsValue, JsValue> {
     let created = credential.created().map_err(thrown)?;
     write(&Read {
         credential_id: created.credential_id,
-        output: created.output.map(|output| output.bytes().to_vec()),
+        output: created
+            .output
+            .as_ref()
+            .map(|output| Zeroizing::new(output.bytes().to_vec())),
         discoverable: created.discoverable,
     })
 }
@@ -257,7 +258,7 @@ pub fn read_asserted(credential: JsValue) -> Result<JsValue, JsValue> {
     let asserted = credential.asserted().map_err(thrown)?;
     write(&Read {
         credential_id: asserted.credential_id,
-        output: Some(asserted.output.bytes().to_vec()),
+        output: Some(Zeroizing::new(asserted.output.bytes().to_vec())),
         discoverable: None,
     })
 }
@@ -299,9 +300,9 @@ pub fn create_vault(keys_text: &str, slots: JsValue, epoch: f64) -> Result<JsVal
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Unlock {
-    Passphrase { passphrase: String },
-    RecoveryKey { recovery: String },
-    SecurityKey { output: Vec<u8> },
+    Passphrase { passphrase: Zeroizing<String> },
+    RecoveryKey { recovery: Zeroizing<String> },
+    SecurityKey { output: Zeroizing<Vec<u8>> },
 }
 
 /// The keys from slot `id` of `header`, after its seal checked and its epoch is not below
@@ -319,16 +320,14 @@ pub fn open(
     let secret: Unlock = read(secret)?;
     let opened = match &secret {
         Unlock::Passphrase { passphrase } => {
-            let passphrase = Zeroizing::new(passphrase.clone());
-            unlock(&header, id, &Secret::Passphrase(&passphrase), seen, &[])
+            unlock(&header, id, &Secret::Passphrase(passphrase), seen, &[])
         }
         Unlock::RecoveryKey { recovery } => {
             let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
             unlock(&header, id, &Secret::RecoveryKey(&recovery), seen, &[])
         }
         Unlock::SecurityKey { output } => {
-            let output = Zeroizing::new(output.clone());
-            unlock(&header, id, &Secret::SecurityKey(&output), seen, &[])
+            unlock(&header, id, &Secret::SecurityKey(output), seen, &[])
         }
     };
     Ok(opened.map_err(thrown)?.export().to_string())
@@ -351,18 +350,12 @@ pub fn confirm_slot(keys_text: &str, slot: JsValue, secret: JsValue) -> Result<(
     let secret: Unlock = read(secret)?;
     let keys = keys(keys_text)?;
     match &secret {
-        Unlock::Passphrase { passphrase } => {
-            let passphrase = Zeroizing::new(passphrase.clone());
-            keys.confirm(&slot, &Secret::Passphrase(&passphrase))
-        }
+        Unlock::Passphrase { passphrase } => keys.confirm(&slot, &Secret::Passphrase(passphrase)),
         Unlock::RecoveryKey { recovery } => {
             let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
             keys.confirm(&slot, &Secret::RecoveryKey(&recovery))
         }
-        Unlock::SecurityKey { output } => {
-            let output = Zeroizing::new(output.clone());
-            keys.confirm(&slot, &Secret::SecurityKey(&output))
-        }
+        Unlock::SecurityKey { output } => keys.confirm(&slot, &Secret::SecurityKey(output)),
     }
     .map_err(thrown)
 }

@@ -297,9 +297,9 @@ fn changes_seal_the_next_epoch() {
             &mut random,
             KEY_ID,
             "Blue key",
-            &[1; 64],
-            &[2; 32],
+            &crate::prf::Target::new(&[1; 64], &[2; 32]).expect("target"),
             &[3; 32],
+            "vault.example.com",
         )
         .expect("security key slot");
     let (change, next) = vault

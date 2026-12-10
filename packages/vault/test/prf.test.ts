@@ -30,6 +30,7 @@ import {
   securityKeyEvaluationOptions,
   securityKeyRequestOptions,
   securityKeySlot,
+  splitCredential,
   withoutPrf,
 } from "@rsauth/vault";
 
@@ -281,5 +282,95 @@ describe("security key slots", () => {
         .prf.eval.first,
       encode(salt)
     );
+  });
+
+  test("server PRF inputs never survive, and split bodies carry no output", () => {
+    const keys = generateKeys();
+    const id = new Uint8Array(20).fill(6);
+    const salt = newPrfSalt();
+    const slot = securityKeySlot(keys, newSlotId(), "Key", id, salt, prf(id, salt), RP);
+    const created = createVault(keys, [slot], 1);
+    const hostile = {
+      eval: { first: encode(salt) },
+      evalByCredential: { [encode(id)]: { first: encode(salt) } },
+    };
+    // No allowed credential holds a slot, yet the server asked for a real slot's salt.
+    const none = extendRequestOptions(
+      {
+        challenge: "c2VydmVy",
+        rpId: "example.org",
+        allowCredentials: [{ type: "public-key", id: encode(id) }],
+        extensions: { prf: hostile, credProps: true },
+      },
+      created.slots
+    );
+    assert.equal(none.count, 0);
+    assert.deepEqual(none.options.extensions, { credProps: true });
+    const some = extendRequestOptions(
+      {
+        challenge: "c2VydmVy",
+        rpId: RP,
+        allowCredentials: [{ type: "public-key", id: encode(id) }],
+        extensions: { prf: { eval: { first: encode(new Uint8Array(32)) } } },
+      },
+      created.slots
+    );
+    assert.equal(some.count, 1);
+    assert.deepEqual(some.options.extensions, {
+      prf: { evalByCredential: { [encode(id)]: { first: encode(salt) } } },
+    });
+    const registration = extendCreationOptions(
+      { rp: { id: RP, name: "Example" }, extensions: { prf: hostile } },
+      salt
+    );
+    assert.deepEqual(registration.extensions, { prf: { eval: { first: encode(salt) } } });
+
+    // The body for the server is stripped by construction; the client keeps the output.
+    const output = prf(id, salt);
+    const browser = {
+      id: encode(id),
+      rawId: new Uint8Array(id).buffer,
+      type: "public-key",
+      getClientExtensionResults: () => ({ prf: { results: { first: output } } }),
+      toJSON: () =>
+        credential(id, { prf: { results: { first: encode(output) } }, credProps: { rk: true } }),
+    };
+    const { body, prf: kept } = splitCredential(browser);
+    assert.equal(JSON.stringify(body).includes(encode(output)), false);
+    assert.deepEqual(body["clientExtensionResults"], { credProps: { rk: true } });
+    assert.equal(kept.clientExtensionResults?.prf?.results?.first, encode(output));
+    const header: Header = { ...created, epoch: 1 };
+    assert.equal(openWithSecurityKey(header, kept, 1).keys, keys);
+    const json = splitCredential(credential(id, { prf: { results: { first: encode(output) } } }));
+    assert.equal(JSON.stringify(json.body).includes(encode(output)), false);
+    assert.deepEqual(readAsserted(json.prf).output, output);
+    assert.throws(
+      () => splitCredential({ ...browser, toJSON: undefined }),
+      (error) => isVaultError(error, "Invalid")
+    );
+  });
+
+  test("no credential, or another kind, is NoPrf", () => {
+    for (const nothing of [null, { id: "x", type: "password" }]) {
+      for (const read of [readCreated, readAsserted, splitCredential]) {
+        assert.throws(
+          () => read(nothing),
+          (error) => isVaultError(error, "NoPrf")
+        );
+      }
+    }
+  });
+
+  test("new slots need a relying party id", () => {
+    const keys = generateKeys();
+    const id = new Uint8Array(20).fill(5);
+    const salt = newPrfSalt();
+    for (const rpId of ["", "Example.com", "intranet", "192.0.2.1", undefined]) {
+      assert.throws(
+        () => securityKeySlot(keys, newSlotId(), "Key", id, salt, prf(id, salt), rpId as string),
+        (error) => isVaultError(error, "Invalid"),
+        String(rpId)
+      );
+    }
   });
 });

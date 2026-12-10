@@ -37,7 +37,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, MfaCipher, MfaCrypto, Provider};
 use rsauth::testing::FakeKeys;
-use rsauth::vault::{Header, KdfParams, Keys, RecoveryKey, Secret, Slot, encoding, new_id, unlock};
+use rsauth::vault::{
+    Header, KdfParams, Keys, RecoveryKey, Secret, Slot, encoding, new_id, new_prf_salt, prf, unlock,
+};
 use rsauth::{
     AuthConfig, AuthError, AuthMethod, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount,
     NewVault, Page, PasswordService, Principal, Registration, Role, RsAuth, SignIn, SlotInput,
@@ -58,8 +60,12 @@ const DATABASE_PREFIX: &str = "rsauth_upgrade";
 
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
 /// added `microsoft`, format 3 added `vault`, format 4 added `mfa`, format 5 added `passkeys`,
-/// format 6 added `opaque`.
-const FORMAT: u64 = 6;
+/// format 6 added `opaque`, format 7 added a security key slot bound to a relying party id
+/// (`securityKeySlot`, `prfOutput`, `rpId`) to `vault`.
+const FORMAT: u64 = 7;
+
+/// The relying party id of the vault's security key slot.
+const VAULT_RP_ID: &str = "vault.example.com";
 
 /// The OPAQUE server setup of the harness (`AUTH_OPAQUE_SETUP`, test data): `seed` and `check`
 /// must use the same one, since every OPAQUE record depends on it.
@@ -439,6 +445,14 @@ fn slot_input(slot: &Slot) -> Result<SlotInput> {
         slot.label.clone(),
         slot.wrap.clone(),
     );
+    let input = match (&slot.prf_salt, &slot.credential_id) {
+        (Some(salt), Some(id)) => input.security_key(salt.clone(), id.clone()),
+        _ => input,
+    };
+    let input = match &slot.rp_id {
+        Some(rp_id) => input.rp_id(rp_id.clone()),
+        None => input,
+    };
     Ok(match &slot.kdf {
         Some(kdf) => input.kdf(KdfInput::new(
             kdf.alg.clone(),
@@ -482,17 +496,28 @@ fn to_header(vault: &Vault) -> Result<Header> {
     })
 }
 
-/// Creates the vault of `username` with the client library: a passphrase slot and a recovery key
-/// slot. Returns its manifest entry.
+/// Creates the vault of `username` with the client library: a passphrase slot, a recovery key
+/// slot, and a security key slot bound to [`VAULT_RP_ID`] (with a made-up PRF output). Returns
+/// its manifest entry.
 async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result<Vec<Value>> {
     let service = auth.vault().ok_or("upgrade.config.invalid vault is off")?;
     let mut random = random();
     let keys = Keys::generate(&mut random);
     let recovery = RecoveryKey::generate(&mut random);
-    let (first, second) = (new_id(&mut random), new_id(&mut random));
+    let (first, second, third) = (
+        new_id(&mut random),
+        new_id(&mut random),
+        new_id(&mut random),
+    );
+    let mut credential = [0u8; 32];
+    random(&mut credential);
+    let mut output = [0u8; 32];
+    random(&mut output);
+    let target = prf::Target::new(&credential, &new_prf_salt(&mut random))?;
     let slots = vec![
         keys.passphrase(&mut random, &first, "Passphrase", VAULT_PASSPHRASE)?,
         keys.recovery(&mut random, &second, "Paper", &recovery)?,
+        keys.security_key(&mut random, &third, "Key", &target, &output, VAULT_RP_ID)?,
     ];
     let request = keys.create(slots, 1)?;
     let inputs = request
@@ -521,6 +546,9 @@ async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result
         "passphraseSlot": first,
         "recoveryKey": recovery.format(),
         "recoverySlot": second,
+        "securityKeySlot": third,
+        "prfOutput": encoding::encode(&output),
+        "rpId": VAULT_RP_ID,
     })])
 }
 
@@ -840,6 +868,32 @@ async fn check_microsoft(service: &AuthService, manifest: &Value) -> Result {
 
 /// The key vault `seed` stored (format 3 and later) is unchanged, its seal verifies, it unlocks
 /// with the passphrase and with the recovery key, and it still accepts a change.
+/// From format 7: the security key slot `seed` stored is still bound to its relying party id, is
+/// offered there, and unlocks with its PRF output.
+fn check_vault_key(header: &Header, entry: &Value, keys: &Keys) -> Result {
+    let Some(id) = entry["securityKeySlot"].as_str() else {
+        return Ok(());
+    };
+    let rp_id = text(entry, "rpId")?;
+    let slot = header
+        .slots
+        .iter()
+        .find(|slot| slot.id == id)
+        .ok_or_else(|| format!("slot {id} is gone"))?;
+    if slot.rp_id.as_deref() != Some(rp_id) || !slot.serves(rp_id) {
+        return Err(format!("slot {id} lost its relying party id {rp_id}").into());
+    }
+    if prf::Target::slots(rp_id, &header.slots)?.len() != 1 {
+        return Err(format!("slot {id} is not offered at {rp_id}").into());
+    }
+    let output = encoding::decode(text(entry, "prfOutput")?, "prfOutput")?;
+    let opened = unlock(header, id, &Secret::SecurityKey(&output), None, &[])?;
+    if opened.key() != keys.key() {
+        return Err(format!("slot {id} holds another key").into());
+    }
+    Ok(())
+}
+
 async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
     for entry in entries(manifest, "vault") {
         let username = text(&entry, "username")?;
@@ -905,6 +959,8 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
             "both slots hold the data key"
         );
         by_passphrase.check(&header)?;
+        check_vault_key(&header, &entry, &by_passphrase)
+            .map_err(|error| failed("security key slot", &error))?;
 
         let added = by_passphrase.recovery(&mut random(), &new_id(&mut random()), "Spare", &key)?;
         let (change, expected) = by_passphrase
