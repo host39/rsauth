@@ -8,10 +8,16 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# `OsRandom`: the operating system's generator (getrandom). Off for WebAssembly builds that
+# bring their own source.
+os = ["dep:getrandom"]
+
 [dependencies]
 argon2 = { workspace = true, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { workspace = true, features = ["alloc", "zeroize"] }
 data-encoding = { workspace = true, features = ["alloc"] }
+getrandom = { workspace = true, optional = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 serde = { workspace = true }

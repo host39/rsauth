@@ -8,7 +8,7 @@ use chrono::TimeDelta;
 use rsauth_core::{AuthConfig, AuthConfigBuilder, Clock, MfaConfig, Role, totp};
 use serde_json::{Value, json};
 
-use crate::support::{App, PASSWORD, delete, get, post};
+use crate::support::{App, PASSWORD, delete, get, patch, post};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -279,4 +279,24 @@ async fn wrong_codes_lock_the_second_step() {
         .await;
     locked.assert_error(StatusCode::TOO_MANY_REQUESTS, "MFA_LOCKED");
     assert_eq!(locked.headers["retry-after"], "900");
+}
+
+#[tokio::test]
+async fn vault_writes_ask_for_a_step_up() {
+    let app = App::with(on().vault(true)).await;
+    let token = app.root().await;
+    enroll(&app, &token).await;
+    app.fakes.clock.advance(TimeDelta::minutes(11));
+    let proof = rsauth_core::values::base64::encode(&[1; 32]);
+    let seal = rsauth_core::values::base64::encode(&[2; 32]);
+    let change = json!({ "epoch": 1, "proof": proof, "seal": seal, "remove": [] });
+    let refused = app
+        .send(patch("/auth/vault").token(&token).json(change))
+        .await;
+    refused.assert_error(StatusCode::UNAUTHORIZED, "STEP_UP_REQUIRED");
+    let disable = json!({ "epoch": 1, "proof": proof });
+    let refused = app
+        .send(post("/auth/vault/disable").token(&token).json(disable))
+        .await;
+    refused.assert_error(StatusCode::UNAUTHORIZED, "STEP_UP_REQUIRED");
 }

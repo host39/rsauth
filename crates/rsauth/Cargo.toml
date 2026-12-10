@@ -36,6 +36,8 @@ postgres = ["crypto", "migrate"]
 # In-memory fakes of every port (`rsauth::testing`), for application tests without Postgres.
 testing = ["rsauth-core/testing"]
 vault = ["dep:rsauth-vault"]
+# `rsauth::vault::OsRandom` (getrandom). Separate from `vault` so WebAssembly builds bring their own source.
+vault-os = ["vault", "rsauth-vault/os"]
 # The WebAuthn verifier of security keys and passkeys (`rsauth::webauthn`), on ring without
 # OpenSSL and without IO. Whether security keys are a second factor is decided at startup
 # (`AUTH_MFA_WEBAUTHN`); without this feature they cannot be turned on.

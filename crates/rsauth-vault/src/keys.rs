@@ -399,17 +399,56 @@ impl Keys {
     }
 
     /// Encrypts application data under the data key. The associated data is `label` (chosen by
-    /// the application, for example `my-app/record/v1`) framed with `fields` (for example the
-    /// key id, the record's kind, and its id), so a ciphertext never opens under another label
-    /// or other fields.
+    /// the application, for example `my-app/record/v1`) framed with `fields`, so a ciphertext
+    /// never opens under another label or other fields. Put everything that names the data in
+    /// `fields` (at least the record's kind and id): a server can otherwise swap two
+    /// ciphertexts under the same label. [`Keys::seal_record`] does that for records.
     pub fn encrypt(
         &self,
         source: &mut dyn Random,
         label: &str,
         fields: &[&[u8]],
         message: &[u8],
-    ) -> ([u8; NONCE_BYTES], Vec<u8>) {
+    ) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
         self.key.seal(source, message, &frame(label, fields))
+    }
+
+    /// [`Keys::encrypt`] bound to the key id, `kind`, and `id`, so a record never opens as
+    /// another record, another kind, or under another key.
+    pub fn seal_record(
+        &self,
+        source: &mut dyn Random,
+        label: &str,
+        kind: &str,
+        id: &str,
+        message: &[u8],
+    ) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
+        let kid = self.kid.to_string();
+        self.encrypt(
+            source,
+            label,
+            &[kid.as_bytes(), kind.as_bytes(), id.as_bytes()],
+            message,
+        )
+    }
+
+    /// Opens what [`Keys::seal_record`] made with the same label, kind, and id; anything else
+    /// is `Damaged`.
+    pub fn open_record(
+        &self,
+        label: &str,
+        kind: &str,
+        id: &str,
+        nonce: &[u8; NONCE_BYTES],
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let kid = self.kid.to_string();
+        self.decrypt(
+            label,
+            &[kid.as_bytes(), kind.as_bytes(), id.as_bytes()],
+            nonce,
+            sealed,
+        )
     }
 
     /// Decrypts what [`Keys::encrypt`] made with the same label and fields.

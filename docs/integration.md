@@ -992,7 +992,7 @@ Creating a vault needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUT
 ```rust
 use rsauth::vault::{Keys, NewVault, RecoveryKey, new_id};
 
-let mut random = |bytes: &mut [u8]| getrandom::fill(bytes).expect("secure randomness");
+let mut random = rsauth::vault::OsRandom; // feature `vault-os`: the operating system's generator; never a fixed stream
 
 // A new data key (32 bytes) and key id (16 bytes), made on this device.
 let keys = Keys::generate(&mut random);
@@ -1077,17 +1077,18 @@ Then the application re-encrypts its records under `fresh` and drops the old key
 
 ### Encrypt Records
 
-`Keys::encrypt` seals a record with XChaCha20-Poly1305 under the data key. The associated data is a label of the application's choosing framed with fields, so a ciphertext never opens under another label, key, or record:
+`Keys::seal_record` seals a record with XChaCha20-Poly1305 under the data key, bound to a label of the application's choosing, the key id, the record's kind, and its id, so a ciphertext never opens under another label, key, kind, or record (a server cannot swap two rows):
 
 ```rust
 use rsauth::vault::encoding::encode;
 
-let fields: [&[u8]; 2] = [keys.kid().bytes().as_slice(), widget_id.as_bytes()];
-let (nonce, sealed) = keys.encrypt(&mut random, "my-app/widget/v1", &fields, widget_json.as_bytes());
+let (nonce, sealed) = keys.seal_record(&mut random, "my-app/record/v1", "widgets", &widget_id, widget_json.as_bytes())?;
 // Store encode(&nonce), encode(&sealed), and the key id (keys.kid().to_string()) in the widgets row.
 
-let plain = keys.decrypt("my-app/widget/v1", &fields, &nonce, &sealed)?; // VaultError::Damaged if anything differs
+let plain = keys.open_record("my-app/record/v1", "widgets", &widget_id, &nonce, &sealed)?; // VaultError::Damaged if anything differs
 ```
+
+`Keys::encrypt` and `Keys::decrypt` take the fields themselves; put everything that names the data in them, at least its kind and id.
 
 On the application's server, ask RsAuth which key is current and refuse everything else while a vault exists:
 
