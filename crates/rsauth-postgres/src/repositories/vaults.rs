@@ -274,17 +274,49 @@ impl VaultRepository for SqlxVaultRepository {
         epoch: i64,
         created_at: DateTime<Utc>,
     ) -> AuthResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(internal("rsauth.vaults.delete.failed"))?;
         let deleted = sqlx::query(
             "DELETE FROM auth.vaults WHERE user_id = $1 AND epoch = $2 AND created_at = $3",
         )
         .bind(user.as_uuid())
         .bind(epoch)
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal("rsauth.vaults.delete.failed"))?
         .rows_affected();
-        Ok(deleted > 0)
+        if deleted == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO auth.vault_epochs (retired_at, epoch, user_id) VALUES (now(), $2, $1) \
+             ON CONFLICT (user_id) DO UPDATE \
+             SET epoch = GREATEST(auth.vault_epochs.epoch, excluded.epoch), \
+                 retired_at = excluded.retired_at",
+        )
+        .bind(user.as_uuid())
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal("rsauth.vaults.retire.failed"))?;
+        tx.commit()
+            .await
+            .map_err(internal("rsauth.vaults.delete.failed"))?;
+        Ok(true)
+    }
+
+    async fn retired(&self, user: UserId) -> AuthResult<i64> {
+        let epoch: Option<i64> =
+            sqlx::query_scalar("SELECT epoch FROM auth.vault_epochs WHERE user_id = $1")
+                .bind(user.as_uuid())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal("rsauth.vaults.retired.failed"))?;
+        Ok(epoch.unwrap_or(0))
     }
 
     async fn touch(&self, user: UserId, slot: SlotId, at: DateTime<Utc>) -> AuthResult<bool> {

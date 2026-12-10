@@ -40,14 +40,26 @@ pub struct NewVault {
     pub verifier: String,
     pub seal: String,
     pub slots: Vec<Slot>,
+    /// The start epoch the seal covers; left out of the body when 1, so servers from before
+    /// start epochs still accept it.
+    #[serde(default = "first", skip_serializing_if = "is_first")]
+    pub epoch: i64,
+}
+
+fn first() -> i64 {
+    1
+}
+
+fn is_first(epoch: &i64) -> bool {
+    *epoch == 1
 }
 
 impl NewVault {
-    /// The header the server stores for this request (epoch 1).
+    /// The header the server stores for this request (at `epoch`).
     pub fn header(&self) -> Header {
         Header {
             kid: self.kid.clone(),
-            epoch: 1,
+            epoch: self.epoch,
             verifier: self.verifier.clone(),
             seal: self.seal.clone(),
             slots: sorted(self.slots.clone()),
@@ -318,17 +330,23 @@ impl Keys {
         }
     }
 
-    /// The request that creates a vault with `slots` (at least one). Labels are trimmed as the
-    /// server requires.
-    pub fn create(&self, slots: Vec<Slot>) -> Result<NewVault, VaultError> {
+    /// The request that creates a vault with `slots` (at least one), sealed for `epoch`: the
+    /// higher of the server's start epoch (`GET /auth/vault/next`) and one above the highest
+    /// epoch this client stored for the account, so the rollback check never has to start
+    /// over for a new vault. Labels are trimmed as the server requires.
+    pub fn create(&self, slots: Vec<Slot>, epoch: i64) -> Result<NewVault, VaultError> {
+        if epoch < 1 {
+            return Err(VaultError::invalid("a vault starts at epoch 1 or later"));
+        }
         let slots = check_set(slots)?;
         let verifier = self.verifier();
-        let seal = self.seal(1, &verifier, &slots)?;
+        let seal = self.seal(epoch, &verifier, &slots)?;
         Ok(NewVault {
             kid: self.kid.to_string(),
             verifier,
             seal,
             slots: sorted(slots),
+            epoch,
         })
     }
 

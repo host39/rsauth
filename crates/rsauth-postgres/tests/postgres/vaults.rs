@@ -219,3 +219,52 @@ async fn a_recreated_vault_is_not_changed_by_a_late_save(pool: PgPool) {
     );
     assert_eq!(vaults.find(user.id).await.expect("read"), Some(new));
 }
+
+/// Deleting a vault records its epoch, keeps the highest one, and an account's deletion takes
+/// the record along.
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn deleted_vaults_leave_their_epoch(pool: PgPool) {
+    let users = SqlxUserRepository::new(pool.clone());
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let user = create(&users, "alice", Role::User).await;
+    assert_eq!(vaults.retired(user.id).await.expect("none"), 0);
+    let first = vault(user.id, 1).stamped(7, at(0), at(1));
+    vaults.insert(&first).await.expect("inserted");
+    // A refused delete records nothing.
+    assert!(
+        !vaults
+            .delete(user.id, 6, first.created_at)
+            .await
+            .expect("refused")
+    );
+    assert_eq!(vaults.retired(user.id).await.expect("none"), 0);
+    assert!(
+        vaults
+            .delete(user.id, 7, first.created_at)
+            .await
+            .expect("deleted")
+    );
+    assert_eq!(vaults.retired(user.id).await.expect("seven"), 7);
+    // A lower epoch (a client that started at 1) never lowers the record.
+    let second = vault(user.id, 2).stamped(1, at(2), at(2));
+    vaults.insert(&second).await.expect("inserted");
+    assert!(
+        vaults
+            .delete(user.id, 1, second.created_at)
+            .await
+            .expect("deleted")
+    );
+    assert_eq!(vaults.retired(user.id).await.expect("still seven"), 7);
+    let third = vault(user.id, 3).stamped(9, at(3), at(3));
+    vaults.insert(&third).await.expect("inserted");
+    assert!(
+        vaults
+            .delete(user.id, 9, third.created_at)
+            .await
+            .expect("deleted")
+    );
+    assert_eq!(vaults.retired(user.id).await.expect("nine"), 9);
+    assert!(users.delete(user.id).await.expect("account deleted"));
+    assert_eq!(vaults.retired(user.id).await.expect("gone"), 0);
+}

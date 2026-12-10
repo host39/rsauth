@@ -54,6 +54,7 @@ import type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 import type { UserResponse } from "#generated/UserResponse";
 import type { UserRole } from "#generated/UserRole";
 import type { VaultKdf } from "#generated/VaultKdf";
+import type { VaultNextResponse } from "#generated/VaultNextResponse";
 import type { VaultResponse } from "#generated/VaultResponse";
 import type { VaultSlotKind } from "#generated/VaultSlotKind";
 import type { VaultSlotRequest } from "#generated/VaultSlotRequest";
@@ -110,6 +111,7 @@ export type { UpdateUserRequest } from "#generated/UpdateUserRequest";
 export type { UserResponse } from "#generated/UserResponse";
 export type { UserRole } from "#generated/UserRole";
 export type { VaultKdf } from "#generated/VaultKdf";
+export type { VaultNextResponse } from "#generated/VaultNextResponse";
 export type { VaultResponse } from "#generated/VaultResponse";
 export type { VaultSlotKind } from "#generated/VaultSlotKind";
 export type { VaultSlotRequest } from "#generated/VaultSlotRequest";
@@ -168,6 +170,7 @@ export const authRoutes = {
   emailSetup: "/auth/email/setup",
   vault: "/auth/vault",
   rotateVault: "/auth/vault/rotate",
+  vaultNext: "/auth/vault/next",
   disableVault: "/auth/vault/disable",
   vaultSlotUsed: (id: string) => `/auth/vault/slots/${encodeURIComponent(id)}/used`,
   mfaVerify: "/auth/mfa/verify",
@@ -836,6 +839,7 @@ export const createVaultRequestSchema = z.strictObject({
   verifier: base64url,
   seal: base64url,
   slots: z.array(vaultSlotRequestSchema).min(1).max(24),
+  epoch: z.number().int().min(1).optional(),
 }) satisfies z.ZodType<CreateVaultRequest>;
 
 /** `PATCH /auth/vault` */
@@ -886,6 +890,10 @@ export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
 export const userListBodySchema = listResponseSchema(userResponseSchema);
 /** `GET`, `POST`, and `PATCH /auth/vault`, and `POST /auth/vault/rotate` */
 export const vaultBodySchema = detailsResponseSchema(vaultResponseSchema);
+/** `GET /auth/vault/next` */
+export const vaultNextBodySchema = detailsResponseSchema(
+  z.object({ epoch: z.number().int().min(1) }) satisfies z.ZodType<VaultNextResponse>
+);
 /** `POST /auth/login` and `POST /auth/email/verify` (`202`, while a second step is needed) */
 export const mfaChallengeBodySchema = detailsResponseSchema(mfaChallengeResponseSchema);
 /** `POST /auth/mfa/totp/begin` */

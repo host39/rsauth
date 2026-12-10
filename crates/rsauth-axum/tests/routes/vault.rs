@@ -126,6 +126,37 @@ async fn creates_reads_changes_and_disables() {
 }
 
 #[tokio::test]
+async fn a_vault_created_again_starts_above_the_old_epoch() {
+    let (app, token) = vault_app().await;
+    let reply = app.send(get("/auth/vault/next").token(&token)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["data"]["epoch"], 1);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(body(&app)))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let disable = json!({ "epoch": 1, "proof": proof(1) });
+    let reply = app
+        .send(post("/auth/vault/disable").token(&token).json(disable))
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let reply = app.send(get("/auth/vault/next").token(&token)).await;
+    assert_eq!(reply.body["data"]["epoch"], 2);
+    let mut again = body(&app);
+    again["epoch"] = json!(1);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(again.clone()))
+        .await;
+    reply.assert_error(StatusCode::CONFLICT, "VAULT_CONFLICT");
+    again["epoch"] = json!(2);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(again))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body["data"]["epoch"], 2);
+}
+
+#[tokio::test]
 async fn rotation_swaps_the_key() {
     let (app, token) = vault_app().await;
     app.send(post("/auth/vault").token(&token).json(body(&app)))

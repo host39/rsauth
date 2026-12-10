@@ -105,7 +105,8 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// A new vault at epoch 1, created and updated at `at`.
+    /// A new vault at epoch 1, created and updated at `at`; [`Vault::stamped`] sets another
+    /// start epoch.
     pub fn new(
         user_id: UserId,
         kid: Kid,

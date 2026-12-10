@@ -53,7 +53,14 @@ export type Header = {
 };
 
 /** The `POST /auth/vault` body. */
-export type NewVault = { kid: string; verifier: string; seal: string; slots: Slot[] };
+export type NewVault = {
+  kid: string;
+  verifier: string;
+  seal: string;
+  slots: Slot[];
+  /** Left out when 1. */
+  epoch?: number;
+};
 
 /** The `PATCH /auth/vault` body. Holds the proof of key possession: keep it out of logs. */
 export type Change = {
@@ -157,9 +164,13 @@ export function securityKeySlot(
   return wasm.securityKeySlot(keys, id, label, credentialId, prfSalt, output);
 }
 
-/** The `POST /auth/vault` body that creates a vault with `slots` (at least one). */
-export function createVault(keys: Keys, slots: Slot[]): NewVault {
-  return wasm.createVault(keys, slots);
+/**
+ * The `POST /auth/vault` body that creates a vault with `slots` (at least one), sealed for
+ * `epoch`: the higher of `GET /auth/vault/next` and one above the highest epoch stored for the
+ * account, so the rollback check never starts over for a new vault.
+ */
+export function createVault(keys: Keys, slots: Slot[], epoch: number): NewVault {
+  return wasm.createVault(keys, slots, epoch);
 }
 
 /**

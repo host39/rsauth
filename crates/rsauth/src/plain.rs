@@ -654,7 +654,13 @@ async fn the_client_library_and_the_service_agree() {
         keys.recovery(&mut random, &second, "Safe", &recovery)
             .expect("slot"),
     ];
-    let request = keys.create(slots).expect("request");
+    let start = auth
+        .vault()
+        .expect("vault on")
+        .next(&caller)
+        .await
+        .expect("start epoch");
+    let request = keys.create(slots, start).expect("request");
     let vault = auth
         .vault()
         .expect("vault on")
@@ -665,7 +671,8 @@ async fn the_client_library_and_the_service_agree() {
                 request.verifier.clone(),
                 request.seal.clone(),
                 request.slots.iter().map(input).collect(),
-            ),
+            )
+            .epoch(request.epoch),
         )
         .await
         .expect("stored");

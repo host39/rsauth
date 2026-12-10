@@ -1005,8 +1005,11 @@ let id = new_id(&mut random);
 let recovery_slot = keys.recovery(&mut random, &id, "Recovery key", &recovery)?;
 
 // Show `recovery.format()` once, and ask the person to store it. It cannot be shown again.
-// The body of POST /auth/vault (JSON, camelCase), sealed for epoch 1:
-let request: NewVault = keys.create(vec![passphrase_slot, recovery_slot])?;
+// The body of POST /auth/vault (JSON, camelCase), sealed for the start epoch: the higher of
+// `epoch` from GET /auth/vault/next (`VaultService::next`) and one above the highest epoch
+// this device stored for the account (so its rollback check carries over to the new vault).
+let start = next.max(seen.map_or(1, |seen| seen + 1));
+let request: NewVault = keys.create(vec![passphrase_slot, recovery_slot], start)?;
 let body = serde_json::to_string(&request)?;
 
 // Keep the keys on this device if it should stay unlocked: `kid.key` in base64url, for the secret store.

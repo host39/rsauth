@@ -187,7 +187,7 @@ impl SlotInput {
     }
 }
 
-/// A new vault: key id, verifier, the seal for epoch 1, and at least one slot.
+/// A new vault: key id, verifier, the seal for its start epoch, and at least one slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct NewVault {
@@ -195,6 +195,9 @@ pub struct NewVault {
     pub verifier: String,
     pub seal: String,
     pub slots: Vec<SlotInput>,
+    /// The epoch the vault starts at, above the account's retired epoch
+    /// ([`VaultService::next`]). `None` starts at 1, as clients before it did.
+    pub epoch: Option<i64>,
 }
 
 impl NewVault {
@@ -209,7 +212,14 @@ impl NewVault {
             verifier: verifier.into(),
             seal: seal.into(),
             slots,
+            epoch: None,
         }
+    }
+
+    /// Starts the vault at `epoch` instead of 1.
+    pub fn epoch(mut self, epoch: i64) -> Self {
+        self.epoch = Some(epoch);
+        self
     }
 }
 
@@ -348,9 +358,20 @@ impl VaultService {
             .ok_or(AuthError::VaultMissing)
     }
 
-    /// Creates the caller's vault at epoch 1. Needs a sign-in within
+    /// The epoch a new vault of the caller starts at: one above the current vault's epoch, or
+    /// above the last disabled vault's, so the epoch never goes back for the life of the
+    /// account and clients keep their rollback check across a new vault.
+    pub async fn next(&self, principal: &Principal) -> AuthResult<i64> {
+        approved(principal)?;
+        let current = self.vaults.status(principal.user_id).await?;
+        let retired = self.vaults.retired(principal.user_id).await?;
+        next(current.map_or(0, |status| status.epoch).max(retired))
+    }
+
+    /// Creates the caller's vault at `input.epoch` (1 when absent). Needs a sign-in within
     /// `AUTH_RECENT_SIGNIN_MINUTES` (`ReauthRequired`), since no key proves the caller yet;
-    /// `VaultExists` when the caller has one; `Validation` for a bad value or slot set.
+    /// `VaultExists` when the caller has one; `VaultConflict` when the epoch is not above the
+    /// last disabled vault's ([`VaultService::next`]); `Validation` for a bad value or slot set.
     pub async fn create(&self, principal: &Principal, input: NewVault) -> AuthResult<Vault> {
         approved(principal)?;
         let now = self.clock.now();
@@ -359,7 +380,16 @@ impl VaultService {
             return Err(AuthError::ReauthRequired);
         }
         self.step.check(principal).await?;
-        let vault = build(principal.user_id, &input, "", now)?;
+        let mut vault = build(principal.user_id, &input, "", now)?;
+        if let Some(epoch) = input.epoch {
+            if epoch < 1 {
+                return Err(AuthError::validation("epoch", "Must be at least 1."));
+            }
+            if epoch <= self.vaults.retired(principal.user_id).await? {
+                return Err(AuthError::VaultConflict);
+            }
+            vault.epoch = epoch;
+        }
         if !self.vaults.insert(&vault).await? {
             return Err(AuthError::VaultExists);
         }

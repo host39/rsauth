@@ -74,7 +74,7 @@ fn vault() -> Vault {
             .expect("recovery slot"),
         passphrase_slot(&keys, &mut random),
     ];
-    let header = keys.create(slots).expect("request").header();
+    let header = keys.create(slots, 1).expect("request").header();
     Vault {
         keys,
         recovery,
@@ -475,7 +475,7 @@ fn legacy_schemes_open_through_their_handler() {
         prf_salt: None,
         credential_id: None,
     };
-    let header = keys.create(vec![slot]).expect("request").header();
+    let header = keys.create(vec![slot], 1).expect("request").header();
     let error = unlock(
         &header,
         RECOVERY_ID,
