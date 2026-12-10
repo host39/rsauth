@@ -58,6 +58,21 @@ impl StepUp {
     /// `MfaEnrollmentRequired` (it enrolls first, which needs no step-up), and any other account
     /// passes.
     pub(crate) async fn check(&self, principal: &Principal) -> AuthResult<()> {
+        self.gate(principal, true).await
+    }
+
+    /// The check of administrator reads: the caller's session must meet the sign-in policy as
+    /// it stands now, at any age. Passes as [`StepUp::check`] does, but for an `aal2` session
+    /// however long ago it signed in or stepped up; so an account of a role in
+    /// `AUTH_MFA_REQUIRED_ROLES` (or one with a confirmed factor) whose session predates the
+    /// policy fails with `MfaEnrollmentRequired` (or `StepUpRequired`) until it enrolls or steps
+    /// up, while a two-factor session does not need a fresh step-up for every read.
+    pub(crate) async fn assure(&self, principal: &Principal) -> AuthResult<()> {
+        self.gate(principal, false).await
+    }
+
+    /// [`StepUp::check`] (`recent` set) and [`StepUp::assure`].
+    async fn gate(&self, principal: &Principal, recent: bool) -> AuthResult<()> {
         let Some(mfa) = self.repo()? else {
             return Ok(());
         };
@@ -69,7 +84,7 @@ impl StepUp {
             return Ok(());
         };
         if principal.assurance >= Assurance::Aal2
-            && principal.signed_in_within(self.recent, self.clock.now())
+            && (!recent || principal.signed_in_within(self.recent, self.clock.now()))
         {
             return Ok(());
         }

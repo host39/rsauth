@@ -25,14 +25,15 @@ pub struct AdminService {
     hasher: Option<Arc<dyn PasswordHasher>>,
     /// Present only while a method that issues sessions (password, OpenID Connect) is enabled.
     sessions: Option<Arc<dyn SessionRepository>>,
-    /// The step-up check of administrator writes while `AUTH_MFA` is on.
+    /// The step-up check of administrator writes and reads while `AUTH_MFA` is on.
     step: StepUp,
 }
 
 impl AdminService {
     /// Administration over `ports`, with the password operations only while `config` enables
     /// password sign-in. While two-factor authentication is on, writes (create, update,
-    /// approve, delete, unlock) need a step-up from an administrator with a second factor.
+    /// approve, delete, unlock) need a step-up from an administrator with a second factor, and
+    /// reads (list, get) a session that meets the sign-in policy.
     pub fn new(ports: Ports, config: &AuthConfig) -> Self {
         let password = config.enabled(AuthMethod::Password);
         let step = StepUp::new(&ports, config);
@@ -45,14 +46,21 @@ impl AdminService {
         }
     }
 
-    /// A page of accounts ordered by username, plus the total count.
+    /// A page of accounts ordered by username, plus the total count. While two-factor
+    /// authentication is on, the administrator's session must meet the sign-in policy: an
+    /// administrator with a factor needs an `aal2` session (`StepUpRequired`), and one without a
+    /// factor whose role requires one enrolls first (`MfaEnrollmentRequired`); unlike writes, an
+    /// `aal2` session of any age passes.
     pub async fn list(&self, actor: &Principal, page: Page) -> AuthResult<(Vec<User>, u64)> {
         administrator(actor)?;
+        self.step.assure(actor).await?;
         self.users.list(page).await
     }
 
+    /// One account; the administrator's session is checked as for [`AdminService::list`].
     pub async fn get(&self, actor: &Principal, id: UserId) -> AuthResult<User> {
         administrator(actor)?;
+        self.step.assure(actor).await?;
         self.fetch(id).await
     }
 

@@ -16,7 +16,7 @@ use crate::entities::{
 use crate::error::{AuthError, AuthResult};
 use crate::services::inputs::{MfaProof, SignedIn};
 use crate::services::mfa::{Binding, Check, Keys, MfaService, reject};
-use crate::values::{Assurance, AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId};
+use crate::values::{AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId};
 
 /// How long a ceremony stays open; also the `timeout` the browser gets.
 const CEREMONY: TimeDelta = TimeDelta::minutes(5);
@@ -165,7 +165,9 @@ impl MfaService {
     /// since the challenge) run first, and the key is stored and the challenge consumed in one
     /// transaction, which also refuses when the account has a primary factor by now, so a spent,
     /// expired, or revoked challenge never plants a key. Every session and challenge of the
-    /// account is revoked, and the answer is an `aal2` session.
+    /// account is revoked, and the answer is an `aal2` session. The sign-in checks run again
+    /// after the key is stored and once more after the session is, so a change that lands
+    /// meanwhile leaves no session.
     pub async fn enroll_key(
         &self,
         challenge: &str,
@@ -211,9 +213,7 @@ impl MfaService {
             "rsauth.mfa.enrolled"
         );
         let methods = vec![challenge.method, AuthMethod::WebAuthn];
-        self.sessions
-            .establish(user, methods, Assurance::Aal2, client)
-            .await
+        self.establish(user, &challenge, methods, client).await
     }
 
     /// The caller's security keys, oldest first. `Forbidden` without a session of a covered

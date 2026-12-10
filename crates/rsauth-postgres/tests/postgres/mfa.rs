@@ -1,7 +1,8 @@
 //! `SqlxMfaRepository`: authenticators confirm and advance only to a newer time step (one of two
 //! parallel requests with the same step wins), recovery codes work once and only with a
 //! confirmed authenticator, challenges are consumed once, the second-step lockout follows the
-//! password lockout's steps, a step-up raises the session, and deleting an account takes it all.
+//! password lockout's steps (parallel checks never pass its threshold), a step-up raises the
+//! session, and deleting an account takes it all.
 
 use std::sync::Arc;
 
@@ -440,6 +441,33 @@ async fn the_second_step_locks_like_the_password_lockout(pool: PgPool) {
         missing,
         Err(rsauth_core::AuthError::NotFound { .. })
     ));
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn concurrent_reservations_never_pass_the_threshold(pool: PgPool) {
+    let repo = SqlxMfaRepository::new(pool.clone());
+    let user = account(&pool, "alice").await;
+    // Twice: with no record yet, and with a record whose failures are no longer in the window.
+    for minute in [0, 30] {
+        let (now, since) = (at(minute), at(minute) - TimeDelta::minutes(15));
+        let mut tasks = JoinSet::new();
+        for _ in 0..12 {
+            let repo = repo.clone();
+            tasks.spawn(async move { repo.reserve(user.id, now, since, 5).await });
+        }
+        let results = tasks.join_all().await;
+        let mut counts: Vec<u32> = results
+            .iter()
+            .filter_map(|result| match result {
+                Ok(Reservation::Granted(lockout)) => Some(lockout.failed_count),
+                Ok(Reservation::Refused(_)) => None,
+                Err(error) => panic!("{error:?}"),
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2, 3, 4, 5], "at minute {minute}");
+    }
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

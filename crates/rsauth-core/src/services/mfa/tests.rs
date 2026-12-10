@@ -19,7 +19,7 @@ use crate::ports::{Clock, MfaCrypto, MfaRepository};
 use crate::services::fixture::{Harness, PASSWORD, SETUP, client, client_at};
 use crate::services::{AuthService, NewAccount, SignIn};
 use crate::testing::Fakes;
-use crate::values::{Password, Role, SessionId};
+use crate::values::{Page, Password, Role, SessionId};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const OTHER_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
@@ -1402,6 +1402,74 @@ async fn a_required_role_without_a_factor_enrolls_before_sensitive_operations() 
             .expect("summary")
             .required
     );
+}
+
+#[tokio::test]
+async fn administrator_reads_need_a_session_that_meets_the_policy() {
+    let (harness, mfa) =
+        harness(MfaConfig::builder(KEY).required_roles(vec![Role::Administrator])).await;
+    // A session that predates the policy: a required role without a factor reads nothing.
+    let first = harness.register("root").await.expect("registers");
+    let root = harness.principal(&first).await;
+    let list = harness.admin.list(&root, Page::default()).await;
+    assert!(
+        matches!(list, Err(AuthError::MfaEnrollmentRequired)),
+        "{list:?}"
+    );
+    let get = harness.admin.get(&root, root.user_id).await;
+    assert!(
+        matches!(get, Err(AuthError::MfaEnrollmentRequired)),
+        "{get:?}"
+    );
+    // Enrolling raises the session: reads pass, and keep passing once the step-up is old,
+    // while writes need a fresh one.
+    enroll(&harness, &mfa, &root).await;
+    let root = harness.principal(&first).await;
+    harness
+        .admin
+        .list(&root, Page::default())
+        .await
+        .expect("enrolled");
+    harness.fakes.clock.advance(TimeDelta::minutes(11));
+    let root = harness.principal(&first).await;
+    harness
+        .admin
+        .get(&root, root.user_id)
+        .await
+        .expect("an old aal2 session reads");
+    let write = harness.admin.unlock(&root, root.user_id).await;
+    assert!(matches!(write, Err(AuthError::StepUpRequired)), "{write:?}");
+    // An `aal1` session of an account with a factor (from before MFA was on) steps up first.
+    let mut downgraded = root.clone();
+    downgraded.assurance = Assurance::Aal1;
+    let list = harness.admin.list(&downgraded, Page::default()).await;
+    assert!(matches!(list, Err(AuthError::StepUpRequired)), "{list:?}");
+    // A method MFA does not cover reads as before.
+    let mut provider = downgraded.clone();
+    provider.method = AuthMethod::Oidc;
+    provider.session_id = None;
+    harness
+        .admin
+        .list(&provider, Page::default())
+        .await
+        .expect("not covered");
+}
+
+#[tokio::test]
+async fn administrator_reads_of_a_role_without_the_policy_need_no_factor() {
+    let (harness, _mfa) = on().await;
+    let root = harness.root().await;
+    assert_eq!(root.assurance, Assurance::Aal1);
+    harness
+        .admin
+        .list(&root, Page::default())
+        .await
+        .expect("no factor, none required");
+    harness
+        .admin
+        .get(&root, root.user_id)
+        .await
+        .expect("no factor, none required");
 }
 
 #[tokio::test]
