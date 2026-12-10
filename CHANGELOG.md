@@ -122,6 +122,14 @@ Security keys and passkeys (WebAuthn) as a second factor and for step-up, severa
 
 - `AuthService::register`, `login`, `logout`, `change_password`, `sessions`, `revoke`, and `revoke_others`: use the same methods on `RsAuth::password()` (or `AuthService::password()`). They still work while password sign-in is on and fail with `METHOD_DISABLED` otherwise.
 
+### Security
+
+- OpenID Connect: an ID token is remembered as exchanged by its signed part (header and claims), not its whole text. An ES256 or ES384 signature has a second valid form (`s` and `n - s`), so a copy of an exchanged token with its signature re-encoded could mint a second session. Tokens exchanged before the upgrade are remembered under the old key, so such a copy of one of those still works once until it expires.
+- `AdminService` refuses a pending account (`ACCOUNT_PENDING`) whatever its role, so code that identifies callers with `AuthService::identify` (which admits pending accounts) gives a pending administrator no rights. The axum guard already refused them.
+- The in-memory per-IP limiters (`LoginGuard`, `RateLimiter`) no longer drop the oldest live counter when their map is full: new addresses share one overflow counter instead, so a client with many addresses cannot reset its own.
+- Vault writes check the vault's creation time as well as its epoch: a change or disable that read a vault which was then disabled and created again (back at epoch 1) no longer overwrites or deletes the new one. `VaultRepository::delete` takes the vault's `created_at`, and `VaultRepository::save` must compare `vault.created_at` (breaking for applications with their own vault repository).
+- `@rsauth/vault` `check` throws `Invalid` for a `seen` epoch that is not a whole number from 0 (for example `undefined`), which used to turn the rollback check off.
+
 ### Upgrade Notes
 
 - Schema: expand only. Adds `auth.identities` and the nullable `auth.users.pending_since`; rolling back to 0.1.0 with `allow_newer_schema(true)` is safe. Version 0.1.0 does not know pending accounts: it shows them as plain accounts, and they cannot sign in there (they have no password). This release may be skipped.

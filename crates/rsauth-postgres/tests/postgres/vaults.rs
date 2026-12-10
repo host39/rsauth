@@ -122,8 +122,14 @@ async fn saves_are_guarded_by_the_epoch(pool: PgPool) {
         Some(next.clone())
     );
     assert!(!vaults.save(&next, 1).await.expect("stale now"));
-    assert!(!vaults.delete(user.id, 1).await.expect("stale"));
-    assert!(vaults.delete(user.id, 2).await.expect("deleted"));
+    assert!(!vaults.delete(user.id, 1, at(0)).await.expect("stale"));
+    assert!(
+        !vaults
+            .delete(user.id, 2, at(9))
+            .await
+            .expect("another vault")
+    );
+    assert!(vaults.delete(user.id, 2, at(0)).await.expect("deleted"));
     assert_eq!(vaults.find(user.id).await.expect("read"), None);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth.vault_slots")
         .fetch_one(&pool)
@@ -182,4 +188,34 @@ async fn deleting_the_account_deletes_its_vault(pool: PgPool) {
     vaults.insert(&vault(user.id, 1)).await.expect("inserted");
     assert!(users.delete(user.id).await.expect("deleted"));
     assert_eq!(vaults.find(user.id).await.expect("read"), None);
+}
+
+/// A change that read a vault which was then disabled and created again (back at epoch 1) must
+/// not overwrite the new vault, nor delete it.
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_recreated_vault_is_not_changed_by_a_late_save(pool: PgPool) {
+    let users = SqlxUserRepository::new(pool.clone());
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let user = create(&users, "alice", Role::User).await;
+    let old = vault(user.id, 1);
+    vaults.insert(&old).await.expect("inserted");
+    // A change reads the old vault, then the vault is disabled and created again.
+    let late = vault(user.id, 2).stamped(2, old.created_at, at(10));
+    assert!(
+        vaults
+            .delete(user.id, 1, old.created_at)
+            .await
+            .expect("deleted")
+    );
+    let new = vault(user.id, 3).stamped(1, at(5), at(5));
+    vaults.insert(&new).await.expect("inserted again");
+    assert!(!vaults.save(&late, 1).await.expect("refused"));
+    assert!(
+        !vaults
+            .delete(user.id, 1, old.created_at)
+            .await
+            .expect("refused")
+    );
+    assert_eq!(vaults.find(user.id).await.expect("read"), Some(new));
 }

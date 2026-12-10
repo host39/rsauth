@@ -1,6 +1,6 @@
 //! Helpers shared by the in-memory limiters.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -8,6 +8,11 @@ use chrono::{DateTime, Utc};
 /// Most keys an in-memory limiter keeps before it prunes, so a flood of distinct usernames or
 /// addresses cannot grow memory without bound.
 pub(crate) const MAX_ENTRIES: usize = 10_000;
+
+/// The key new clients share while a per-IP map is full of live entries. No client connects
+/// from `0.0.0.0`, so it never mixes with a real address. Sharing one key keeps every live
+/// counter in place: evicting the oldest would let a client with many addresses reset its own.
+pub(crate) const OVERFLOW: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// The key per-IP limits count under. IPv6 clients are grouped by their /64 prefix, because a
 /// single host usually controls a whole /64.

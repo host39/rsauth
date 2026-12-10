@@ -131,7 +131,14 @@ impl OidcService {
         now: DateTime<Utc>,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
-        let hash = self.tokens.hash(id_token);
+        // A signed token (`header.claims.signature`) is keyed by its signed part, not the whole
+        // text: an ECDSA signature has a second valid form (`s` and `n - s`), so a copy with the
+        // other form would otherwise count as a new token.
+        let signed_part = match id_token.rsplit_once('.') {
+            Some((signed, _)) if signed.matches('.').count() == 1 => signed,
+            _ => id_token,
+        };
+        let hash = self.tokens.hash(signed_part);
         if !self
             .replays
             .take(&hash, now + self.retention(), now)

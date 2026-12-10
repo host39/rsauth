@@ -47,6 +47,28 @@ async fn every_operation_requires_an_administrator() {
     assert_eq!(me.role, Role::Administrator);
 }
 
+/// `AuthService::identify` admits pending accounts; such a caller with the administrator role
+/// still gets nothing from the administration.
+#[tokio::test]
+async fn pending_administrators_are_refused() {
+    let (harness, root, _) = with_alice(Role::User).await;
+    let pending = root.clone().pending(true);
+    let errors = [
+        harness.admin.list(&pending, Page::default()).await.err(),
+        harness.admin.get(&pending, root.user_id).await.err(),
+        harness.admin.unlock(&pending, root.user_id).await.err(),
+    ];
+    for error in errors {
+        let error = error.expect("refused");
+        assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+    }
+    harness
+        .admin
+        .list(&root, Page::default())
+        .await
+        .expect("approved administrator");
+}
+
 #[tokio::test]
 async fn creates_accounts_with_a_temporary_password_and_a_role() {
     let harness = Harness::start().await;

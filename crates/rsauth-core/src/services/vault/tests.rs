@@ -678,7 +678,7 @@ impl VaultRepository for Sealed {
     async fn save(&self, _: &Vault, _: i64) -> AuthResult<bool> {
         panic!("the vault storage was called while the vault is off")
     }
-    async fn delete(&self, _: UserId, _: i64) -> AuthResult<bool> {
+    async fn delete(&self, _: UserId, _: i64, _: DateTime<Utc>) -> AuthResult<bool> {
         panic!("the vault storage was called while the vault is off")
     }
     async fn touch(&self, _: UserId, _: SlotId, _: DateTime<Utc>) -> AuthResult<bool> {
