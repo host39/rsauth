@@ -26,7 +26,7 @@ Applications on RsAuth want optional end-to-end encryption (E2EE): their clients
 | --- | --- | --- | --- |
 | `passphrase` | Encryption passphrase, Unicode NFC, at least 12 characters | Argon2id with the slot's stored parameters, then HKDF-SHA256 | 0 or 1 |
 | `recovery_key` | 32 random bytes shown once | HKDF-SHA256 | 0 to 10 |
-| `security_key` | WebAuthn PRF output (FIDO2 `hmac-secret`) of a hardware key or passkey, evaluated on the slot's `prf_salt` | HKDF-SHA256 salted with `prf_salt` | 0 to 10, one per credential |
+| `security_key` | WebAuthn PRF output (FIDO2 `hmac-secret`, 32 bytes) of a hardware key or passkey, evaluated on the slot's `prf_salt`; the ceremonies, the slot's relying party id, and platform support are in [ADR-012](./012-vault-security-keys.md) | HKDF-SHA256 salted with `prf_salt` | 0 to 10, one per credential |
 
 A vault has at least one slot and at most 24; the last slot cannot be removed. A `password` slot (OPAQUE's `export_key`) is added with issue #12 by a later migration.
 
@@ -41,7 +41,7 @@ Binary values travel as base64url without padding. Associated data and MAC input
   2. `epoch` as an unsigned 64-bit big-endian integer (8 bytes; at least 1).
   3. `verifier`, the raw 32 bytes (decoded from base64url).
   4. The slot count as an unsigned 32-bit big-endian integer (4 bytes).
-  5. One part per slot, sorted by `id` (byte order of the lowercase UUID text), each `frame("rsauth/vault/slot/v1", [id, kind, scheme, label, optional(kdf), optional(prf_salt), optional(credential_id), wrap])`.
+  5. One part per slot, sorted by `id` (byte order of the lowercase UUID text), each `frame("rsauth/vault/slot/v1", [id, kind, scheme, label, optional(kdf), optional(prf_salt), optional(credential_id), wrap])`, with `rp_id` (the UTF-8 text) appended as a ninth part when a security key slot has one ([ADR-012](./012-vault-security-keys.md)).
 
   Inside a slot part, `id`, `kind`, `scheme`, `label`, and `wrap` are the UTF-8 text as stored (`wrap` is the `nonce.ciphertext` text, not decoded). `kdf` is present only for a passphrase slot and is itself `frame("rsauth/vault/kdf/v1", [alg, m, t, p, salt])`, with `alg` as text, `m`, `t`, and `p` as 4-byte big-endian integers, and `salt` as raw bytes. `prf_salt` and `credential_id` are raw bytes (decoded from base64url) and present only for a security key slot. `optional(x)` is empty when `x` is absent and `0x01` followed by the bytes of `x` when present, so an absent field and an empty one differ. `last_used_at` and timestamps are not sealed.
 
