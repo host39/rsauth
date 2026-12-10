@@ -162,11 +162,15 @@ export function createVault(keys: Keys, slots: Slot[]): NewVault {
   return wasm.createVault(keys, slots);
 }
 
-/** The keys from slot `id`, after the header's seal checked. */
-export function open(header: Header, id: string, secret: Secret): Keys {
+/**
+ * The keys from slot `id`, after the header's seal checked and its epoch is not below `seen`,
+ * the highest epoch the application stored for the account (`Rollback`). Pass `null` only when
+ * the device has never read this account's vault. Store `header.epoch` after.
+ */
+export function open(header: Header, id: string, secret: Secret, seen: number | null): Keys {
   const value =
     secret.kind === "passphrase" ? { ...secret, passphrase: normal(secret.passphrase) } : secret;
-  return wasm.open(header, id, value);
+  return wasm.open(header, id, value, seen ?? undefined);
 }
 
 /**
@@ -177,19 +181,30 @@ export function check(keys: Keys, header: Header, seen: number): void {
   wasm.check(keys, header, seen);
 }
 
-/** A sealed change of the slots, and the header the server will store. */
-export function change(keys: Keys, header: Header, edit: Edit): { change: Change; header: Header } {
-  return wasm.change(keys, header, edit);
+/** A sealed change of the slots, and the header the server will store (`seen` as for `open`). */
+export function change(
+  keys: Keys,
+  header: Header,
+  edit: Edit,
+  seen: number | null
+): { change: Change; header: Header } {
+  return wasm.change(keys, header, edit, seen ?? undefined);
 }
 
-/** Replaces `current`'s vault with `next` and `slots` made with `next` (a new data key). */
-export function rotate(next: Keys, current: Keys, header: Header, slots: Slot[]): Rotation {
-  return wasm.rotate(next, current, header, slots);
+/** Replaces `current`'s vault with `next` and `slots` made with `next` (`seen` as for `open`). */
+export function rotate(
+  next: Keys,
+  current: Keys,
+  header: Header,
+  slots: Slot[],
+  seen: number | null
+): Rotation {
+  return wasm.rotate(next, current, header, slots, seen ?? undefined);
 }
 
-/** The request that removes the vault. */
-export function disable(keys: Keys, header: Header): Disable {
-  return wasm.disable(keys, header);
+/** The request that removes the vault (`seen` as for `open`). */
+export function disable(keys: Keys, header: Header, seen: number | null): Disable {
+  return wasm.disable(keys, header, seen ?? undefined);
 }
 
 /** Encrypts `message` under the data key, bound to the application's `label` and `fields`. */

@@ -40,11 +40,13 @@ const body = createVault(keys, [
 ]);
 
 // Unlock: `header` is the `data` of GET /auth/vault.
-const unlocked = open(header, slotId, { kind: "passphrase", passphrase });
-check(unlocked, header, seenEpoch); // throws Rollback when the server serves an older copy
+// `seenEpoch`: the highest epoch stored for the account, `null` only on this device's first read.
+// Throws Rollback when the server serves an older copy; store `header.epoch` after.
+const unlocked = open(header, slotId, { kind: "passphrase", passphrase }, seenEpoch);
+check(unlocked, header, seenEpoch); // for each later read of the header
 ```
 
-`change`, `rotate`, and `disable` return the `PATCH /auth/vault`, `POST /auth/vault/rotate`, and `POST /auth/vault/disable` bodies; `encrypt` and `decrypt` handle records. Failures throw an `Error` whose `name` is a `VaultErrorName` (`isVaultError(error, "WrongSecret")`).
+`change`, `rotate`, and `disable` take the same `seen` and return the `PATCH /auth/vault`, `POST /auth/vault/rotate`, and `POST /auth/vault/disable` bodies; `encrypt` and `decrypt` handle records. Failures throw an `Error` whose `name` is a `VaultErrorName` (`isVaultError(error, "WrongSecret")`).
 
 A passphrase slot runs Argon2id with the library's defaults (64 MiB, 10 passes), about half a second in Node and longer on phones. It blocks the thread, so run `passphraseSlot` and `open` with a passphrase in a worker or after the input handler returns. Passphrases are NFC-normalized before use, so the same words typed on another platform still unlock.
 

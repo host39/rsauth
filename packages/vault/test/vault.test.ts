@@ -63,15 +63,19 @@ describe("the test vectors", () => {
   };
 
   test("the header unlocks with the passphrase and the recovery key", () => {
-    const passphrase = open(vectors.header, slot("passphrase"), {
-      kind: "passphrase",
-      passphrase: vectors.passphrase,
-    });
+    const passphrase = open(
+      vectors.header,
+      slot("passphrase"),
+      { kind: "passphrase", passphrase: vectors.passphrase },
+      null
+    );
     assert.equal(passphrase, keys());
-    const recovery = open(vectors.header, slot("recovery_key"), {
-      kind: "recovery_key",
-      recovery: vectors.recoveryKey,
-    });
+    const recovery = open(
+      vectors.header,
+      slot("recovery_key"),
+      { kind: "recovery_key", recovery: vectors.recoveryKey },
+      vectors.header.epoch
+    );
     assert.equal(recovery, keys());
     check(keys(), vectors.header, vectors.header.epoch);
   });
@@ -79,15 +83,18 @@ describe("the test vectors", () => {
   test("a wrong secret, a typo, a changed header and a rollback fail by name", () => {
     assert.throws(
       () =>
-        open(vectors.header, slot("passphrase"), {
-          kind: "passphrase",
-          passphrase: "not the passphrase at all",
-        }),
+        open(
+          vectors.header,
+          slot("passphrase"),
+          { kind: "passphrase", passphrase: "not the passphrase at all" },
+          null
+        ),
       (error) => isVaultError(error, "WrongSecret")
     );
     const typo = `${vectors.recoveryKey.slice(0, -1)}${vectors.recoveryKey.endsWith("0") ? "1" : "0"}`;
     assert.throws(
-      () => open(vectors.header, slot("recovery_key"), { kind: "recovery_key", recovery: typo }),
+      () =>
+        open(vectors.header, slot("recovery_key"), { kind: "recovery_key", recovery: typo }, null),
       (error) => isVaultError(error, "RecoveryTypo")
     );
     const changed = {
@@ -102,6 +109,22 @@ describe("the test vectors", () => {
       () => check(keys(), vectors.header, vectors.header.epoch + 1),
       (error) => isVaultError(error, "Rollback")
     );
+    assert.throws(
+      () =>
+        open(
+          vectors.header,
+          slot("recovery_key"),
+          { kind: "recovery_key", recovery: vectors.recoveryKey },
+          vectors.header.epoch + 1
+        ),
+      (error) => isVaultError(error, "Rollback")
+    );
+    for (const seen of [Number.NaN, -1, 1.5]) {
+      assert.throws(
+        () => check(keys(), vectors.header, seen),
+        (error) => isVaultError(error, "Invalid")
+      );
+    }
   });
 
   test("the envelope opens", () => {
@@ -122,18 +145,26 @@ describe("a vault's life", () => {
     const created = createVault(keys, [recoverySlot(keys, recoveryId, "Recovery key", recovery)]);
     assert.equal(created.kid, keyId(keys));
     const header: Header = { ...created, epoch: 1 };
-    assert.equal(open(header, recoveryId, { kind: "recovery_key", recovery }), keys);
+    assert.equal(open(header, recoveryId, { kind: "recovery_key", recovery }, null), keys);
 
     const second = recoverySlot(keys, newSlotId(), "Second", newRecoveryKey());
-    const edited = change(keys, header, { insert: [second] });
+    const edited = change(keys, header, { insert: [second] }, 1);
+    assert.throws(
+      () => change(keys, header, { insert: [second] }, 2),
+      (error) => isVaultError(error, "Rollback")
+    );
     assert.equal(edited.change.epoch, 1);
     assert.equal(edited.header.epoch, 2);
     check(keys, edited.header, 2);
 
     const next = generateKeys();
-    const rotation = rotate(next, keys, edited.header, [
-      recoverySlot(next, newSlotId(), "Recovery key", newRecoveryKey()),
-    ]);
+    const rotation = rotate(
+      next,
+      keys,
+      edited.header,
+      [recoverySlot(next, newSlotId(), "Recovery key", newRecoveryKey())],
+      2
+    );
     assert.equal(rotation.kid, keyId(next));
 
     const message = new TextEncoder().encode("a widget");
@@ -144,7 +175,11 @@ describe("a vault's life", () => {
       (error) => isVaultError(error, "Damaged")
     );
 
-    assert.equal(disable(keys, edited.header).epoch, 2);
+    assert.equal(disable(keys, edited.header, 2).epoch, 2);
+    assert.throws(
+      () => disable(keys, edited.header, 3),
+      (error) => isVaultError(error, "Rollback")
+    );
   });
 
   test("short passphrases are refused", () => {

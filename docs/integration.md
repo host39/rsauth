@@ -1017,15 +1017,17 @@ let header = serde_json::from_str::<Envelope>(&response_text)?.data;
 
 // Pick the slot the person chose (or the only one of its kind), then open it.
 let slot = header.slots.iter().find(|slot| slot.kind == SlotKind::Passphrase).ok_or("no passphrase slot")?;
-let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), &[])?;
+// `seen` is the highest epoch this device stored for the account (`None` only on its first
+// read): a server that serves an older, genuinely sealed copy fails with VaultError::Rollback.
+// Store `header.epoch` after each successful unlock or check.
+let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), seen, &[])?;
 
 // With a recovery key (`RecoveryKey::parse` reports a typo before any decryption):
 //   let key = RecoveryKey::parse(&typed)?;
-//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), &[])?;
+//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), seen, &[])?;
 
-// Refuse a server that serves an older, genuinely sealed copy. `seen` is the highest epoch this
-// device stored for the account; store `header.epoch` after each successful check.
-keys.current(&header, seen)?; // VaultError::Rollback when header.epoch < seen
+// A device that already holds the keys checks each header it reads the same way:
+keys.verify(&header, seen)?;
 ```
 
 `unlock` checks the seal with the key it opened, so a vault whose slots the server changed, dropped, or relabeled never unlocks (`VaultError::Seal`). The seal cannot tell an old copy from the current one: the server cannot be trusted with epochs, so each client must remember the highest epoch it has seen. A device with no memory (new, or wiped) cannot detect a rollback. Afterwards, `POST /auth/vault/slots/{id}/used` records that the slot was used, so a settings page can show stale keys; it needs no proof.
@@ -1039,7 +1041,7 @@ let spare = keys.recovery(&mut random, &id, "Spare recovery key", &recovery)?;
 
 // `change` checks the header first. `finish` returns the PATCH body and the header the server
 // will store when it accepts it.
-let (change, next) = keys.change(&header).insert(spare).remove(old_slot_id).finish()?;
+let (change, next) = keys.change(&header, seen).insert(spare).remove(old_slot_id).finish()?;
 let body = serde_json::to_string(&change)?;
 // After 200, remember `next.epoch`. On 409 VAULT_CONFLICT (another device changed it), read the vault again.
 ```
@@ -1054,10 +1056,10 @@ Rotation makes a new data key and key id, and wraps it into a full new slot set,
 let fresh = Keys::generate(&mut random);
 let id = new_id(&mut random);
 let slot = fresh.passphrase(&mut random, &id, "Passphrase", &passphrase)?;
-let rotation = fresh.rotate(&keys, &header, vec![slot])?; // body of POST /auth/vault/rotate
+let rotation = fresh.rotate(&keys, &header, vec![slot], seen)?; // body of POST /auth/vault/rotate
 ```
 
-Then the application re-encrypts its records under `fresh` and drops the old key. To turn encryption off, `keys.disable(&header)?` builds the body of `POST /auth/vault/disable`; usually the client rewrites its records in plaintext first.
+Then the application re-encrypts its records under `fresh` and drops the old key. To turn encryption off, `keys.disable(&header, seen)?` builds the body of `POST /auth/vault/disable`; usually the client rewrites its records in plaintext first.
 
 ### Encrypt Records
 

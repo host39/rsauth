@@ -793,12 +793,19 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
             &header,
             passphrase,
             &Secret::Passphrase(text(&entry, "passphrase")?),
+            None,
             &[],
         )
         .map_err(|error| failed("does not unlock with its passphrase", &error))?;
         let key = RecoveryKey::parse(text(&entry, "recoveryKey")?)?;
-        let by_recovery = unlock(&header, recovery, &Secret::RecoveryKey(&key), &[])
-            .map_err(|error| failed("does not unlock with its recovery key", &error))?;
+        let by_recovery = unlock(
+            &header,
+            recovery,
+            &Secret::RecoveryKey(&key),
+            Some(header.epoch),
+            &[],
+        )
+        .map_err(|error| failed("does not unlock with its recovery key", &error))?;
         assert_eq!(
             by_passphrase.key(),
             by_recovery.key(),
@@ -807,7 +814,10 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
         by_passphrase.check(&header)?;
 
         let added = by_passphrase.recovery(&mut random(), &new_id(&mut random()), "Spare", &key)?;
-        let (change, expected) = by_passphrase.change(&header).insert(added).finish()?;
+        let (change, expected) = by_passphrase
+            .change(&header, Some(header.epoch))
+            .insert(added)
+            .finish()?;
         let mut request = VaultChange::new(change.epoch, change.proof.clone(), change.seal.clone());
         for slot in &change.add {
             request = request.insert(slot_input(slot)?);
