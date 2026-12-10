@@ -165,7 +165,7 @@ async fn expired_challenges_fail() {
 }
 
 #[tokio::test]
-async fn wrong_codes_end_the_challenge_and_its_link() {
+async fn wrong_codes_end_the_code_but_not_the_link() {
     let fakes = Fakes::new();
     let auth = start(&fakes, EmailAccounts::Open).await;
     let email = auth.email().expect("enabled").clone();
@@ -178,14 +178,15 @@ async fn wrong_codes_end_the_challenge_and_its_link() {
             .expect_err("wrong");
         assert!(matches!(error, AuthError::InvalidCode));
     }
-    for result in [
-        email.verify_code(JANE, &code(&mail), &client()).await,
-        email.verify_token(&token(&mail), &client()).await,
-    ] {
-        assert!(matches!(result, Err(AuthError::InvalidCode)), "{result:?}");
-    }
+    let result = email.verify_code(JANE, &code(&mail), &client()).await;
+    assert!(matches!(result, Err(AuthError::InvalidCode)), "{result:?}");
     let challenge = fakes.store.all_challenges().pop().expect("stored");
     assert_eq!(challenge.attempts, 5);
+    // A stranger's guesses cannot cancel the mail: its link, too long to guess, still works.
+    email
+        .verify_token(&token(&mail), &client())
+        .await
+        .expect("the link still signs in");
     // Malformed codes and tokens fail the same way.
     for result in [
         email.verify_code(JANE, "nope", &client()).await,

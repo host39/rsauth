@@ -46,7 +46,8 @@ pub(crate) enum Delivery {
         check: bool,
         allow_plain: bool,
     },
-    /// **Development only.** Logs each mail, code and link included, instead of sending it.
+    /// **Development only.** Logs each mail's recipient, purpose, and subject instead of
+    /// sending it; never its code or link.
     Log,
 }
 
@@ -79,7 +80,7 @@ impl SmtpConfig {
     }
 
     /// **Development only** (`AUTH_SMTP_LOG=true`): a mailer that sends nothing and logs every
-    /// mail at `warn`, **its code and link included** (`rsauth.mail.logged`), so sign-in and
+    /// mail's recipient, purpose, and subject at `warn` (`rsauth.mail.logged`), never its code or link, so sign-in and
     /// recovery can be tried without a mail server. Whoever reads such logs can sign in as
     /// anyone, so never turn it on where others read the logs.
     pub fn log(from: impl Into<String>) -> Result<Self, ConfigError> {

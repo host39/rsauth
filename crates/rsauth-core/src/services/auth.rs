@@ -184,13 +184,13 @@ impl AuthService {
         self.email.as_ref()
     }
 
-    /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     /// Password recovery by email, while `password` and `email` are enabled and
     /// `AUTH_PASSWORD_RECOVERY_URL` is set.
     pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
         self.recovery.as_ref()
     }
 
+    /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.vault.as_ref()
     }

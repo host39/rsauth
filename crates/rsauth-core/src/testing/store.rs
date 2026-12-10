@@ -504,6 +504,15 @@ impl OpaqueRepository for MemoryStore {
         Ok(())
     }
 
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        let mut state = self.open()?;
+        state.user(enrollment.user_id)?;
+        state
+            .enrollments
+            .insert(enrollment.user_id, enrollment.clone());
+        Ok(())
+    }
+
     async fn enrollment(
         &self,
         hash: &TokenHash,
@@ -778,7 +787,11 @@ impl EmailRepository for MemoryStore {
             let changes = state
                 .challenges
                 .values()
-                .filter(|stored| stored.user_id == Some(user) && stored.created_at > since)
+                .filter(|stored| {
+                    stored.user_id == Some(user)
+                        && stored.purpose == challenge.purpose
+                        && stored.created_at > since
+                })
                 .count();
             if changes >= limit as usize {
                 return Ok(false);
@@ -827,7 +840,6 @@ impl EmailRepository for MemoryStore {
         purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
-        max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         let mut state = self.open()?;
         let Some(challenge) = state.challenges.values_mut().find(|challenge| {
@@ -835,7 +847,8 @@ impl EmailRepository for MemoryStore {
         }) else {
             return Ok(None);
         };
-        if !challenge.is_open(at, max_attempts) {
+        // Wrong codes do not close the link: its token is too long to guess.
+        if challenge.consumed_at.is_some() || at >= challenge.expires_at {
             return Ok(None);
         }
         challenge.consumed_at = Some(at);

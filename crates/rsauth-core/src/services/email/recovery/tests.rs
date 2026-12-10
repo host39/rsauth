@@ -1,5 +1,5 @@
 //! `RecoveryService` rules: only an enabled account with a password and a verified address gets
-//! a mail; a code or link sets the password once, revokes every session, and clears the
+//! a mail; a code or link offers a new password once (the old one stays until it is set), revokes every session, and clears the
 //! lockout; recovery challenges never sign in, and sign-in challenges never reset; and recovery
 //! exists only while both methods and the recovery page are configured.
 
@@ -169,17 +169,20 @@ async fn a_link_resets_to_an_enrollment_once_and_revokes_every_session() {
         enrollment.expires_at,
         Clock::now(fakes.clock.as_ref()) + TimeDelta::minutes(15)
     );
-    // Every session is gone, and the old password no longer signs in.
+    // Every session is gone; the old password works until the new one is registered.
     assert!(auth.verify(&session).await.is_err());
-    let error = login(&auth, "root", PASSWORD, &client())
+    login(&auth, "root", PASSWORD, &client())
         .await
-        .expect_err("old password");
-    assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
+        .expect("old password until the enrollment is used");
     // The client registers the new password with the enrollment, and signs in with it.
     enroll(&auth, &enrollment, NEW).await;
     login(&auth, "root", NEW, &client())
         .await
         .expect("new password");
+    let error = login(&auth, "root", PASSWORD, &client())
+        .await
+        .expect_err("old password");
+    assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
     // Used once.
     let error = recovery
         .reset_token(&token(&mail), &client())
@@ -360,6 +363,11 @@ async fn wrong_codes_count_against_the_client() {
         }
     }
     assert!(limited, "failures are limited per client IP");
+    // The guesses did not cancel the person's mail: its link still resets.
+    recovery
+        .reset_token(&token(&last(&fakes, JANE)), &client_at("192.0.2.98"))
+        .await
+        .expect("the link still works");
     let error = recovery
         .reset_token("not-a-token", &client_at("192.0.2.99"))
         .await
@@ -381,4 +389,32 @@ async fn recovery_exists_only_with_both_methods_and_the_page() {
         .build()
         .expect_err("classic passwords only");
     assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
+}
+
+#[tokio::test]
+async fn an_unfinished_recovery_keeps_the_password_and_can_start_again() {
+    let fakes = Fakes::new();
+    let (auth, recovery) = both(&fakes).await;
+    account(&fakes, &auth, "root", JANE).await;
+    forgot(&recovery, JANE).await;
+    recovery
+        .reset_token(&token(&last(&fakes, JANE)), &client())
+        .await
+        .expect("reset");
+    // The person never registers a new password, and the enrollment runs out.
+    fakes.clock.advance(TimeDelta::hours(2));
+    login(&auth, "root", PASSWORD, &client())
+        .await
+        .expect("the old password still signs in");
+    let before = fakes.mailer.sent().len();
+    forgot(&recovery, JANE).await;
+    assert_eq!(fakes.mailer.sent().len(), before + 1, "mailed again");
+    let enrollment = recovery
+        .reset_token(&token(&last(&fakes, JANE)), &client())
+        .await
+        .expect("second reset");
+    enroll(&auth, &enrollment, NEW).await;
+    login(&auth, "root", NEW, &client())
+        .await
+        .expect("new password");
 }

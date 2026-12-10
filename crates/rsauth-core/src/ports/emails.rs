@@ -42,13 +42,13 @@ pub trait EmailRepository: Send + Sync {
 
     /// Redeems the open challenge of `purpose` whose token hash is one of `token_hashes` (the
     /// token's hashes under each accepted secret): consumes and returns it; `None` when there is
-    /// none. A challenge of another purpose never matches.
+    /// none. A challenge of another purpose never matches. Wrong codes do not close the link (its
+    /// token is too long to guess), so a stranger's guesses cannot cancel the person's mail.
     async fn redeem_link(
         &self,
         purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
-        max_attempts: u32,
     ) -> AuthResult<Option<Challenge>>;
 
     /// The account of a first email sign-in: under a lock per address, an account that has

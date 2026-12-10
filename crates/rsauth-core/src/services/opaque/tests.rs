@@ -1366,6 +1366,9 @@ impl OpaqueRepository for Sealed {
     async fn reset(&self, _: &OpaqueEnrollment) -> AuthResult<()> {
         panic!("OPAQUE storage was called while the protocol is classic")
     }
+    async fn offer(&self, _: &OpaqueEnrollment) -> AuthResult<()> {
+        panic!("OPAQUE storage was called while the protocol is classic")
+    }
     async fn enrollment(
         &self,
         _: &TokenHash,

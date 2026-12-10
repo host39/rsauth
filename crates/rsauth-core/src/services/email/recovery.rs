@@ -1,10 +1,12 @@
 //! `RecoveryService`: password recovery by email, as an OPAQUE re-registration.
 //! [`RecoveryService::forgot`] mails a code and a link to the verified address of an account
 //! with a password; either one, once, resets the account to an OPAQUE enrollment
-//! ([`RecoveryService::reset_token`], [`RecoveryService::reset_code`]): the old password is
-//! deleted, every session is revoked, the lockout is cleared, and the answer carries an
+//! ([`RecoveryService::reset_token`], [`RecoveryService::reset_code`]): every session is
+//! revoked, the lockout is cleared, and the answer carries an
 //! enrollment token with which the client registers the new password
 //! (`OpaqueService::enroll_start` and `enroll_finish`). The server never sees the new password.
+//! The old password keeps working until the new one is registered, so a recovery left
+//! unfinished never locks the person out.
 //!
 //! `forgot` answers the same for every address, as email sign-in's `start` does: the work that
 //! depends on the address runs in the returned [`Delivery`], after the answer. The challenges,
@@ -89,12 +91,7 @@ impl RecoveryService {
             let hashes = service.token_hashes(token);
             service
                 .emails
-                .redeem_link(
-                    Purpose::Recover,
-                    &hashes,
-                    self.clock.now(),
-                    service.config.max_attempts(),
-                )
+                .redeem_link(Purpose::Recover, &hashes, self.clock.now())
                 .await?
         } else {
             None
@@ -131,16 +128,14 @@ impl RecoveryService {
         let email = Email::new(email)?;
         let service = &self.email;
         let slot = service.guard.admit(client)?;
-        let account = match read_code(code) {
-            Some(code) => service
-                .emails
-                .account(&email)
-                .await?
-                .map(|user| (user.id, code)),
-            None => None,
-        };
-        let challenge = match account {
-            Some((user, code)) => {
+        let challenge = match read_code(code) {
+            Some(code) => {
+                // An unknown address redeems under an account that does not exist, so every
+                // address costs the same database work and answers alike.
+                let user = match service.emails.account(&email).await? {
+                    Some(user) => user.id,
+                    None => UserId::generate(),
+                };
                 let key = ChallengeKey::Recover(user);
                 let hashes = service.code_hashes(&key, &code);
                 service
@@ -188,7 +183,7 @@ impl RecoveryService {
             created_at: now,
             expires_at: now + self.lifetime,
         };
-        self.records.reset(&offer).await?;
+        self.records.offer(&offer).await?;
         self.users.unlock(user.id).await?;
         user.lockout = Default::default();
         let revoked = self.sessions.delete_all(user.id, None).await?;

@@ -109,14 +109,7 @@ impl Mailer for SmtpMailer {
     async fn send(&self, mail: &Mail) -> AuthResult<()> {
         let message = self.message(mail)?;
         let Some(transport) = &self.transport else {
-            tracing::warn!(
-                to = %mail.recipient(),
-                purpose = %mail.purpose(),
-                subject = mail.subject(),
-                code = mail.code(),
-                link = mail.link(),
-                "rsauth.mail.logged"
-            );
+            logged(mail);
             return Ok(());
         };
         match transport.send(message).await {
@@ -143,3 +136,13 @@ fn transport(url: &str, timeout: Duration) -> AuthResult<AsyncSmtpTransport<Toki
 
 #[cfg(test)]
 mod tests;
+
+/// The log mode's record of a mail it did not send: never its code or link.
+fn logged(mail: &Mail) {
+    tracing::warn!(
+        to = %mail.recipient(),
+        purpose = %mail.purpose(),
+        subject = mail.subject(),
+        "rsauth.mail.logged"
+    );
+}

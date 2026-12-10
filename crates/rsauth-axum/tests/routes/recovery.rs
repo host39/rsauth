@@ -161,14 +161,15 @@ async fn resets_with_the_link_to_an_enrollment_and_signs_out_everywhere() {
     assert!(reply.body["data"]["expiresAt"].is_string());
     let enrollment = reply.body["data"]["enrollment"].clone();
     assert!(enrollment.is_string());
-    // Signed out everywhere, and the old password is gone.
+    // Signed out everywhere; the old password works until the new one is registered.
     let reply = app.send(get("/auth/me").token(&session)).await;
     reply.assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
+    assert_eq!(login(&app, PASSWORD).await.status, StatusCode::OK);
+    enroll(&app, &enrollment, NEW).await;
+    assert_eq!(login(&app, NEW).await.status, StatusCode::OK);
     login(&app, PASSWORD)
         .await
         .assert_error(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS");
-    enroll(&app, &enrollment, NEW).await;
-    assert_eq!(login(&app, NEW).await.status, StatusCode::OK);
     // Used once.
     let reply = app
         .send(post("/auth/password/reset").json(json!({ "token": token })))

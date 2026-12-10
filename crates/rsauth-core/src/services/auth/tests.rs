@@ -140,7 +140,6 @@ impl EmailRepository for Sealed {
         _purpose: Purpose,
         _token_hashes: &[TokenHash],
         _at: DateTime<Utc>,
-        _max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         self.touched()
     }

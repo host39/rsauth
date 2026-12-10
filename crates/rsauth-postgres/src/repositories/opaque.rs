@@ -303,6 +303,15 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         Ok(())
     }
 
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        const KEY: &str = "rsauth.opaque-enrollments.offer.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        SqlxUserRepository::hold(&mut tx, enrollment.user_id, KEY).await?;
+        Self::offer(&mut tx, enrollment, KEY).await?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(())
+    }
+
     async fn enrollment(
         &self,
         hash: &TokenHash,

@@ -265,12 +265,7 @@ impl EmailService {
         let challenge = if valid_token(token) {
             let hashes = self.token_hashes(token);
             self.emails
-                .redeem_link(
-                    Purpose::SignIn,
-                    &hashes,
-                    self.clock.now(),
-                    self.config.max_attempts(),
-                )
+                .redeem_link(Purpose::SignIn, &hashes, self.clock.now())
                 .await?
         } else {
             None
