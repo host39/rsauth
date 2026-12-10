@@ -5,7 +5,9 @@
 //!
 //! Built by `AuthService::new` only while `password` is enabled (`AUTH_METHODS`). While it is
 //! not, nothing in this module runs: no route reaches it, no dummy hash is computed, and
-//! sessions it issued no longer verify.
+//! sessions it issued no longer verify. While `AUTH_PASSWORD_PROTOCOL` is `opaque` (ADR-011),
+//! the classic operations (registration, sign-in, password change) fail with
+//! `ProtocolDisabled` and no dummy hash is computed; `OpaqueService` signs in instead.
 
 use std::sync::Arc;
 
@@ -26,7 +28,8 @@ use crate::values::{AuthMethod, ClientInfo, Password, Role, SessionId, UserId, U
 pub struct PasswordService {
     ports: Ports,
     config: AuthConfig,
-    guard: LoginGuard,
+    /// The brute-force protection, shared with OPAQUE sign-in.
+    guard: Arc<LoginGuard>,
     /// The first-run setup token, shared with the other sign-in methods.
     setup: Arc<Setup>,
     /// The sessions it issues, shared with the other methods that issue sessions.
@@ -36,25 +39,27 @@ pub struct PasswordService {
     /// The step-up check of password changes.
     step: StepUp,
     /// A real hash of a random password: unknown usernames are verified against it so they cost
-    /// the same hashing time as real accounts.
-    dummy: String,
+    /// the same hashing time as real accounts. `None` while the classic protocol is off.
+    dummy: Option<String>,
 }
 
 impl PasswordService {
-    /// Prepares password sign-in: computes the dummy hash.
+    /// Prepares password sign-in: computes the dummy hash while the classic protocol runs.
     pub(crate) async fn new(
         ports: Ports,
         config: AuthConfig,
+        guard: Arc<LoginGuard>,
         setup: Arc<Setup>,
         sessions: Arc<SessionService>,
         mfa: Option<Arc<MfaService>>,
     ) -> AuthResult<Self> {
-        let (filler, _) = ports.tokens.issue();
-        let dummy = ports
-            .hasher
-            .hash(&Password::candidate(filler.expose().to_owned()))
-            .await?;
-        let guard = LoginGuard::new(ports.users.clone(), ports.clock.clone(), &config);
+        let dummy = if config.password_protocol().classic() {
+            let (filler, _) = ports.tokens.issue();
+            let password = Password::candidate(filler.expose().to_owned());
+            Some(ports.hasher.hash(&password).await?)
+        } else {
+            None
+        };
         let step = StepUp::new(&ports, &config);
         Ok(Self {
             ports,
@@ -78,6 +83,7 @@ impl PasswordService {
         setup_token: Option<&str>,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
+        self.classic()?;
         let policy = RegisterPolicy {
             registration_open: self.config.registration_open(),
             setup_token_ok: self.setup.accepts(setup_token),
@@ -149,6 +155,7 @@ impl PasswordService {
         client: &ClientInfo,
         issue: bool,
     ) -> AuthResult<SignIn> {
+        self.classic()?;
         let slot = self.guard.admit(client)?;
         let password = Password::candidate(password);
         let Ok(username) = Username::new(username) else {
@@ -274,6 +281,7 @@ impl PasswordService {
         new: Password,
         client: &ClientInfo,
     ) -> AuthResult<()> {
+        self.classic()?;
         self.step.check(principal).await?;
         let slot = self.guard.admit(client)?;
         let Some((user, credential)) = self
@@ -354,9 +362,23 @@ impl PasswordService {
         match credential {
             Some(credential) => self.ports.hasher.verify(password, &credential.hash).await,
             None => {
-                self.ports.hasher.verify(password, &self.dummy).await?;
+                if let Some(dummy) = &self.dummy {
+                    self.ports.hasher.verify(password, dummy).await?;
+                }
                 Ok(false)
             }
+        }
+    }
+
+    /// `ProtocolDisabled` while the classic protocol is off (`AUTH_PASSWORD_PROTOCOL=opaque`).
+    fn classic(&self) -> AuthResult<()> {
+        let protocol = self.config.password_protocol();
+        if protocol.classic() {
+            Ok(())
+        } else {
+            Err(AuthError::ProtocolDisabled {
+                protocol: protocol.as_str(),
+            })
         }
     }
 

@@ -183,22 +183,63 @@ impl LoginGuard {
             .map_or(self.max, |duration| duration.min(self.max))
     }
 
+    /// Locks `subject` at once when the reservation `seen` filled the failure window, and
+    /// returns the end of the lock it set. For OPAQUE (ADR-011), where an attempt can be checked
+    /// by the client alone once the server answered, so the reservation that reaches the
+    /// threshold must lock before the outcome is known; the attempt that proves the password
+    /// lifts the lock it set again. `None` when the window is not full, or when another attempt
+    /// changed the state first.
+    pub async fn hold(
+        &self,
+        subject: &Subject,
+        seen: Lockout,
+    ) -> AuthResult<Option<DateTime<Utc>>> {
+        if seen.failed_count < self.threshold {
+            return Ok(None);
+        }
+        let until = self.clock.now() + self.duration(seen.lockouts);
+        if !self.users.lock(subject, seen, until).await? {
+            return Ok(None);
+        }
+        tracing::info!(user_id = name(subject), until = %until, "rsauth.login.locked");
+        Ok(Some(until))
+    }
+
+    /// Logs a wrong password (or an unproven OPAQUE sign-in) of `subject`, the `count`-th
+    /// failure in its window.
+    pub fn failed(&self, client: &ClientInfo, subject: &Subject, count: u32) {
+        tracing::warn!(
+            user_id = name(subject),
+            ip = ?client.ip(),
+            count,
+            "rsauth.login.failed"
+        );
+    }
+
+    /// Gives back one failure of the client's IP in the current window: an OPAQUE sign-in
+    /// counts against the IP when it starts and proves the password in a later request.
+    pub fn forgive(&self, client: &ClientInfo) {
+        let Some(ip) = client.ip() else {
+            return;
+        };
+        let key = ip_key(ip);
+        let mut ips = lock(&self.ips);
+        if let Some(failures) = ips.get_mut(&key) {
+            failures.count = failures.count.saturating_sub(1);
+            if failures.count == 0 {
+                ips.remove(&key);
+            }
+        }
+    }
+
     async fn settle(
         &self,
         client: &ClientInfo,
         subject: &Subject,
         seen: Lockout,
     ) -> AuthResult<AuthError> {
-        let user_id = match subject {
-            Subject::User(id) => id.to_string(),
-            Subject::Name(_) => "unknown".to_owned(),
-        };
-        tracing::warn!(
-            user_id,
-            ip = ?client.ip(),
-            count = seen.failed_count,
-            "rsauth.login.failed"
-        );
+        let user_id = name(subject);
+        self.failed(client, subject, seen.failed_count);
         if seen.failed_count < self.threshold {
             return Ok(AuthError::InvalidCredentials);
         }
@@ -225,6 +266,14 @@ impl LoginGuard {
                 ips.remove(&key);
             }
         }
+    }
+}
+
+/// The subject as logs show it: the account id, or `unknown` for a username without one.
+fn name(subject: &Subject) -> String {
+    match subject {
+        Subject::User(id) => id.to_string(),
+        Subject::Name(_) => "unknown".to_owned(),
     }
 }
 

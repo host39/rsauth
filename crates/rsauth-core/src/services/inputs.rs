@@ -4,6 +4,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
+use crate::config::PasswordProtocol;
 use crate::entities::{Assertion, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Password, Role, SessionToken, Username};
@@ -48,6 +49,9 @@ pub struct SetupStatus {
     pub registration_open: bool,
     /// The enabled sign-in methods, so a client shows only those.
     pub methods: Vec<AuthMethod>,
+    /// How password sign-in proves the password (`AUTH_PASSWORD_PROTOCOL`), while `password`
+    /// is enabled, so a client runs the classic routes or OPAQUE.
+    pub password_protocol: Option<PasswordProtocol>,
     /// Where a client signs in with OpenID Connect, while `oidc` is enabled.
     pub oidc: Option<OidcProvider>,
 }
@@ -96,6 +100,30 @@ impl SignIn {
             _ => None,
         }
     }
+}
+
+/// The server's answer to the first message of an OPAQUE run (ADR-011): the token that names
+/// the server's state (shown to the client once; only its hash is stored), the protocol
+/// message for the client, and when the state expires.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OpaqueStep {
+    pub token: SessionToken,
+    /// A credential response (sign-in) or a registration response (registration, upgrade).
+    pub response: Vec<u8>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The server's answer to the start of an OPAQUE password change: the state's token, the
+/// credential response that lets the client prove the current password, and the registration
+/// response for the new one.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OpaqueChange {
+    pub token: SessionToken,
+    pub credential_response: Vec<u8>,
+    pub registration_response: Vec<u8>,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A pending second step: the challenge token (shown to the client once; only its hash is

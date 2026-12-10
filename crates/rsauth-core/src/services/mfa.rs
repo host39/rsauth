@@ -26,8 +26,8 @@ use crate::entities::{
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    Clock, MfaCrypto, MfaRepository, PasskeyRepository, PasskeyVerifier, Ports, SessionRepository,
-    TokenIssuer, UserRepository,
+    Clock, MfaCrypto, MfaRepository, OpaqueRepository, PasskeyRepository, PasskeyVerifier, Ports,
+    SessionRepository, TokenIssuer, UserRepository,
 };
 use crate::services::guard::{LoginGuard, Slot};
 use crate::services::inputs::{MfaProof, MfaStep, MfaSummary, SignIn, SignedIn, TotpSetup};
@@ -130,6 +130,9 @@ pub struct MfaService {
     config: MfaConfig,
     /// Security keys, while `AUTH_MFA_WEBAUTHN` is on.
     keys: Option<Keys>,
+    /// OPAQUE records, while the password protocol includes OPAQUE: a password challenge of an
+    /// account without a classic password is checked against its record.
+    records: Option<Arc<dyn OpaqueRepository>>,
 }
 
 impl MfaService {
@@ -178,6 +181,11 @@ impl MfaService {
             window: config.failure_window(),
             config: settings.clone(),
             keys,
+            records: config
+                .password_protocol()
+                .opaque()
+                .then(|| ports.opaque_records.clone())
+                .flatten(),
         })
     }
 
@@ -725,13 +733,26 @@ impl MfaService {
             return Err(AuthError::forbidden("This account is disabled."));
         }
         if challenge.method == AuthMethod::Password {
-            let changed = self
+            let classic = self
                 .users
                 .find(&user.username)
                 .await?
                 .and_then(|(found, credential)| (found.id == user.id).then_some(credential))
                 .flatten()
-                .is_none_or(|credential| credential.changed_at > challenge.created_at);
+                .map(|credential| credential.changed_at);
+            // An account without a classic password signs in with OPAQUE (ADR-011): its
+            // record's change time counts instead.
+            let changed_at = match (classic, &self.records) {
+                (Some(at), _) => Some(at),
+                (None, Some(records)) => records
+                    .find(&user.username)
+                    .await?
+                    .and_then(|(found, record)| (found.id == user.id).then_some(record))
+                    .flatten()
+                    .map(|record| record.changed_at),
+                (None, None) => None,
+            };
+            let changed = changed_at.is_none_or(|at| at > challenge.created_at);
             if changed {
                 tracing::info!(user_id = %user.id, "rsauth.login.superseded");
                 return Err(AuthError::InvalidCode);

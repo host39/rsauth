@@ -78,6 +78,13 @@ pub enum AuthError {
     #[error("The {method} sign-in method is not enabled.")]
     MethodDisabled { method: &'static str },
 
+    /// Password sign-in is enabled, but not with the protocol this operation belongs to
+    /// (`AUTH_PASSWORD_PROTOCOL`, ADR-011): a classic operation while the server runs OPAQUE
+    /// only, or the move of a classic password to OPAQUE while the classic protocol is off.
+    /// Maps to 403.
+    #[error("Passwords on this server use the {protocol} protocol only.")]
+    ProtocolDisabled { protocol: &'static str },
+
     /// An email sign-in code or link is wrong, expired, used, superseded, or out of attempts;
     /// deliberately does not say which. Maps to 401.
     #[error("The code or link is invalid or has expired. Request a new one.")]
@@ -214,6 +221,7 @@ impl AuthError {
             Self::AccountLocked { .. } => "ACCOUNT_LOCKED",
             Self::AccountPending => "ACCOUNT_PENDING",
             Self::MethodDisabled { .. } => "METHOD_DISABLED",
+            Self::ProtocolDisabled { .. } => "PROTOCOL_DISABLED",
             Self::InvalidCode => "INVALID_CODE",
             Self::EmailTaken => "EMAIL_TAKEN",
             Self::ReauthRequired => "REAUTH_REQUIRED",
@@ -258,6 +266,7 @@ impl AuthError {
             | Self::RegistrationClosed
             | Self::AccountPending
             | Self::MethodDisabled { .. }
+            | Self::ProtocolDisabled { .. }
             | Self::ProofInvalid => 403,
             Self::Validation { .. } => 400,
             Self::NotFound { .. } | Self::VaultMissing => 404,
@@ -359,6 +368,10 @@ mod tests {
                 "METHOD_DISABLED",
             ),
             (
+                AuthError::ProtocolDisabled { protocol: "opaque" },
+                "PROTOCOL_DISABLED",
+            ),
+            (
                 AuthError::internal("rsauth.users.insert.failed", "boom"),
                 "INTERNAL_ERROR",
             ),
@@ -385,6 +398,10 @@ mod tests {
         assert_eq!(
             AuthError::MethodDisabled { method: "password" }.to_string(),
             "The password sign-in method is not enabled."
+        );
+        assert_eq!(
+            AuthError::ProtocolDisabled { protocol: "opaque" }.to_string(),
+            "Passwords on this server use the opaque protocol only."
         );
     }
 
@@ -453,6 +470,7 @@ mod tests {
             (AuthError::RegistrationClosed, 403),
             (AuthError::AccountPending, 403),
             (AuthError::MethodDisabled { method: "password" }, 403),
+            (AuthError::ProtocolDisabled { protocol: "opaque" }, 403),
             (AuthError::validation("username", "Bad."), 400),
             (AuthError::not_found("User"), 404),
             (AuthError::UsernameTaken, 409),
