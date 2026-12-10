@@ -550,3 +550,69 @@ async fn signs_in_and_sets_up_by_email_end_to_end(pool: PgPool) {
         1
     );
 }
+
+/// Many wrong guesses at once never pass the attempt limit: after `max` wrong codes counted
+/// in parallel, the right code no longer redeems.
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn concurrent_wrong_guesses_never_pass_the_limit(pool: PgPool) {
+    let emails = Arc::new(SqlxEmailRepository::new(pool.clone()));
+    emails
+        .issue(&challenge(JANE, 1, 0), at(-60), 5)
+        .await
+        .expect("issued");
+    let mut tasks = JoinSet::new();
+    for _ in 0..12 {
+        let emails = emails.clone();
+        tasks.spawn(async move { emails.redeem(&key(JANE), &[code(9)], at(1), 3).await });
+    }
+    for result in tasks.join_all().await {
+        assert!(result.expect("read").is_none());
+    }
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM auth.email_challenges")
+        .fetch_one(&pool)
+        .await
+        .expect("read");
+    assert!(attempts >= 3, "{attempts}");
+    assert!(
+        emails
+            .redeem(&key(JANE), &[code(1)], at(1), 3)
+            .await
+            .expect("read")
+            .is_none(),
+        "the challenge ended after the limit"
+    );
+}
+
+/// A right and a wrong guess racing: the challenge is redeemed at most once, and a right
+/// guess that lost to a wrong one is not counted as a second success.
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_right_and_a_wrong_guess_racing_redeem_once(pool: PgPool) {
+    let emails = Arc::new(SqlxEmailRepository::new(pool.clone()));
+    emails
+        .issue(&challenge(JANE, 1, 0), at(-60), 5)
+        .await
+        .expect("issued");
+    let mut tasks = JoinSet::new();
+    for index in 0..8 {
+        let emails = emails.clone();
+        let guess = if index % 2 == 0 { code(1) } else { code(9) };
+        tasks.spawn(async move { emails.redeem(&key(JANE), &[guess], at(1), 5).await });
+    }
+    let redeemed = tasks
+        .join_all()
+        .await
+        .into_iter()
+        .filter(|result| matches!(result, Ok(Some(_))))
+        .count();
+    assert_eq!(redeemed, 1);
+    assert!(
+        emails
+            .redeem(&key(JANE), &[code(1)], at(1), 5)
+            .await
+            .expect("read")
+            .is_none(),
+        "spent"
+    );
+}

@@ -625,3 +625,103 @@ fn matches_the_test_vectors() {
     let opened = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), &[]).expect("open");
     assert_eq!(encode(opened.key().bytes()), expected["dataKey"]);
 }
+
+/// Every leaf of the header as the server sends it (key id, epoch, verifier, seal, and each
+/// slot's fields), changed one at a time: the header no longer passes the seal, or does not
+/// even read. Nothing the server stores can be changed unnoticed.
+#[test]
+fn the_seal_catches_a_change_to_any_field() {
+    fn leaves(value: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    path.push(key.clone());
+                    leaves(item, path, out);
+                    path.pop();
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    path.push(index.to_string());
+                    leaves(item, path, out);
+                    path.pop();
+                }
+            }
+            _ => out.push(path.clone()),
+        }
+    }
+    fn changed(value: &Value) -> Vec<Value> {
+        match value {
+            Value::String(text) => {
+                let mut flipped: Vec<char> = text.chars().collect();
+                let mut variants = vec![json!(format!("{text}A")), json!(format!(" {text}"))];
+                if let Some(first) = flipped.first_mut() {
+                    *first = if *first == 'A' { 'B' } else { 'A' };
+                    variants.push(json!(flipped.into_iter().collect::<String>()));
+                }
+                variants
+            }
+            Value::Number(number) => {
+                let number = number.as_i64().expect("integer");
+                vec![json!(number + 1), json!(number - 1)]
+            }
+            Value::Bool(flag) => vec![json!(!flag)],
+            Value::Null => vec![json!("x")],
+            _ => Vec::new(),
+        }
+    }
+    let vault = vault();
+    let original = serde_json::to_value(&vault.header).expect("json");
+    let mut paths = Vec::new();
+    leaves(&original, &mut Vec::new(), &mut paths);
+    assert!(paths.len() > 12, "{paths:?}");
+    let mut checked = 0;
+    for path in paths {
+        let pointer = format!("/{}", path.join("/"));
+        for variant in changed(original.pointer(&pointer).expect("leaf")) {
+            let mut edited = original.clone();
+            *edited.pointer_mut(&pointer).expect("leaf") = variant.clone();
+            let Ok(header) = serde_json::from_value::<Header>(edited) else {
+                continue;
+            };
+            if header == vault.header {
+                // A spelling the client reads the same way (for example padding).
+                continue;
+            }
+            checked += 1;
+            assert!(
+                vault.keys.check(&header).is_err(),
+                "{pointer} = {variant} passed the seal"
+            );
+        }
+    }
+    assert!(checked > 20, "only {checked} edits read as headers");
+}
+
+/// Every single-character typo of a recovery key, at every position, with every symbol: none
+/// reads as another key. The 2-byte checksum lets about 1 in 65,536 random strings through, so
+/// this pins that no single typo of this key is one of them; most come back `RecoveryTypo`.
+#[test]
+fn single_typos_never_read_as_another_key() {
+    let key = RecoveryKey::generate(&mut stream(11));
+    let text = key.format();
+    let symbols = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut typos = 0;
+    for (position, original) in text.char_indices() {
+        if original == '-' {
+            continue;
+        }
+        for symbol in symbols.chars().filter(|symbol| *symbol != original) {
+            let mut typo = text.clone();
+            typo.replace_range(position..position + 1, &symbol.to_string());
+            match RecoveryKey::parse(&typo) {
+                Ok(read) => assert_eq!(read, key, "{typo} read as another key"),
+                Err(error) => {
+                    assert_eq!(error, VaultError::RecoveryTypo);
+                    typos += 1;
+                }
+            }
+        }
+    }
+    assert!(typos > 1500, "{typos}");
+}
