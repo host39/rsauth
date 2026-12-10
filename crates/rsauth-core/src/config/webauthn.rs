@@ -103,9 +103,11 @@ impl WebAuthnBuilder {
         self
     }
 
-    /// Checks the id (a lowercase domain name, `localhost` included, no IP address), the name,
-    /// and every origin: `https://` with the id as its host or a parent of it, or
-    /// `http://localhost` for development; 1 to 16 origins, without path.
+    /// Checks the id (a lowercase domain name with at least one dot, or `localhost`; no IP
+    /// address), the name, and every origin: `https://` with the id as its host or a parent of
+    /// it, or `http://localhost` for development; 1 to 16 origins, without path, and without the
+    /// scheme's default port (browsers leave `:443` and `:80` out of the origin they report, so
+    /// such an origin would never match).
     pub fn build(self) -> Result<WebAuthnConfig, ConfigError> {
         let config = self.config;
         let id_ok = valid_rp_id(&config.rp_id);
@@ -141,9 +143,17 @@ impl WebAuthnBuilder {
     }
 }
 
+/// A relying party id: a [`valid_host`] with at least one dot (a registrable domain or a
+/// subdomain of one), or `localhost` for development. A single label such as `intranet` is
+/// refused: browsers accept it only on some setups, and keys bound to it break once the site
+/// moves to a real domain.
+fn valid_rp_id(id: &str) -> bool {
+    valid_host(id) && (id.contains('.') || id == "localhost")
+}
+
 /// A lowercase DNS name of letters, digits, and hyphens, labels of 1 to 63 characters that do
 /// not start or end with a hyphen, not all digits in the last label (no IPv4 address).
-fn valid_rp_id(id: &str) -> bool {
+fn valid_host(id: &str) -> bool {
     if id.is_empty() || id.len() > MAX_RP_ID_CHARS {
         return false;
     }
@@ -164,7 +174,8 @@ fn valid_rp_id(id: &str) -> bool {
 }
 
 /// `https://host[:port]` (or `http://localhost[:port]`) whose host is `rp_id` or a subdomain of
-/// it, as WebAuthn requires.
+/// it, as WebAuthn requires. The port has no leading zero and is not the scheme's default (443
+/// or 80), since a browser's origin never carries those.
 fn valid_origin(origin: &str, rp_id: &str) -> bool {
     let (rest, secure) = if let Some(rest) = origin.strip_prefix("https://") {
         (rest, true)
@@ -174,11 +185,15 @@ fn valid_origin(origin: &str, rp_id: &str) -> bool {
         return false;
     };
     let (host, port) = rest.split_once(':').unwrap_or((rest, ""));
+    let default = if secure { 443 } else { 80 };
     let port_ok = port.is_empty()
         || (port.len() <= 5
+            && !port.starts_with('0')
             && port.bytes().all(|byte| byte.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port > 0));
-    let host_ok = valid_rp_id(host)
+            && port
+                .parse::<u16>()
+                .is_ok_and(|port| port > 0 && port != default));
+    let host_ok = valid_host(host)
         && (host == rp_id
             || host
                 .strip_suffix(rp_id)
@@ -209,9 +224,12 @@ mod tests {
             config.origins(),
             ["https://example.com", "https://app.example.com:8443"]
         );
-        let local = WebAuthnConfig::builder("localhost", origins(&["http://localhost:4000"]))
-            .build()
-            .expect("valid");
+        let local = WebAuthnConfig::builder(
+            "localhost",
+            origins(&["http://localhost:4000", "https://localhost"]),
+        )
+        .build()
+        .expect("valid");
         assert_eq!(local.rp_name(), "localhost");
     }
 
@@ -223,6 +241,11 @@ mod tests {
             ("example.com", vec!["https://badexample.com"], ORIGINS),
             ("example.com", vec!["https://example.com/path"], ORIGINS),
             ("example.com", vec!["https://example.com:0"], ORIGINS),
+            ("example.com", vec!["https://example.com:443"], ORIGINS),
+            ("example.com", vec!["https://example.com:08443"], ORIGINS),
+            ("localhost", vec!["http://localhost:80"], ORIGINS),
+            ("intranet", vec!["https://intranet"], RP_ID),
+            ("com", vec!["https://com"], RP_ID),
             ("example.com", vec!["example.com"], ORIGINS),
             ("example.com", vec![], ORIGINS),
             ("Example.com", vec!["https://example.com"], RP_ID),

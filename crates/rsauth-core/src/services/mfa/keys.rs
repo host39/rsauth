@@ -318,9 +318,9 @@ impl MfaService {
 
     /// Checks an assertion of `key` against the ceremony's challenge, then the rules the core
     /// keeps: the user handle, the backup eligibility, and the signature counter (refused when
-    /// both the stored and the new counter are nonzero and the new one is not higher, a sign of
-    /// a cloned authenticator). Records the use atomically, never lowering the stored counter;
-    /// `false` for anything refused.
+    /// the stored counter is nonzero and the new one is not higher, a drop to 0 included: a sign
+    /// of a cloned authenticator). Records the use atomically, never lowering the stored
+    /// counter; `false` for anything refused.
     pub(crate) async fn assert_key(
         &self,
         key: &Passkey,
@@ -328,12 +328,12 @@ impl MfaService {
         assertion: &Assertion,
     ) -> AuthResult<bool> {
         let keys = self.keys()?;
-        let expected = Expectation {
+        let expected = Expectation::new(
             challenge,
-            rp_id: keys.config.rp_id(),
-            origins: keys.config.origins(),
-            user_verification: USER_VERIFICATION,
-        };
+            keys.config.rp_id(),
+            keys.config.origins(),
+            USER_VERIFICATION,
+        );
         let verified = match keys
             .verifier
             .authenticate(&expected, assertion, &key.public_key)
@@ -438,12 +438,12 @@ impl MfaService {
         response: &Attestation,
         label: String,
     ) -> AuthResult<Passkey> {
-        let expected = Expectation {
-            challenge: &ceremony.challenge,
-            rp_id: keys.config.rp_id(),
-            origins: keys.config.origins(),
-            user_verification: USER_VERIFICATION,
-        };
+        let expected = Expectation::new(
+            &ceremony.challenge,
+            keys.config.rp_id(),
+            keys.config.origins(),
+            USER_VERIFICATION,
+        );
         let credential = keys
             .verifier
             .register(&expected, response)
@@ -477,8 +477,9 @@ impl MfaService {
 
 /// The rules the core keeps on a verified assertion of `key`: the user handle (when the
 /// authenticator returned one), the backup eligibility (which never changes), and the signature
-/// counter (refused when both the stored and the new one are nonzero and the new one is not
-/// higher, a sign of a cloned authenticator).
+/// counter (WebAuthn Level 3, section 7.2, step 21: once the stored counter is nonzero, the new
+/// one must be higher, so a drop to 0 is refused too, a sign of a cloned authenticator; a key
+/// that never counts stays at 0 and passes).
 fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified) -> bool {
     let handle_ok = assertion
         .user_handle
@@ -488,7 +489,7 @@ fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified) -> bool {
         tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = "credential", "rsauth.mfa.webauthn.rejected");
         return false;
     }
-    if key.sign_count > 0 && verified.sign_count > 0 && verified.sign_count <= key.sign_count {
+    if key.sign_count > 0 && verified.sign_count <= key.sign_count {
         tracing::warn!(
             user_id = %key.user_id,
             passkey_id = %key.id,

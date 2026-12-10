@@ -52,8 +52,10 @@ pub trait MfaRepository: Send + Sync {
     ) -> AuthResult<bool>;
 
     /// Deletes the authenticator, and the recovery codes when no security key remains, in one
-    /// transaction. With `keep`, refuses ([`Removal::Last`]) when no security key remains.
-    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal>;
+    /// transaction. With `keep`, refuses ([`Removal::Last`]) unless a usable factor remains: a
+    /// security key, and only while `keys` (security keys are on; a stored key that cannot be
+    /// used does not count).
+    async fn remove(&self, user: UserId, keep: bool, keys: bool) -> AuthResult<Removal>;
 
     /// Replaces every recovery code of the account with `hashes`; `false` (and nothing changes)
     /// without a primary factor (a confirmed authenticator or a security key).

@@ -313,14 +313,15 @@ async fn refuses_absent_users_counter_regressions_and_keys_of_other_accounts() {
         .await;
     assert!(matches!(regressed, Err(AuthError::InvalidCode)));
     assert_eq!(harness.fakes.store.all_passkeys()[0].sign_count, 5);
-    // A key that stops counting (0) is accepted.
+    // A counter that drops to 0 after counting is refused too (WebAuthn Level 3, 7.2 step 21).
     let options = mfa
         .sign_in_options(&challenge, &client())
         .await
         .expect("options");
-    mfa.verify(&challenge, &blue.assert(&options.challenge, 0), &client())
-        .await
-        .expect("zero counter");
+    let dropped = mfa
+        .verify(&challenge, &blue.assert(&options.challenge, 0), &client())
+        .await;
+    assert!(matches!(dropped, Err(AuthError::InvalidCode)));
     // The stored counter never goes back, so a lower one is still refused afterwards.
     assert_eq!(harness.fakes.store.all_passkeys()[0].sign_count, 5);
     let (challenge, _) = token(sign_in(&harness, "root").await);
@@ -332,6 +333,26 @@ async fn refuses_absent_users_counter_regressions_and_keys_of_other_accounts() {
         .verify(&challenge, &blue.assert(&options.challenge, 3), &client())
         .await;
     assert!(matches!(lower, Err(AuthError::InvalidCode)));
+}
+
+/// A key that keeps no counter answers 0 every time and keeps working.
+#[tokio::test]
+async fn a_key_without_a_counter_keeps_answering_zero() {
+    let (harness, mfa) = on().await;
+    let root = harness.root().await;
+    let blue = SoftKey::new("blue");
+    register(&mfa, &root, &blue).await;
+    for _ in 0..3 {
+        let (challenge, _) = token(sign_in(&harness, "root").await);
+        let options = mfa
+            .sign_in_options(&challenge, &client())
+            .await
+            .expect("options");
+        mfa.verify(&challenge, &blue.assert(&options.challenge, 0), &client())
+            .await
+            .expect("a counterless key");
+    }
+    assert_eq!(harness.fakes.store.all_passkeys()[0].sign_count, 0);
 }
 
 #[tokio::test]
@@ -790,6 +811,53 @@ async fn turning_keys_off_keeps_the_second_step_of_key_accounts() {
     );
     let off = mfa.sign_in_options(&challenge, &client()).await;
     assert!(matches!(off, Err(AuthError::MethodDisabled { .. })));
+}
+
+/// While security keys are off, a stored key cannot be used, so it does not count as the factor
+/// that stays: a required role keeps its authenticator.
+#[tokio::test]
+async fn while_keys_are_off_a_stored_key_is_not_the_last_factor() {
+    let (harness, mfa) =
+        harness(MfaConfig::builder(KEY).required_roles(vec![Role::Administrator])).await;
+    let first = harness.register("root").await.expect("registers");
+    let root = harness.principal(&first).await;
+    register(&mfa, &root, &SoftKey::new("blue")).await;
+    let root = harness.principal(&first).await;
+    let setup = mfa.begin(&root).await.expect("begins");
+    let secret = decode(&setup.secret);
+    let code = |offset: i64| {
+        let step = totp::step(harness.fakes.clock.now()) + offset;
+        totp::format(totp::code(harness.fakes.tokens.as_ref(), &secret, step))
+    };
+    mfa.confirm(&root, &code(0), &client())
+        .await
+        .expect("confirms");
+    let config = AuthConfig::builder()
+        .mfa(
+            MfaConfig::builder(KEY)
+                .required_roles(vec![Role::Administrator])
+                .build()
+                .expect("valid"),
+        )
+        .setup_token(crate::services::fixture::SETUP)
+        .build()
+        .expect("valid");
+    let auth = crate::services::AuthService::new(harness.fakes.ports(), config)
+        .await
+        .expect("starts");
+    let off = auth.mfa().expect("on");
+    assert!(!off.webauthn());
+    let root = auth.verify(first.token.expose()).await.expect("verifies");
+    let last = off.remove(&root, &code(1), &client()).await;
+    assert!(matches!(last, Err(AuthError::LastFactor)));
+    let factors = crate::ports::MfaRepository::factors(harness.fakes.store.as_ref(), root.user_id)
+        .await
+        .expect("read");
+    assert!(factors.totp);
+    // With keys on again, the key counts and the authenticator may go.
+    mfa.remove(&root, &code(1), &client())
+        .await
+        .expect("removes with a usable key left");
 }
 
 /// Security key ports that fail the test when called.

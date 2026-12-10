@@ -235,12 +235,12 @@ fn origins() -> Vec<String> {
 }
 
 fn expected(origins: &[String]) -> Expectation<'_> {
-    Expectation {
-        challenge: &CHALLENGE,
-        rp_id: RP_ID,
-        origins,
-        user_verification: false,
-    }
+    Expectation::new(&CHALLENGE, RP_ID, origins, false)
+}
+
+/// [`expected`] with user verification required.
+fn verifying(origins: &[String]) -> Expectation<'_> {
+    Expectation::new(&CHALLENGE, RP_ID, origins, true)
 }
 
 /// What the software authenticator may get wrong on purpose.
@@ -366,10 +366,7 @@ fn registers_with_none_attestation_and_verifies_es256_assertions() {
     };
     let verified = verifier
         .authenticate(
-            &Expectation {
-                user_verification: true,
-                ..expected(&origins)
-            },
+            &verifying(&origins),
             &assert_with(&key, 4, flagged),
             &credential.public_key,
         )
@@ -520,10 +517,7 @@ fn refuses_registrations_that_do_not_match_the_ceremony() {
             Some(rejection)
         );
     }
-    let required = Expectation {
-        user_verification: true,
-        ..expected(&origins)
-    };
+    let required = verifying(&origins);
     assert_eq!(
         verifier
             .register(
@@ -686,10 +680,7 @@ fn refuses_assertions_that_do_not_match_the_ceremony_or_the_key() {
         Some(Rejection::Algorithm)
     );
     // User verification required but not performed.
-    let required = Expectation {
-        user_verification: true,
-        ..expected(&origins)
-    };
+    let required = verifying(&origins);
     assert_eq!(
         verifier
             .authenticate(&required, &assert_with(&key, 1, get()), &public)

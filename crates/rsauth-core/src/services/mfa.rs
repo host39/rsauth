@@ -448,7 +448,8 @@ impl MfaService {
     /// remains), and revokes the caller's other sessions and open challenges. Needs a step-up
     /// (`StepUpRequired`) and a fresh `proof` (a current authenticator code, a recovery code, or
     /// a security key's assertion answering [`MfaService::step_up_options`]). `LastFactor` while
-    /// the caller's role requires MFA and no security key remains.
+    /// the caller's role requires MFA and no usable security key remains (stored keys count only
+    /// while `AUTH_MFA_WEBAUTHN` is on).
     pub async fn remove<'a>(
         &self,
         principal: &Principal,
@@ -461,13 +462,14 @@ impl MfaService {
             return Err(AuthError::not_found("Authenticator"));
         }
         let keep = self.config.requires(user.role);
-        if keep && factors.primary() <= 1 {
+        let keys = self.keys.is_some();
+        if keep && factors.usable(keys) <= 1 {
             return Err(AuthError::LastFactor);
         }
         let slot = self.guard.admit(client)?;
         self.prove(user.id, proof.into(), Self::fresh(session), slot, client)
             .await?;
-        match self.repo.remove(user.id, keep).await? {
+        match self.repo.remove(user.id, keep, keys).await? {
             Removal::Removed => {}
             Removal::Last => return Err(AuthError::LastFactor),
             _ => return Err(AuthError::not_found("Authenticator")),
@@ -603,7 +605,7 @@ impl MfaService {
 
     /// The kinds a client can use: security keys only while they are on (an account whose keys
     /// remain after they were turned off still needs its second step, and finishes it with an
-    /// authenticator or a recovery code).
+    /// authenticator or a recovery code when it has one; otherwise it waits until keys are back).
     fn kinds(&self, factors: &Factors) -> Vec<FactorKind> {
         factors
             .kinds()

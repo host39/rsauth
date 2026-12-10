@@ -25,6 +25,8 @@ pub const EDDSA: i64 = -8;
 pub const RS256: i64 = -257;
 /// The algorithms registration offers, preferred first.
 pub const ALGORITHMS: [i64; 3] = [ES256, EDDSA, RS256];
+/// The only WebAuthn credential type (`type` of a credential and of its descriptors).
+pub const PUBLIC_KEY: &str = "public-key";
 
 /// A registered security key or passkey.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,6 +127,7 @@ impl Ceremony {
 /// A credential the browser may use (`allowCredentials`) or must not create again
 /// (`excludeCredentials`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct KeyDescriptor {
     pub id: Vec<u8>,
     pub transports: Vec<String>,
@@ -139,8 +142,12 @@ impl From<&Passkey> for KeyDescriptor {
     }
 }
 
-/// What a browser needs to register a key (`PublicKeyCredentialCreationOptions`).
+/// What a browser needs to register a key (`PublicKeyCredentialCreationOptions`). The JSON
+/// form for `PublicKeyCredential.parseCreationOptionsFromJSON` is
+/// `rsauth::contracts::WebAuthnCreationOptions::from(&options)`; the policy it carries (no
+/// attestation, a preferred resident key, `credProps`) is set here.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct CreationOptions {
     pub challenge: Vec<u8>,
     pub rp_id: String,
@@ -157,8 +164,26 @@ pub struct CreationOptions {
     pub timeout_ms: u32,
 }
 
-/// What a browser needs to use a key (`PublicKeyCredentialRequestOptions`).
+impl CreationOptions {
+    /// `attestation`: RsAuth trusts no attestation, so it asks for none.
+    pub const ATTESTATION: &'static str = "none";
+    /// `authenticatorSelection.residentKey`: discoverable credentials are preferred, so passkey
+    /// sign-in can use them later; `requireResidentKey` is `false`.
+    pub const RESIDENT_KEY: &'static str = "preferred";
+    /// `extensions.credProps`: the browser reports whether the credential is discoverable.
+    pub const CRED_PROPS: bool = true;
+
+    /// `authenticatorSelection.userVerification`: `required` or `preferred`.
+    pub fn verification(&self) -> &'static str {
+        verification(self.user_verification)
+    }
+}
+
+/// What a browser needs to use a key (`PublicKeyCredentialRequestOptions`). The JSON form for
+/// `PublicKeyCredential.parseRequestOptionsFromJSON` is
+/// `rsauth::contracts::WebAuthnRequestOptions::from(&options)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct RequestOptions {
     pub challenge: Vec<u8>,
     pub rp_id: String,
@@ -167,6 +192,35 @@ pub struct RequestOptions {
     /// Whether user verification is required; otherwise preferred.
     pub user_verification: bool,
     pub timeout_ms: u32,
+}
+
+impl RequestOptions {
+    /// `userVerification`: `required` or `preferred`.
+    pub fn verification(&self) -> &'static str {
+        verification(self.user_verification)
+    }
+}
+
+/// The WebAuthn text of a user verification requirement.
+fn verification(required: bool) -> &'static str {
+    if required { "required" } else { "preferred" }
+}
+
+/// The shape checks of a browser's credential JSON before its fields are decoded: `type` must
+/// be `public-key` (`Validation` on `credential.type`) and `id` must repeat `rawId`
+/// (`Validation` on `credential.id`). `rsauth::contracts` runs it in its conversions; callers
+/// that read the JSON themselves run it before [`Attestation::decode`] or [`Assertion::decode`].
+pub fn check_credential(kind: &str, id: &str, raw_id: &str) -> AuthResult<()> {
+    if kind != PUBLIC_KEY {
+        return Err(AuthError::validation(
+            "credential.type",
+            "Must be public-key.",
+        ));
+    }
+    if id != raw_id {
+        return Err(AuthError::validation("credential.id", "Must equal rawId."));
+    }
+    Ok(())
 }
 
 /// A registration response (`RegistrationResponseJSON`), decoded from base64url.
@@ -309,11 +363,28 @@ fn field(text: &str, name: &str, min: usize, max: usize) -> AuthResult<Vec<u8>> 
 /// What a response must match: the ceremony's challenge, the relying party, and whether user
 /// verification is required.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Expectation<'a> {
     pub challenge: &'a [u8],
     pub rp_id: &'a str,
     pub origins: &'a [String],
     pub user_verification: bool,
+}
+
+impl<'a> Expectation<'a> {
+    pub fn new(
+        challenge: &'a [u8],
+        rp_id: &'a str,
+        origins: &'a [String],
+        user_verification: bool,
+    ) -> Self {
+        Self {
+            challenge,
+            rp_id,
+            origins,
+            user_verification,
+        }
+    }
 }
 
 /// A credential the verifier accepted at registration.
@@ -468,5 +539,22 @@ mod tests {
         assert_eq!(attestation.transports, ["usb"]);
         assert!(Attestation::decode(&"A".repeat(2000), "e30", "oA", Vec::new(), None).is_err());
         assert_eq!(Rejection::RpId.to_string(), "rp-id");
+    }
+
+    #[test]
+    fn credentials_must_be_public_keys_that_repeat_their_id() {
+        check_credential("public-key", "AQID", "AQID").expect("valid");
+        for (kind, id, field) in [
+            ("password", "AQID", "credential.type"),
+            ("public-key", "AQIE", "credential.id"),
+        ] {
+            let error = check_credential(kind, id, "AQID").expect_err("refused");
+            assert!(
+                matches!(&error, AuthError::Validation { field: name, .. } if name == field),
+                "{error:?}"
+            );
+        }
+        assert_eq!(verification(false), "preferred");
+        assert_eq!(verification(true), "required");
     }
 }

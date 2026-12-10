@@ -190,8 +190,14 @@ async fn removal_keeps_the_last_factor_when_asked_and_takes_codes_with_it(pool: 
     // A key back, then removing the authenticator keeps the codes; removing the last key
     // deletes them.
     keys.add(&key(alice.id, 3), 10, None).await.expect("adds");
+    // While security keys are off, a stored key is not the factor that stays.
     assert_eq!(
-        mfa.remove(alice.id, true).await.expect("removes"),
+        mfa.remove(alice.id, true, false).await.expect("refused"),
+        Removal::Last
+    );
+    assert!(mfa.factors(alice.id).await.expect("read").totp);
+    assert_eq!(
+        mfa.remove(alice.id, true, true).await.expect("removes"),
         Removal::Removed
     );
     assert_eq!(mfa.factors(alice.id).await.expect("read").recovery_codes, 1);
@@ -212,7 +218,7 @@ async fn removal_keeps_the_last_factor_when_asked_and_takes_codes_with_it(pool: 
             .expect("confirms")
     );
     assert_eq!(
-        mfa.remove(alice.id, true).await.expect("refused"),
+        mfa.remove(alice.id, true, true).await.expect("refused"),
         Removal::Last
     );
     assert!(mfa.factors(alice.id).await.expect("read").totp);

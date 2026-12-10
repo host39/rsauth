@@ -266,7 +266,7 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
-    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal> {
+    async fn remove(&self, user: UserId, keep: bool, keys: bool) -> AuthResult<Removal> {
         const KEY: &str = "rsauth.mfa.remove.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         lock_factors(&mut tx, user, KEY).await?;
@@ -285,7 +285,8 @@ impl MfaRepository for SqlxMfaRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(internal(KEY))?;
-        if keep && !keyed {
+        // A stored key counts as the factor that stays only while security keys are on.
+        if keep && !(keys && keyed) {
             // Dropping the transaction rolls the delete back.
             return Ok(Removal::Last);
         }

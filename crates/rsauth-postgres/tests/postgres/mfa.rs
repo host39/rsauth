@@ -299,11 +299,13 @@ async fn recovery_codes_work_once_and_only_with_an_authenticator(pool: PgPool) {
     );
     // Removing the authenticator deletes the codes too.
     assert_eq!(
-        repo.remove(user.id, false).await.expect("removed"),
+        repo.remove(user.id, false, true).await.expect("removed"),
         Removal::Removed
     );
     assert_eq!(
-        repo.remove(user.id, false).await.expect("nothing left"),
+        repo.remove(user.id, false, true)
+            .await
+            .expect("nothing left"),
         Removal::Missing
     );
     assert_eq!(

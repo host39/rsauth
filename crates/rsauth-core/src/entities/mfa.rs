@@ -123,6 +123,14 @@ impl Factors {
         u32::from(self.totp).saturating_add(self.passkeys)
     }
 
+    /// How many primary factors the account can use now: [`Factors::primary`], with the
+    /// security keys only while `keys` (security keys are on). A stored key that cannot be used
+    /// still forces the second step (fail closed) but never counts as the factor that stays.
+    pub fn usable(&self, keys: bool) -> u32 {
+        let passkeys = if keys { self.passkeys } else { 0 };
+        u32::from(self.totp).saturating_add(passkeys)
+    }
+
     /// The kinds the account can verify with, primary ones first. Recovery codes count only
     /// while a primary factor exists.
     pub fn kinds(&self) -> Vec<FactorKind> {

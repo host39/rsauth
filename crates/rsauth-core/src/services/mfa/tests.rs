@@ -922,7 +922,7 @@ impl MfaRepository for Sealed {
     async fn advance(&self, _: &TotpFactor, _: i64, _: Option<&[u8]>) -> AuthResult<bool> {
         panic!("{SEALED}")
     }
-    async fn remove(&self, _: UserId, _: bool) -> AuthResult<Removal> {
+    async fn remove(&self, _: UserId, _: bool, _: bool) -> AuthResult<Removal> {
         panic!("{SEALED}")
     }
     async fn replace_codes(

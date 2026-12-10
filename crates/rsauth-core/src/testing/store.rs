@@ -874,13 +874,13 @@ impl crate::ports::MfaRepository for MemoryStore {
         }
     }
 
-    async fn remove(&self, user: UserId, keep: bool) -> AuthResult<Removal> {
+    async fn remove(&self, user: UserId, keep: bool, keys: bool) -> AuthResult<Removal> {
         let mut state = self.open()?;
         if !state.totp.contains_key(&user) {
             return Ok(Removal::Missing);
         }
         let others = state.passkeys(user) > 0;
-        if keep && !others {
+        if keep && !(keys && others) {
             return Ok(Removal::Last);
         }
         state.totp.remove(&user);

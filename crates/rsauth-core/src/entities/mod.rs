@@ -30,8 +30,8 @@ pub use crate::entities::mfa::{
 };
 pub use crate::entities::passkey::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
-    ES256, Expectation, KeyDescriptor, MAX_PASSKEYS, NewCredential, Passkey, RS256, Rejection,
-    Removal, RequestOptions, Verified,
+    ES256, Expectation, KeyDescriptor, MAX_PASSKEYS, NewCredential, PUBLIC_KEY, Passkey, RS256,
+    Rejection, Removal, RequestOptions, Verified, check_credential,
 };
 pub use crate::entities::principal::Principal;
 pub use crate::entities::session::Session;
