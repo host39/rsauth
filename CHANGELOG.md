@@ -117,6 +117,8 @@ Security keys and passkeys (WebAuthn) as a second factor and for step-up, severa
 - Error docs of the MFA routes name `ENTITY_NOT_FOUND`, the code they always answered (they said `NOT_FOUND`).
 - Confirming or removing an authenticator (`MfaService::confirm`, `remove`, and `finish`; `POST /auth/mfa/totp/confirm`, `DELETE /auth/mfa/totp`, and enrollment through a challenge) now also revokes the account's open sign-in challenges and security key ceremonies, besides the other sessions, as registering or removing a key does.
 - `POST /auth/mfa/totp/begin` (`MfaService::begin`) needs a step-up (`401 STEP_UP_REQUIRED`) instead of a recent sign-in while the account has a security key.
+- The second sign-in step (`MfaService::verify`, `finish`, and `enroll_key`) checks the account again after its session is stored, and withdraws the session (`INVALID_CODE`, or `403` for a disabled account) when a password change, a reset, or a disable landed between its earlier check and the insert. Before, such a change could leave a fresh `aal2` session alive under the replaced password. Log `rsauth.mfa.session-withdrawn`.
+- While `AUTH_MFA` is on, administrator reads (`AdminService::list` and `get`, `GET /admin/users` and `GET /admin/users/{id}`) need a session that meets the sign-in policy: an administrator with a factor needs an `aal2` session of any age (`401 STEP_UP_REQUIRED`), and one whose role is in `AUTH_MFA_REQUIRED_ROLES` without a factor enrolls first (`401 MFA_ENROLLMENT_REQUIRED`). Before, a one-factor session that predated the policy kept reading every account. Administration screens handle the two codes as they do for writes.
 
 ### Deprecated
 

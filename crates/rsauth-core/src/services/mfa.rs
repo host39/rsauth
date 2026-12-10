@@ -10,6 +10,8 @@
 
 mod keys;
 #[cfg(test)]
+mod races;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
@@ -264,7 +266,8 @@ impl MfaService {
     /// client's IP; wrong codes also count toward the account's second-step lockout
     /// (`MfaLocked`). A disabled account fails with `Forbidden`, and a password challenge whose
     /// password changed after it was issued with `InvalidCode`; both are checked before the
-    /// code and again after it.
+    /// code, again after it, and once more after the session is stored, which withdraws it
+    /// (see [`MfaService::establish`]).
     pub async fn verify<'a>(
         &self,
         challenge: &str,
@@ -285,10 +288,7 @@ impl MfaService {
             .await?;
         let user = self.settle(&hash, &challenge).await?;
         let methods = vec![challenge.method, kind.method()];
-        let signed = self
-            .sessions
-            .establish(user, methods, Assurance::Aal2, client)
-            .await?;
+        let signed = self.establish(user, &challenge, methods, client).await?;
         tracing::info!(
             user_id = %signed.user.id,
             factor = %kind,
@@ -322,7 +322,8 @@ impl MfaService {
     /// The sign-in checks (a disabled account, a password changed since the challenge) run
     /// before the code, and the confirmation consumes the challenge in the same atomic step, so
     /// a challenge that is spent, expired, or revoked (a password change revokes it) never
-    /// confirms a factor.
+    /// confirms a factor. They run again after the code and once more after the session is
+    /// stored, so a change that lands meanwhile leaves no session.
     pub async fn finish(
         &self,
         challenge: &str,
@@ -355,9 +356,7 @@ impl MfaService {
         let revoked = self.revoke(user.id, None).await?;
         tracing::info!(user_id = %user.id, revoked, "rsauth.mfa.enrolled");
         let methods = vec![challenge.method, AuthMethod::Totp];
-        self.sessions
-            .establish(user, methods, Assurance::Aal2, client)
-            .await
+        self.establish(user, &challenge, methods, client).await
     }
 
     /// Runs the second factor on the caller's session and raises it to `aal2`, so sensitive
@@ -674,6 +673,35 @@ impl MfaService {
             .await?
             .filter(|challenge| challenge.purpose == purpose);
         Ok(challenge.map(|challenge| (hash, challenge)))
+    }
+
+    /// Issues the `aal2` session of a finished second step, then checks the sign-in again
+    /// ([`MfaService::vet`]) now that the session is stored. A password change or reset, or a
+    /// disabled account, that landed after the earlier check revoked the account's sessions
+    /// before this one existed: the session is withdrawn and the step fails as the check does.
+    /// A change that lands later revokes the session itself, so no second step finished under
+    /// a replaced password keeps a session.
+    async fn establish(
+        &self,
+        user: User,
+        challenge: &MfaChallenge,
+        methods: Vec<AuthMethod>,
+        client: &ClientInfo,
+    ) -> AuthResult<SignedIn> {
+        let signed = self
+            .sessions
+            .establish(user, methods, Assurance::Aal2, client)
+            .await?;
+        if let Err(error) = self.vet(challenge).await {
+            self.sessions.withdraw(&signed).await?;
+            tracing::info!(
+                user_id = %signed.user.id,
+                session_id = %signed.session.id,
+                "rsauth.mfa.session-withdrawn"
+            );
+            return Err(error);
+        }
+        Ok(signed)
     }
 
     /// After a correct second factor: consumes the challenge (`InvalidCode` when another request

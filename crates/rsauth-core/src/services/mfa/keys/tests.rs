@@ -17,7 +17,7 @@ use crate::services::SignIn;
 use crate::services::fixture::{Harness, PASSWORD, client, client_at};
 use crate::testing::FakeKeys;
 use crate::totp;
-use crate::values::{Role, TokenHash};
+use crate::values::{Assurance, Role, TokenHash};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
