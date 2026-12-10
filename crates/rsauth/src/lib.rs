@@ -182,6 +182,12 @@ pub mod contracts {
         TotpSetupResponse,
     };
     pub use rsauth_contracts::{
+        OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
+        OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
+        OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
+        OpaqueUpgradeFinishRequest, OpaqueUpgradeStartRequest, PasswordProtocol,
+    };
+    pub use rsauth_contracts::{
         PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
         WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
         WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
@@ -190,6 +196,11 @@ pub mod contracts {
         WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
         WebAuthnUser, WebAuthnVerifyRequest,
     };
+
+    /// Reading OPAQUE messages (base64url) with the field's name in the error.
+    pub mod opaque {
+        pub use rsauth_contracts::opaque::decode;
+    }
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes

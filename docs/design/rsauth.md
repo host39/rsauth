@@ -22,7 +22,7 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 - Passwordless email sign-in ([ADR-006](../adr/006-email-sign-in.md)): one mailed challenge redeemed by an 8-character code or a link, through a `Mailer` port the application implements; accounts selected only by a verified address.
 - An optional end-to-end encryption key vault ([ADR-007](../adr/007-e2ee-vault.md)), chosen at startup with `AUTH_VAULT` (off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records with the data key. See [Key Vault](#key-vault).
 - Optional two-factor authentication ([ADR-008](../adr/008-two-factor-authentication.md)), chosen at startup with `AUTH_MFA` (off by default): authenticator app codes (TOTP) and single-use recovery codes as the second step of password and email sign-in, per-role enforcement, step-up for sensitive changes, and a lockout of its own; security keys and passkeys (WebAuthn) as a further second factor with `AUTH_MFA_WEBAUTHN` ([ADR-009](../adr/009-security-keys.md)). See [Two-Factor Authentication](#two-factor-authentication).
-- Username and password sign-in.
+- Username and password sign-in, with the password proven either the classic way (sent to the server, checked against an Argon2id hash) or with OPAQUE (RFC 9807, [ADR-011](../adr/011-opaque-password-authentication.md)), so the server never sees it; `AUTH_PASSWORD_PROTOCOL` chooses `classic` (default), `opaque`, or `both`. See [OPAQUE Password Authentication](#opaque-password-authentication).
 - Opaque bearer session tokens stored as SHA-256 hashes (immediately revocable, no signing keys to manage).
 - First-run setup: the first account becomes an administrator and needs a setup token.
 - Roles for authorization: `administrator`, `manager`, `user`.
@@ -43,6 +43,9 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 | Several OpenID Connect providers at once | A list of `OidcConfig`s keyed by issuer; `auth.identities` already keys by (provider, issuer, subject) |
 | Forward-auth headers from a trusted proxy | A method that reads `Remote-User` only from `AUTH_TRUSTED_PROXIES`; needs its own threat model ([ADR-005](../adr/005-openid-connect.md)) |
 | Microsoft sign-in with RsAuth sessions | A route that exchanges a verified Microsoft token for a session (`methods` `{microsoft}`) through `SessionService`, as OpenID Connect does |
+| OPAQUE key rotation | `AUTH_OPAQUE_SETUP_PREVIOUS` answers records whose `server_key` is the previous setup's, and the client re-registers after its next sign-in ([ADR-011](../adr/011-opaque-password-authentication.md)) |
+| Vault slot from OPAQUE's export key | A `password` slot kind whose wrap key derives from the export key, so the sign-in password also unlocks the vault ([ADR-011](../adr/011-opaque-password-authentication.md)) |
+| Hybrid post-quantum aPAKE | A second suite beside `opaque-v1` (records carry their suite), accounts moving one at a time as classic ones move to OPAQUE (issue #13) |
 | Password recovery by email | A `recover` purpose of `auth.email_challenges` and a route that sets a new password; the verified `auth.users.email` exists |
 | Approve another device from a link | A challenge state that a waiting device polls |
 | Fine-grained permissions | `Permission` values checked through `Policy`; roles map to permission sets |
@@ -60,12 +63,13 @@ rsauth/
     rsauth-crypto/            Argon2id hasher, token issuer, HMAC keyed hasher, MFA cipher (implements core ports)
     rsauth-microsoft/         opt-in: Microsoft access token verifier + HTTPS fetch of the tenant's keys
     rsauth-oidc/              opt-in: OpenID Connect ID token verifier + HTTPS fetch of discovery and keys
+    rsauth-opaque/            opt-in: OPAQUE server on opaque-ke (ristretto255, 3DH, SHA-512) + a Rust client of the same suite (pure, no IO)
     rsauth-webauthn/          opt-in: WebAuthn verifier of security keys and passkeys on ring (CBOR, COSE, attestation `none` and `packed`; pure, no IO)
     rsauth-vault/             opt-in client crate of the key vault: data key, slots, seal, proof, recovery keys, record encryption (pure, no IO, builds for wasm32)
     rsauth-postgres/          sqlx repositories + migrations in schema `auth`
     rsauth-contracts/         DTOs (serde + utoipa; optional ts-rs under the `ts` feature) + the WebAuthn conversions to and from core types
     rsauth-axum/              opt-in: router, guard layer, extractors, HTTP error responses
-    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `oidc`, `webauthn`, `vault`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
+    rsauth/                   facade: re-exports + `RsAuth::builder()`; features `postgres` (default), `axum`, `microsoft`, `oidc`, `opaque`, `webauthn`, `vault`, `migrate`, `contracts`, `crypto`, `testing`, `ts`
   packages/contracts/         npm package `@rsauth/contracts`: generated TS types + Zod schemas
   examples/server/            minimal axum app using the facade (docs and smoke tests)
   docs/                       design, ADRs, integration guide
@@ -75,15 +79,16 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 
 | Crate | Must not depend on |
 | --- | --- |
-| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, `aws-lc-rs`, `chacha20poly1305`, `hmac`, `ring`, `rustls`, `sha1`, `sha2`, any other rsauth crate |
+| `rsauth-core` | `axum`, `http`, `hyper`, `tower`, `sqlx`, `utoipa`, `ts-rs`, `argon2`, `aws-lc-rs`, `chacha20poly1305`, `hmac`, `opaque-ke`, `ring`, `rustls`, `sha1`, `sha2`, any other rsauth crate |
 | `rsauth-crypto` | `axum`, `sqlx`, `rsauth-postgres`, `rsauth-axum` |
 | `rsauth-microsoft` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto` |
 | `rsauth-oidc` | `axum`, `sqlx`, `argon2`, `rsauth-postgres`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft` |
-| `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft`, `rsauth-oidc` |
+| `rsauth-postgres` | `axum`, `utoipa`, `rsauth-axum`, `rsauth-crypto`, `rsauth-microsoft`, `rsauth-oidc`, `rsauth-opaque` |
 | `rsauth-webauthn` | `axum`, `http`, `hyper`, `rustls`, `sqlx`, `tokio`, `utoipa`, every rsauth crate but `rsauth-core` (pure checks on bytes) |
+| `rsauth-opaque` | `axum`, `http`, `hyper`, `reqwest`, `rustls`, `sqlx`, `tokio`, `utoipa`, every rsauth crate but `rsauth-core` (pure protocol on bytes) |
 | `rsauth-vault` | every other rsauth crate, `aws-lc-rs`, `axum`, `http`, `hyper`, `reqwest`, `ring`, `rustls`, `sqlx`, `tokio`, `utoipa` (the pure client of the vault; it builds for `wasm32-unknown-unknown`) |
 | `rsauth-contracts` | `sqlx`, `axum`, `rsauth-postgres` |
-| `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc` (it talks to core services only) |
+| `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc`, `rsauth-opaque` (it talks to core services only) |
 | every library crate but `rsauth-microsoft` and `rsauth-oidc` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
 
 Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper, hyper-util, hyper-rustls, and rustls on its aws-lc-rs provider with hybrid post-quantum key exchange ([ADR-010](../adr/010-post-quantum-tls.md)). Token signatures stay on ring.
@@ -301,6 +306,24 @@ trait PasskeyRepository {
     async fn start(&self, ceremony: &Ceremony) -> Result<()>;                         // one open ceremony per account and purpose: replaces an older one
     async fn take(&self, user, purpose: CeremonyPurpose, binding: &[u8], at) -> Result<Option<Ceremony>>; // deletes and returns an open matching ceremony
 }
+// OPAQUE only (optional fields `opaque_records` and `opaque` of `Ports`, both required while `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`; the facade fills them with `SqlxOpaqueRepository` and, with its `opaque` feature, `rsauth_opaque::Server`).
+trait OpaqueServer {                                                                  // stateless; every call gets the setup (`AUTH_OPAQUE_SETUP`)
+    fn suite(&self) -> &'static str;                                                  // `opaque-v1`, stored in every record
+    fn public_key(&self, setup: &[u8]) -> Result<Vec<u8>>;
+    fn register(&self, setup: &[u8], request: &[u8], identifier: &[u8]) -> Result<Option<Vec<u8>>>; // None: the request does not parse
+    fn record(&self, upload: &[u8]) -> Option<Vec<u8>>;
+    fn start(&self, setup: &[u8], record: Option<&[u8]>, request: &[u8], identifier: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>>; // (state, response); a fake record without one
+    fn finish(&self, state: &[u8], finalization: &[u8]) -> bool;
+}
+trait OpaqueRepository {
+    async fn find(&self, username: &Username) -> Result<Option<(User, Option<OpaqueRecord>)>>;
+    async fn sign_up(&self, user: NewUser, record: NewRecord, policy: RegisterPolicy) -> Result<User>; // as `UserRepository::register`, under the same lock
+    async fn save(&self, user: UserId, record: NewRecord) -> Result<()>;               // insert or replace, and delete the classic credential, in one transaction
+    async fn delete(&self, user: UserId) -> Result<bool>;                             // an administrator's reset to a classic password
+    async fn start(&self, state: &OpaqueState) -> Result<()>;
+    async fn take(&self, hash: &TokenHash, purpose: OpaquePurpose, at) -> Result<Option<OpaqueState>>; // deletes and returns an unexpired state of that purpose
+    async fn purge(&self, before) -> Result<u64>;
+}
 trait PasskeyVerifier {                                                               // `WebAuthnVerifier` in rsauth-webauthn
     fn register(&self, expected: &Expectation, response: &Attestation) -> Result<NewCredential, Rejection>;
     fn authenticate(&self, expected: &Expectation, response: &Assertion, public_key: &[u8]) -> Result<Verified, Rejection>;
@@ -318,6 +341,7 @@ The rules the repositories apply inside their transactions are defined in core s
 | `AuthService` | Holds the services of the enabled methods (`password()`, `microsoft()`, `oidc()`, `email()`, and `session_service()` while `password`, `oidc`, or `email` is on) and what they share: `setup_status()` (needs setup, registration open, methods), `identify(bearer)` (a token with `.` goes to Microsoft sign-in, any other to the session lookup, each only while its method is on; pending accounts included) and `verify(bearer)` (the same, refusing pending accounts), `me`, `update_profile(display_name)`, `approve(id)` (the application's approval of a pending account), `user(id)` and `users(ids)` (account reads without a caller, for background work), `purge`. The 0.1 password operations remain as deprecated delegates |
 | `SessionService` | Built while `password`, `oidc`, or `email` is enabled; the sessions these methods issue: `verify(token)` (hash, load session plus user, reject expired, disabled, or deleted, and sessions established with a method that is now off; slide `last_used_at` at most hourly), `logout(principal)`, `list`, `revoke(session_id)`, `revoke_others`, `purge` (expired sessions) |
 | `PasswordService` | Built only while `password` is enabled: `register(input, setup_token, client)`, `login(username, password, client)` (fails with `MFA_REQUIRED` or `MFA_ENROLLMENT_REQUIRED` where a second step is due), `sign_in(username, password, client)` (the same check, returning a `SignIn` outcome), `change_password(current, new, client)` (revokes other sessions; a wrong current password counts toward the lockout and fails as a validation error on `current`), `purge` (expired sessions and the failure records of unknown usernames that no longer count); `logout`, `verify`, `sessions`, `revoke`, and `revoke_others` delegate to `SessionService` |
+| `OpaqueService` | Built only while `password` is enabled and `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both` ([OPAQUE Password Authentication](#opaque-password-authentication)): `login_start(username, request, client)` and `login_finish(login, finalization, client)` (a `SignIn` outcome like `PasswordService::sign_in`), `register_start(username, request)` and `register_finish(registration, display_name, setup_token, record, client)`, `change_start(principal, credential_request, registration_request, client)` and `change_finish(principal, change, finalization, record, client)`, while both protocols run `upgrade_start(principal, current, request, client)` and `upgrade_finish(principal, registration, record)`, `server_key()`, `suite()`, `purge` |
 | `MicrosoftService` | Built only while `microsoft` is enabled: `verify(token)` (the verifier checks the token; the linked account is loaded, or created on the first sign-in; a disabled account is refused), `setup(principal, setup_token)` (first administrator) |
 | `OidcService` | Built only while `oidc` is enabled: `sign_in(id_token, nonce, client)` (the verifier checks the ID token; its `nonce` must equal the one given; the token's hash is recorded in `ReplayRepository`, refused if already there; the linked account is loaded, or created on the first sign-in; a disabled account is refused; then a session with `methods` `{oidc}`; a failed exchange releases the record), `setup(principal, setup_token)` (first administrator, for callers signed in with `oidc`), `purge` (records of exchanged tokens past their lifetime), `config()` |
 | `EmailService` | Built only while `email` is enabled: `start(email, client)` and `change(principal, email, client)` (validate and check the per-IP start limit, then return a `Delivery` whose `send()` stores the challenge and calls the `Mailer` after the client got its answer; `change` also needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise, and an approved account), `verify_code(email, code, client)` and `verify_token(token, client)` (redeem a sign-in challenge; the account with the verified address, or a new one by `AUTH_EMAIL_NEW_ACCOUNTS`; then a session with `methods` `{email}`), `confirm(principal, code, client)` (the address becomes the caller's verified email), `setup(principal, setup_token)` (first administrator), `purge` |
@@ -392,6 +416,7 @@ While `AUTH_MFA` is on, the second step has a lockout of its own (`auth.mfa_fail
 | `LastFactor` (the role requires two-factor authentication) | 422 | `LAST_FACTOR` |
 | `FactorExists` (an authenticator is already confirmed) | 409 | `FACTOR_EXISTS` |
 | `MethodDisabled { method }` (Rust calls into a method that is off) | 403 | `METHOD_DISABLED` |
+| `ProtocolDisabled { protocol }` (a classic password operation while `AUTH_PASSWORD_PROTOCOL` is `opaque`) | 403 | `PROTOCOL_DISABLED` |
 | `VaultExists` (the account already has a vault) | 409 | `VAULT_EXISTS` |
 | `VaultMissing` (the account has no vault) | 404 | `VAULT_MISSING` |
 | `VaultConflict` (the vault's epoch moved on since the client read it) | 409 | `VAULT_CONFLICT` |
@@ -596,6 +621,36 @@ Open WebAuthn ceremonies, one per account and purpose, single use, 5 minutes.
 
 Both tables exist whether or not `AUTH_MFA_WEBAUTHN` is on; the migration is expand only.
 
+### `auth.opaque_credentials`
+
+One OPAQUE record per account, in place of a classic credential ([ADR-011](../adr/011-opaque-password-authentication.md)); migration `20261212120000_create_opaque`.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null; kept when the record is replaced |
+| `changed_at` | `timestamptz` | not null; the last password change (the second factor's reuse window reads it) |
+| `user_id` | `uuid` | primary key, references `auth.users` on delete cascade |
+| `suite` | `text` | not null, `CHECK (suite IN ('opaque-v1'))`; a record of a suite the server does not run answers like a missing one |
+| `server_key` | `text` | not null; the server's public key (base64url) when the record was made |
+| `identifier` | `bytea` | not null, 1 to 255 bytes; the random credential identifier the OPRF key derives from |
+| `record` | `bytea` | not null, at most 4096 bytes; the client's registration upload, which the server cannot open |
+
+### `auth.opaque_states`
+
+The server's side of an OPAQUE exchange between its round trips, under the SHA-256 hash of the token the client got; taken (deleted) once, 60 seconds, purged when expired.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at`, `expires_at` | `timestamptz` | not null; index on `expires_at` |
+| `locked_until` | `timestamptz` | a lock this sign-in start set (its own proven finish lifts it) |
+| `failures` | `integer` | not null, `>= 0`; the failures the start's reservation saw |
+| `user_id` | `uuid` | references `auth.users` on delete cascade; null for an unknown username or a registration |
+| `token_hash` | `bytea` | primary key, 32 bytes |
+| `purpose` | `text` | not null, `CHECK (purpose IN ('login','register','change','upgrade'))` |
+| `username` | `text` | the username of a sign-in or registration |
+| `identifier` | `bytea` | the credential identifier the finish stores or checks |
+| `state` | `bytea` | the OPAQUE server state of a sign-in or change |
+
 ### `auth.vaults`
 
 One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); binary values are stored as the base64url text clients send, and the server never reads them.
@@ -667,11 +722,11 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 
 Relative to where the application mounts the router (for example `/api`):
 
-Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`, `mfa` means `AUTH_MFA=true`, `webauthn` means `AUTH_MFA_WEBAUTHN=true` as well).
+Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`, `mfa` means `AUTH_MFA=true`, `webauthn` means `AUTH_MFA_WEBAUTHN=true` as well, `opaque` means `password` with `AUTH_PASSWORD_PROTOCOL` `opaque` or `both`, and `both` that protocol setting only). While the protocol is `opaque`, the classic `POST /auth/register`, `POST /auth/login`, and `POST /auth/password` stay mounted and answer `403 PROTOCOL_DISABLED`.
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods, oidc? }` for first-run and sign-in screens; `oidc` is `{ name, issuer, clientId }` while `oidc` is on |
+| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods, oidc?, passwordProtocol? }` for first-run and sign-in screens; `oidc` is `{ name, issuer, clientId }` while `oidc` is on; `passwordProtocol` (`classic`, `opaque`, `both`) while `password` is on |
 | `GET /auth/me` | any | user, pending too | current user (`pending` tells) |
 | `PATCH /auth/me` | any | user | `displayName` |
 | `GET /admin/users` | any | administrator | paginated list |
@@ -683,6 +738,14 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/login` | password | public | `username`, `password`; returns token, expiry, and user |
 | `POST /auth/logout` | password, oidc, or email | user, pending too | revokes the current session; `204` (`403` for a caller without a session) |
 | `POST /auth/password` | password | user | `current`, `new`; revokes other sessions |
+| `POST /auth/opaque/login/start` | opaque | public | `username`, `credentialRequest`; returns `login`, `credentialResponse`, `expiresAt` for every username; counts as a failure until the finish proves the password |
+| `POST /auth/opaque/login/finish` | opaque | public | `login`, `credentialFinalization`; returns token, expiry, and user (`202` with a challenge while a second step is due) |
+| `POST /auth/opaque/register/start` | opaque | public | `username`, `registrationRequest`; returns `registration`, `registrationResponse`, `expiresAt` |
+| `POST /auth/opaque/register/finish` | opaque | public | `registration`, `displayName`, `setupToken`, `registrationRecord`; `201` with token, expiry, and user |
+| `POST /auth/opaque/password/start` | opaque | user, step-up | `credentialRequest`, `registrationRequest`; returns `change`, `credentialResponse`, `registrationResponse`, `expiresAt` |
+| `POST /auth/opaque/password/finish` | opaque | user, step-up | `change`, `credentialFinalization`, `registrationRecord`; `204`; revokes other sessions |
+| `POST /auth/opaque/upgrade/start` | both | user, step-up | `current` (the classic password), `registrationRequest`; returns `registration`, `registrationResponse`, `expiresAt` |
+| `POST /auth/opaque/upgrade/finish` | both | user, step-up | `registration`, `registrationRecord`; `204`; the classic password is deleted |
 | `GET /auth/sessions` | password, oidc, or email | user | own sessions (current one flagged) |
 | `DELETE /auth/sessions/{id}` | password, oidc, or email | user | revoke one; `204` |
 | `POST /auth/sessions/revoke-others` | password, oidc, or email | user | `204` |
@@ -730,6 +793,8 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft`, `oidc`, `email` |
+| `AUTH_PASSWORD_PROTOCOL` | `classic` | While `password` is enabled: `classic` (the password goes to the server), `opaque` (OPAQUE only), or `both` ([ADR-011](../adr/011-opaque-password-authentication.md)); `opaque` and `both` need the facade's `opaque` feature |
+| `AUTH_OPAQUE_SETUP` | required for `opaque` and `both` | The OPAQUE server setup, base64url (128 bytes: OPRF seed, server key pair, fake key pair), from `rsauth::opaque::generate_setup()` or `cargo run -p rsauth --features opaque --example opaque-setup`; every record depends on it, so keep it like a signing key |
 | `AUTH_MICROSOFT_TENANT_ID` | required for `microsoft` | Directory (tenant) id, a GUID (single tenant only) |
 | `AUTH_MICROSOFT_CLIENT_ID` | required for `microsoft` | Application (client) id of the API's registration, a GUID |
 | `AUTH_MICROSOFT_CLOUD` | `global` | `global`, `us-government`, or `china`: the sign-in host keys are fetched from |
@@ -792,6 +857,20 @@ Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAUL
 - **Client crate.** `rsauth-vault` (facade feature `vault`, `rsauth::vault`) holds everything a client does, on plain types with randomness passed in. The byte formats, seal layout, and trust limits are in the ADR.
 - Logs: `rsauth.vault.created`, `rsauth.vault.changed`, `rsauth.vault.rotated`, `rsauth.vault.disabled`, `rsauth.vault.reauth-required`, `rsauth.vault.proof-invalid`; infrastructure keys `rsauth.vault.ports-missing`, `rsauth.vault.epoch-overflow`, `rsauth.vault.kind-unknown`, and `rsauth.vaults.*` in storage. Proofs, wraps, and keys are never logged.
 
+## OPAQUE Password Authentication
+
+Optional; `AUTH_PASSWORD_PROTOCOL=opaque` or `both` turns it on while `password` is enabled ([ADR-011](../adr/011-opaque-password-authentication.md)). The suite: OPAQUE-3DH (RFC 9807) on opaque-ke 4 with ristretto255, SHA-512, and client-side Argon2id (`t = 3`, `m = 64 MiB`, `p = 4`, zero salt), default identifiers, no context, base64url on the wire: the defaults of `@serenity-kit/opaque`.
+
+- **Isolation.** Under `classic`, `RsAuth::opaque()` is `None`, no OPAQUE route is mounted, and the OPAQUE ports are never called (a sealed-port test keeps it so). Turning it on needs `Ports::opaque_records` and `Ports::opaque` (`build()` fails with `BuildError::OpaqueUnavailable` otherwise; the facade supplies both with its `postgres` and `opaque` features). Under `opaque`, the classic register, sign-in, and change answer `PROTOCOL_DISABLED`, the dummy Argon2 hash is not computed, and administrators can neither create accounts with nor reset to a temporary password (`VALIDATION_ERROR`); unlock still works. The tables exist either way.
+- **States.** Each start stores the server's state under the hash of a random 256-bit token with its purpose, account or username, and a 60-second expiry; its finish takes it once. A change and a move are bound to the caller's account.
+- **Brute force.** A sign-in start reserves a failure for the account (or unknown username) and the client IP with the shared `LoginGuard` before answering, since the client can test a guess against the answer offline; a finish that proves the password gives both back. The start that fills the window locks the account at once and only its own correct finish lifts the lock, so abandoned starts lock like wrong passwords. The counters are the classic ones.
+- **Unknown usernames.** Usernames without an account, accounts without a record, and records of another suite or setup get opaque-ke's fake record (keyed by a fixed prefix and the canonical username): the same size, cost, and answer across starts, opened by no password.
+- **Credential identifiers.** Each record gets a fresh random identifier from which the OPRF key derives, so the registration start is no oracle for an existing account's key and nothing can be computed for a record before it exists.
+- **Outcome.** A proven password gives the `SignIn` of the classic sign-in: a session with method `password`, or the second step while `AUTH_MFA` is on. The second factor's reuse window and the superseded-sign-in check read the record's `changed_at`.
+- **Changes.** A change proves the current password and registers the new one in one exchange, then revokes the caller's other sessions and challenges (step-up rules as for the classic change). Under `both`, a classic account moves with its classic password once more; the record is stored and the classic hash deleted in one transaction. An administrator's reset under `both` deletes the record and sets a temporary classic password.
+- **Clients.** Browsers use `@serenity-kit/opaque` with its defaults; Rust clients use `rsauth::opaque::{Registration, Login}`. The client checks the password policy, since the server never sees the password. The export key stays with the client (a vault slot from it is a later feature).
+- Logs: `rsauth.login.succeeded` (with `protocol = "opaque"`), `rsauth.login.failed`, `rsauth.user.registered`, `rsauth.password.changed`, `rsauth.password.upgraded`, `rsauth.opaque.record-removed`, `rsauth.opaque.setup-changed`, `rsauth.opaque.suite-unknown`; infrastructure keys `rsauth.opaque.*` and `rsauth.opaque-credentials.*`, `rsauth.opaque-states.*` in storage. Passwords, OPAQUE messages, states, records, and export keys are never logged.
+
 ## Two-Factor Authentication
 
 Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-factor-authentication.md)); `AUTH_MFA=true` turns it on (default off).
@@ -822,14 +901,16 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 - OpenID Connect sign-in: the algorithm allow list never holds `none` or an HMAC algorithm; keys fetched from the issuer's origin only (or the pinned `AUTH_OIDC_KEYS_URL`) after an exact issuer match in the discovery document, with the Microsoft fetch limits; ID tokens are accepted once across every instance (recorded by hash in `auth.oidc_exchanges` for `max_age` plus twice the clock skew, atomically before the session is created), within ten minutes of `iat`, and only with the nonce the client sent; accounts selected by issuer and subject only; tokens and nonces never logged.
 - Email sign-in: codes of 40 bits and link tokens of 256 bits, stored as HMAC-SHA256 hashes keyed by a server secret that is not in the database (so a database copy alone does not reveal codes) and compared in constant time; five wrong codes, one redemption, and 15 minutes per challenge; per-mailbox, per-account (address changes), and per-IP sending limits; address changes only within a recent sign-in; the same answer and timing for every address at `start` and the same error for every failed redemption; links redeemed only by `POST`; codes, tokens, links, and full addresses never logged. Whoever controls a mailbox controls the accounts verified with it.
 - A disabled sign-in method's code never runs: no service, no routes, no token parsing, and its sessions do not verify.
+- OPAQUE: the server never receives the password; records cannot be opened without the password and `AUTH_OPAQUE_SETUP`, and allow no precomputation (random credential identifiers); single-use 60-second states under token hashes; failures counted at the start; unknown usernames answered with fake records; the move from classic needs the classic password, so a stolen session cannot set one.
 - Two-factor authentication: authenticator secrets encrypted with XChaCha20-Poly1305 under a key outside the database (bound to the account id); recovery codes and challenge tokens stored only as hashes; codes compared in constant time; replayed time steps refused atomically; second-step lockout per account and failures per client IP; challenges single use and short-lived; secrets, codes, and tokens never logged. Security keys: origins and the relying party id checked on every answer, single-use server-side ceremonies, credential ids unique across accounts, signature counters compared and stored atomically, attestation not trusted, and credentials, challenges, and signatures never logged.
 
 ## Testing
 
-- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test), and every two-factor rule (replayed steps, skew edges, parallel use of one code, lockout and unlock, last factor, recovery codes, challenge expiry and single use, enrollment-required sign-in, step-up, session revocation, and MFA off), and every security key rule (single-use ceremonies, keys of other accounts, forged signatures, user handles, counter regressions, the key limit, duplicate credentials, the enrollment race, and keys off with sealed ports). The fakes include `FakeKeys` for WebAuthn. The fakes include `FakeVerifier` for Microsoft tokens and OpenID Connect ID tokens (`Fakes::oidc`).
+- Core: unit tests with in-memory fakes (behind a `testing` feature) for every service rule: setup token, first-admin, closed registration, throttling windows, sliding and absolute expiry, disabled users, last-administrator guard, session revocation on changes, pending accounts and approval, and method isolation (the ports of a disabled method are sealed: any call fails the test), and every two-factor rule (replayed steps, skew edges, parallel use of one code, lockout and unlock, last factor, recovery codes, challenge expiry and single use, enrollment-required sign-in, step-up, session revocation, and MFA off), and every security key rule (single-use ceremonies, keys of other accounts, forged signatures, user handles, counter regressions, the key limit, duplicate credentials, the enrollment race, and keys off with sealed ports). The fakes include `FakeKeys` for WebAuthn and `FakeOpaque`, a transparent stand-in for OPAQUE, for every OPAQUE rule (unknown usernames, failures at the start, the lock of abandoned starts, single-use and expiring states, the second factor, changes, the move from classic, and the classic protocol sealing the OPAQUE ports). The fakes include `FakeVerifier` for Microsoft tokens and OpenID Connect ID tokens (`Fakes::oidc`).
 - Microsoft: the verifier against tokens signed with a test key (every claim rule, the pinned algorithm, tampering), the key cache with paused time (refresh, cooldown, single fetch, stale keys), and an ignored live test of the key fetch.
 - OpenID Connect: the verifier against a local hyper provider (discovery and key set) with RSA and P-256 test keys: every claim rule, `alg` `none`, HMAC with the public key as secret, pinned algorithms, foreign `jwks_uri`, issuer mismatch, an unknown `kid` refetching once, and oversized documents.
 - WebAuthn: the verifier against a software authenticator (ring keys, a CBOR and DER writer): `none` and `packed` attestation with ES256 and EdDSA, and a refusal for every check (challenge, origin, cross-origin frame, relying party id hash, presence, verification, signature, malformed CBOR).
+- OPAQUE: `rsauth-opaque`'s client against its server (wrong passwords, other identifiers and setups, fake records of equal size, malformed messages) and a record made by `@serenity-kit/opaque` in Node.js that the Rust client must open; the facade runs the real client and server through the service and over HTTP on Postgres.
 - Postgres: `#[sqlx::test]` tests (ignored unless Postgres is available, `make test-db`) for the repositories, including two concurrent first registrations where exactly one becomes administrator.
 - Axum: route tests with `tower::ServiceExt::oneshot` against an in-memory service stack, and end-to-end tests against Postgres through the facade.
 - Applications: the facade's `testing` feature re-exports the in-memory fakes, so `RsAuth::builder().ports(Fakes::new().ports())` builds the real router and guard without a database.

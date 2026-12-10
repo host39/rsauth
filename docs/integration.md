@@ -1,6 +1,6 @@
 # Integration Guide
 
-How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, email sign-in, the key vault, and two-factor authentication. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, email sign-in, the key vault, two-factor authentication, and OPAQUE password authentication. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
@@ -124,6 +124,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AUTH_METHODS` | `password` | Enabled sign-in methods, comma-separated: `password`, `microsoft`, `oidc` (for example `password,oidc`). A method that is off has no routes and its tokens are refused unread |
+| `AUTH_PASSWORD_PROTOCOL` | `classic` | How passwords are proven while `password` is enabled: `classic`, `opaque`, or `both` (step 16; `opaque` and `both` need the `opaque` feature) |
+| `AUTH_OPAQUE_SETUP` | required for `opaque` and `both` | The OPAQUE server setup, base64url (step 16) |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -1273,7 +1275,107 @@ In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fa
 
 `auth.service().purge()` also deletes expired challenges, unconfirmed authenticators older than a day, and second-step failures that never locked and no longer count. With the `testing` feature, `Fakes::new()` wires an in-memory MFA store and a deterministic cipher, and `fakes.tokens` implements `MfaCrypto` with real HMAC-SHA1, so tests compute current codes from the secret `begin` returns (or use `rsauth::ports::MfaCipher` against a real database).
 
-## 16. Upgrade
+## 16. OPAQUE Password Authentication
+
+With OPAQUE (RFC 9807, [ADR-011](./adr/011-opaque-password-authentication.md)) the password never leaves the client: the client proves it through an oblivious PRF and a key exchange, and the server stores a record it cannot open. Sign-in, registration, and a password change each take two round trips (`start`, then `finish`), and everything else (sessions, lockouts, rate limits, roles, two-factor authentication) stays as it is.
+
+### Turn It On
+
+```toml
+rsauth = { git = "https://github.com/host39/rsauth", tag = "v0.1.0", features = ["opaque"] }
+```
+
+```sh
+AUTH_PASSWORD_PROTOCOL=both   # classic (default), opaque, or both
+AUTH_OPAQUE_SETUP=...         # cargo run -p rsauth --features opaque --example opaque-setup
+```
+
+- `classic` keeps the current behavior: no OPAQUE service, routes, or tables in use.
+- `opaque` runs only OPAQUE: `POST /auth/register`, `POST /auth/login`, and `POST /auth/password` answer `403 PROTOCOL_DISABLED`, and administrators cannot create accounts with or reset to a temporary password (unlock still works). Use it for new deployments.
+- `both` signs in OPAQUE accounts with OPAQUE and the others with the classic protocol until they move (see below). Use it to migrate.
+
+`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed and the server's key pairs. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The migration `20261212120000_create_opaque` runs with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`. `GET /auth/setup` tells the web app which protocol runs (`passwordProtocol`).
+
+### Browsers
+
+Use [`@serenity-kit/opaque`](https://github.com/serenity-kit/opaque) 1.x with its **defaults**: no custom identifiers, and the default `keyStretching` (`"memory-constrained"`: Argon2id with `t = 3`, `m = 64 MiB`, `p = 4`). These match RsAuth's suite exactly (ristretto255, 3DH, SHA-512; base64url messages), and a test opens a record the package made. Other key stretching settings or identifiers make records the server cannot open. The server never sees the password, so check it in the client (12 to 256 bytes in UTF-8, `newPassword`'s rule in `@rsauth/contracts`) before registering.
+
+```ts
+import * as opaque from "@serenity-kit/opaque";
+import { authRoutes, opaqueLoginStartBodySchema, signInBodySchema } from "@rsauth/contracts";
+
+await opaque.ready;
+const post = (route: string, body: unknown) =>
+  fetch(`/api${route}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+// Sign in.
+const { clientLoginState, startLoginRequest } = opaque.client.startLogin({ password });
+const started = opaqueLoginStartBodySchema.parse(
+  await (await post(authRoutes.opaqueLoginStart, { username, credentialRequest: startLoginRequest })).json()
+);
+const login = opaque.client.finishLogin({
+  clientLoginState,
+  loginResponse: started.data.credentialResponse,
+  password,
+});
+if (!login) throw new Error("Invalid username or password."); // wrong password: stop here
+const response = await post(authRoutes.opaqueLoginFinish, {
+  login: started.data.login,
+  credentialFinalization: login.finishLoginRequest,
+});
+// 200: signInBodySchema; 202: a second step (mfaChallengeBodySchema), as after POST /auth/login.
+```
+
+`finishLogin` returns `undefined` for a wrong password, and for an unknown username (the server answers those with a fake record). The start already counted as a failed attempt, so a client that stops there loses nothing; the account locks after `AUTH_LOCKOUT_THRESHOLD` starts that are not proven, exactly as with wrong classic passwords. A finish answers `401 INVALID_CREDENTIALS` for a wrong finalization or a `login` token that expired (after about a minute) or was used.
+
+Registration is the same shape: `opaque.client.startRegistration({ password })`, `POST authRoutes.opaqueRegisterStart` with `{ username, registrationRequest }`, `opaque.client.finishRegistration({ clientRegistrationState, registrationResponse, password })`, then `POST authRoutes.opaqueRegisterFinish` with `{ registration, displayName, setupToken?, registrationRecord }` (`201`, a session; the first account needs the setup token, as with `POST /auth/register`). A taken username shows at the finish (`409 USERNAME_TAKEN`).
+
+A password change runs a login and a registration at once: `POST authRoutes.opaquePasswordStart` with `{ credentialRequest, registrationRequest }` (from `startLogin` with the current password and `startRegistration` with the new one), then `finishLogin` and `finishRegistration` on the answer's `credentialResponse` and `registrationResponse`, then `POST authRoutes.opaquePasswordFinish` with `{ change, credentialFinalization, registrationRecord }` (`204`; the other sessions end). A wrong current password fails as `400 VALIDATION_ERROR` on `current` and counts toward the lockout; with a second factor, the change needs a recent step-up (`STEP_UP_REQUIRED`), as the classic change does.
+
+`exportKey` from `finishLogin` and `finishRegistration` is a 64-byte key that only this password and this server's record give back. RsAuth does not use it yet (a vault slot from it is planned); do not send it to the server.
+
+### Move Classic Accounts
+
+Under `both`, an account with a classic password keeps signing in with `POST /auth/login` until it moves. After a classic sign-in (when `passwordProtocol` is `both`), the web app moves it with the password the person just typed: `startRegistration({ password })`, `POST authRoutes.opaqueUpgradeStart` with `{ current: password, registrationRequest }` and the new session token, `finishRegistration`, then `POST authRoutes.opaqueUpgradeFinish` with `{ registration, registrationRecord }` (`204`). The classic password is asked for again so that a stolen session alone cannot set one; the classic hash is deleted in the same transaction, and the account signs in with OPAQUE from then on. A web app that does not know whether an account moved tries OPAQUE first and falls back to the classic sign-in when `finishLogin` returns `undefined`, as long as the server runs `both`. Once every account moved (or after a deadline, with administrators resetting the rest), switch to `opaque`.
+
+An administrator's password reset under `both` deletes the account's OPAQUE record and sets the temporary classic password; the person signs in classically and moves again. Under `opaque` there is no reset to a temporary password: switch to `both` for that reset.
+
+### Rust Clients and Calls Without axum
+
+Rust clients (native apps, tools, tests) use `rsauth::opaque::{Registration, Login}`, the same suite on the same wire format (feature `opaque`):
+
+```rust,ignore
+use rsauth::base64url::{decode, encode};
+use rsauth::opaque::{ClientError, Login};
+
+let (login, request) = Login::start(password)?;
+// POST /auth/opaque/login/start { username, credentialRequest: encode(&request) }
+let finished = match login.finish(password, &decode(&credential_response).ok_or("base64url")?) {
+    Ok(finished) => finished,
+    Err(ClientError::Rejected) => return Err("Invalid username or password.".into()),
+    Err(error) => return Err(error.into()),
+};
+// POST /auth/opaque/login/finish { login, credentialFinalization: encode(&finished.finalization) }
+```
+
+On the server without axum, `auth.opaque()` is `Some` while the protocol includes OPAQUE; `rsauth::contracts::opaque::decode(field, value)` reads a message with the field's name in its error, and the `From` conversions build the answers:
+
+```rust,ignore
+let opaque = auth.opaque().expect("OPAQUE on");
+auth.limiter().check(client.ip())?;
+let step = opaque.login_start(&body.username, &decode("credentialRequest", &body.credential_request)?, &client).await?;
+// answer { "data": OpaqueLoginStartResponse::from(&step) }
+let outcome = opaque.login_finish(&body.login, &decode("credentialFinalization", &body.credential_finalization)?, &client).await?;
+// SignIn::Session or a second step, as after PasswordService::sign_in
+```
+
+`auth.service().purge()` also deletes expired OPAQUE states. With the `testing` feature, `Fakes::new().ports()` wires `FakeOpaque`, a transparent stand-in (`FakeOpaque::request()`, `upload(password)`, `finalization(password)`); set `ports.opaque` to `rsauth::opaque::Server::new()` to run the real protocol in tests.
+
+## 17. Upgrade
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
@@ -1293,6 +1395,7 @@ In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fa
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.
+- [ ] With OPAQUE (`AUTH_PASSWORD_PROTOCOL` `opaque` or `both`): the facade's `opaque` feature; `AUTH_OPAQUE_SETUP` from the secret store, the same on every instance and backed up; browsers on `@serenity-kit/opaque` with its default key stretching and no custom identifiers; the client checks the password policy; under `both`, classic accounts move after their next classic sign-in.
 - [ ] With security keys (`AUTH_MFA_WEBAUTHN=true`): the facade's `webauthn` feature; `AUTH_WEBAUTHN_RP_ID` set to the domain you will keep and `AUTH_WEBAUTHN_ORIGINS` to the web app's exact origins; the web app offers `webauthn` when the challenge lists it and sends `credential.toJSON()` back.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
