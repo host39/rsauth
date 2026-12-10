@@ -46,6 +46,13 @@ pub enum VaultError {
     /// A ciphertext does not open: damaged, changed, or made for another purpose or key.
     #[error("The encrypted data is damaged or belongs to another key.")]
     Damaged,
+
+    /// The browser or authenticator returned no WebAuthn PRF result (ADR-012): it cannot make a
+    /// security key slot, or did not evaluate the slot's salt.
+    #[error(
+        "This security key or passkey cannot unlock the encryption key: it has no PRF support. Try another key."
+    )]
+    NoPrf,
 }
 
 impl VaultError {

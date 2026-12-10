@@ -470,6 +470,7 @@ fn to_header(vault: &Vault) -> Result<Header> {
             }),
             prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
             credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
+            rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
         });
     }
     Ok(Header {

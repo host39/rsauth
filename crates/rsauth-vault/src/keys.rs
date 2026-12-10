@@ -14,7 +14,7 @@ use crate::frame::frame;
 use crate::kdf::{KdfParams, check_passphrase};
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
 use crate::recovery::RecoveryKey;
-use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, label};
+use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, check_rp_id, label};
 
 const SEAL: &str = "rsauth/vault/seal/v1";
 const PROOF: &str = "rsauth/vault/proof/v1";
@@ -207,6 +207,7 @@ impl Keys {
             kdf: Some(KdfParams::generate(source)),
             prf_salt: None,
             credential_id: None,
+            rp_id: None,
         };
         slot.seal(
             source,
@@ -233,11 +234,14 @@ impl Keys {
             kdf: None,
             prf_salt: None,
             credential_id: None,
+            rp_id: None,
         };
         slot.seal(source, &self.key, &self.kid, &Secret::RecoveryKey(key))
     }
 
-    /// A security key slot: `output` is the credential's PRF output on `prf_salt`.
+    /// A security key slot: `output` is the credential's PRF output on `prf_salt` (32 bytes).
+    /// Bind it to its credential's relying party id with [`Slot::bind`]; [`crate::prf`] builds
+    /// the WebAuthn options and reads `output` from the browser's credential.
     pub fn security_key(
         &self,
         source: &mut dyn Random,
@@ -256,6 +260,7 @@ impl Keys {
             kdf: None,
             prf_salt: Some(encode(prf_salt)),
             credential_id: Some(encode(credential_id)),
+            rp_id: None,
         };
         slot.seal(source, &self.key, &self.kid, &Secret::SecurityKey(output))
     }
@@ -469,10 +474,19 @@ fn next(epoch: i64) -> Result<i64, VaultError> {
         .ok_or_else(|| VaultError::invalid("epoch overflow"))
 }
 
-/// A slot as the server accepts it: a canonical id and a trimmed label.
+/// A slot as the server accepts it: a canonical id, a trimmed label, and a relying party id only
+/// on a security key slot.
 fn prepare(mut slot: Slot) -> Result<Slot, VaultError> {
     check_id(&slot.id)?;
     slot.label = label(&slot.label)?;
+    if let Some(rp_id) = &slot.rp_id {
+        if slot.kind != SlotKind::SecurityKey {
+            return Err(VaultError::invalid(
+                "only security key slots have a relying party id",
+            ));
+        }
+        check_rp_id(rp_id)?;
+    }
     Ok(slot)
 }
 

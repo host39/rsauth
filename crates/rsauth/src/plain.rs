@@ -647,9 +647,13 @@ async fn the_client_library_and_the_service_agree() {
             slot.label.clone(),
             slot.wrap.clone(),
         );
-        match (&slot.prf_salt, &slot.credential_id) {
+        let input = match (&slot.prf_salt, &slot.credential_id) {
             (Some(salt), Some(id)) => input.security_key(salt.clone(), id.clone()),
             _ => input,
+        };
+        match &slot.rp_id {
+            Some(rp_id) => input.rp_id(rp_id.clone()),
+            None => input,
         }
     }
 
@@ -673,6 +677,7 @@ async fn the_client_library_and_the_service_agree() {
                     kdf: None,
                     prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
                     credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
+                    rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
                 })
                 .collect(),
         }
@@ -755,6 +760,7 @@ async fn the_client_library_and_the_service_agree() {
     let third = new_id(&mut random);
     let added = keys
         .security_key(&mut random, &third, "Key", &[4; 32], &[5; 32], &[6; 32])
+        .and_then(|slot| slot.bind("vault.example.com"))
         .expect("slot");
     let (change, expected) = keys
         .change(&stored, Some(stored.epoch))
@@ -774,4 +780,11 @@ async fn the_client_library_and_the_service_agree() {
     let stored = header(&vault);
     assert_eq!(stored, expected);
     keys.check(&stored).expect("checks");
+    // The relying party id comes back as sealed.
+    assert!(
+        stored
+            .slots
+            .iter()
+            .any(|slot| slot.rp_id.as_deref() == Some("vault.example.com"))
+    );
 }
