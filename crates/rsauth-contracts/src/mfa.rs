@@ -9,11 +9,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
+use crate::webauthn::WebAuthnAuthentication;
+
 /// What `Debug` prints instead of a secret.
 const REDACTED: &str = "***";
 
-/// A kind of second factor. `webauthn` comes in a later release, so clients should skip a value
-/// they do not know.
+/// A kind of second factor. More kinds may come, so clients should skip a value they do not
+/// know.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
@@ -22,18 +24,27 @@ const REDACTED: &str = "***";
 pub enum MfaFactor {
     /// An authenticator app: a six-digit code that changes every 30 seconds.
     Totp,
+    /// A security key or passkey (WebAuthn), while the server has `AUTH_MFA_WEBAUTHN` on.
+    #[serde(rename = "webauthn")]
+    #[cfg_attr(feature = "ts", ts(rename = "webauthn"))]
+    WebAuthn,
     /// A single-use recovery code (`ABCDE-FGHJK`).
     RecoveryCode,
 }
 
 impl MfaFactor {
     /// Every kind.
-    pub const ALL: [MfaFactor; 2] = [MfaFactor::Totp, MfaFactor::RecoveryCode];
+    pub const ALL: [MfaFactor; 3] = [
+        MfaFactor::Totp,
+        MfaFactor::WebAuthn,
+        MfaFactor::RecoveryCode,
+    ];
 
-    /// The wire value: `totp` or `recovery_code`.
+    /// The wire value: `totp`, `webauthn`, or `recovery_code`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Totp => "totp",
+            Self::WebAuthn => "webauthn",
             Self::RecoveryCode => "recovery_code",
         }
     }
@@ -120,22 +131,28 @@ impl fmt::Debug for MfaVerifyRequest {
     }
 }
 
-/// `POST /auth/mfa/step-up`, `DELETE /auth/mfa/totp`, and `POST` and
-/// `DELETE /auth/mfa/recovery-codes`: a fresh second factor.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+/// `POST /auth/mfa/step-up`, `DELETE /auth/mfa/totp`, `POST` and
+/// `DELETE /auth/mfa/recovery-codes`, and `DELETE /auth/mfa/webauthn/{id}`: a fresh second
+/// factor, exactly one of `code` and `credential`.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::MfaCodeRequest)]
 pub struct MfaCodeRequest {
     /// A current authenticator code or an unused recovery code.
-    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// A security key's answer to the options of `POST /auth/mfa/step-up/webauthn/begin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<WebAuthnAuthentication>,
 }
 
 impl fmt::Debug for MfaCodeRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MfaCodeRequest")
-            .field("code", &REDACTED)
+            .field("code", &self.code.as_ref().map(|_| REDACTED))
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -247,7 +264,11 @@ mod tests {
         let response = MfaChallengeResponse {
             status: MfaStatus::MfaRequired,
             challenge: "challenge-token".to_owned(),
-            factors: vec![MfaFactor::Totp, MfaFactor::RecoveryCode],
+            factors: vec![
+                MfaFactor::Totp,
+                MfaFactor::WebAuthn,
+                MfaFactor::RecoveryCode,
+            ],
             expires_at: DateTime::UNIX_EPOCH,
         };
         let json = serde_json::to_value(&response).expect("serializes");
@@ -256,7 +277,7 @@ mod tests {
             serde_json::json!({
                 "status": "mfa_required",
                 "challenge": "challenge-token",
-                "factors": ["totp", "recovery_code"],
+                "factors": ["totp", "webauthn", "recovery_code"],
                 "expiresAt": "1970-01-01T00:00:00Z",
             })
         );
@@ -266,12 +287,12 @@ mod tests {
     #[test]
     fn unknown_factor_kinds_are_skipped() {
         let summary: MfaSummaryResponse = serde_json::from_value(serde_json::json!({
-            "factors": ["webauthn", "totp"],
+            "factors": ["push", "webauthn", "totp"],
             "recoveryCodes": 3,
             "required": false,
         }))
         .expect("valid body");
-        assert_eq!(summary.factors, [MfaFactor::Totp]);
+        assert_eq!(summary.factors, [MfaFactor::WebAuthn, MfaFactor::Totp]);
     }
 
     #[test]
@@ -292,9 +313,22 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_factor_is_a_code_or_a_credential() {
+        let code: MfaCodeRequest =
+            serde_json::from_value(serde_json::json!({ "code": "123456" })).expect("valid body");
+        assert_eq!(code.code.as_deref(), Some("123456"));
+        assert!(code.credential.is_none());
+        assert!(!format!("{code:?}").contains("123456"));
+        let none: MfaCodeRequest = serde_json::from_value(serde_json::json!({})).expect("valid");
+        assert_eq!(none, MfaCodeRequest::default());
+    }
+
+    #[test]
     fn every_factor_round_trips() {
         for factor in MfaFactor::ALL {
             assert_eq!(MfaFactor::parse(factor.as_str()), Some(factor));
+            let json = serde_json::to_value(factor).expect("serializes");
+            assert_eq!(json, factor.as_str());
         }
     }
 }

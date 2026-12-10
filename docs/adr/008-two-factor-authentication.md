@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (part 1: authenticator app codes, recovery codes, the second sign-in step, lockout, and step-up). Security keys, passkeys as a second factor, and passkey sign-in follow in later parts on the shape recorded here.
+Accepted (part 1: authenticator app codes, recovery codes, the second sign-in step, lockout, and step-up). Part 2, security keys and passkeys as a second factor, is [ADR-009](./009-security-keys.md); passkey sign-in follows in part 3 on the shape recorded here.
 
 ## Context
 
@@ -27,7 +27,7 @@ A stolen or guessed password, or a mailbox someone else reads, is enough to take
 | --- | --- | --- | --- |
 | `totp` | yes | `auth.totp_factors`, one per account | RFC 6238: HMAC-SHA1, 6 digits, 30-second steps, `AUTH_MFA_TOTP_SKEW` steps either side (default 1, 0 to 2) |
 | `recovery_code` | no | `auth.recovery_codes` | 10 single-use codes, valid only while a primary factor exists |
-| `webauthn` (later) | yes | `auth.passkeys`, several per account | A later part, in its own adapter crate `rsauth-webauthn` |
+| `webauthn` | yes | `auth.passkeys`, several per account | Part 2, [ADR-009](./009-security-keys.md), in its own adapter crate `rsauth-webauthn` |
 
 `FactorKind` is `#[non_exhaustive]` so `webauthn` slots in; clients skip a kind they do not know.
 

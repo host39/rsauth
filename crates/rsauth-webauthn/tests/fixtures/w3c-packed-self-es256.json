@@ -1,0 +1,19 @@
+{
+  "source": "W3C Web Authentication Level 3, section 16 (Test Vectors), #sctn-test-vectors-packed-self-es256",
+  "rpId": "example.org",
+  "origin": "https://example.org",
+  "format": "packed",
+  "aaguid": "34UOCdtq-9-rUWl3kVBs_A",
+  "credentialId": "RV7zTiBDqH2z1K_rObvLbMMt-TR8eJqGXs3KEpy-9Yw",
+  "registration": {
+    "challenge": "eGnCt3LUtY66k3jPjynibPk1qnffDaifqZwL3Ap29-U",
+    "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiZUduQ3QzTFV0WTY2azNqUGp5bmliUGsxcW5mZkRhaWZxWndMM0FwMjktVSIsIm9yaWdpbiI6Imh0dHBzOi8vZXhhbXBsZS5vcmciLCJjcm9zc09yaWdpbiI6ZmFsc2UsImV4dHJhRGF0YSI6ImNsaWVudERhdGFKU09OIG1heSBiZSBleHRlbmRlZCB3aXRoIGFkZGl0aW9uYWwgZmllbGRzIGluIHRoZSBmdXR1cmUsIHN1Y2ggYXMgdGhpczogVTloVFh2S0UyVVJrTW5iXzB4WUhWZz09In0",
+    "attestationObject": "o2NmbXRmcGFja2VkZ2F0dFN0bXSiY2FsZyZjc2lnWEgwRgIhAK4EWSPe2DK4RMrk1fyGQnfA3BFK1xPica8PDTcb06xUAiEAkHegiO1RpnOVGtO6JnPVApurZbZPTqZ7I0Mh-G_PrF1oYXV0aERhdGFYpL-rw3QylYsGM2DTrWRhycRzWuf47dRlkqXg8BRSsuS1XQAAAADfhQ4J22r736tRaXeRUGz8ACBFXvNOIEOofbPUr-s5u8tswy35NHx4moZezcoSnL71jKUBAgMmIAEhWCDrFRyBdrIlzGUVWf7PB69FD9hYAgRmVrNMGPbPGThDxSJYIJJ7iqQnor4biDTSM6LTT2HxO_1EEZwyXViW4YP-5ITy"
+  },
+  "assertion": {
+    "challenge": "RHihCxNSNI3RYME1Ow1Gm12xnrkcJ_ffpv7Tn-Jq8gs",
+    "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUkhpaEN4TlNOSTNSWU1FMU93MUdtMTJ4bnJrY0pfZmZwdjdUbi1KcThncyIsIm9yaWdpbiI6Imh0dHBzOi8vZXhhbXBsZS5vcmciLCJjcm9zc09yaWdpbiI6ZmFsc2UsImV4dHJhRGF0YSI6ImNsaWVudERhdGFKU09OIG1heSBiZSBleHRlbmRlZCB3aXRoIGFkZGl0aW9uYWwgZmllbGRzIGluIHRoZSBmdXR1cmUsIHN1Y2ggYXMgdGhpczogZ1RiNTNyejZFaFNXb21YR3ppbUMxUT09In0",
+    "authenticatorData": "v6vDdDKViwYzYNOtZGHJxHNa5_jt1GWSpeDwFFKy5LUJAAAAAA",
+    "signature": "MEQCIHZpG-dqhhiXbZgDxM3JuX00p683473IlKK_VPBA_66FAiBEgDOgFSlv-wmnYu_Q1xmlU0aUHhfpHr9kxg1DnQuXRA"
+  }
+}

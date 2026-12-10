@@ -11,7 +11,9 @@
 //! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
 //! `auth.sessions()`), and [`AdminService`]
 //! (`auth.admin()`) hold every operation, along with the end-to-end encryption vault
-//! ([`VaultService`] at `auth.vault()`, while `AUTH_VAULT` is on), and
+//! ([`VaultService`] at `auth.vault()`, while `AUTH_VAULT` is on), two-factor authentication
+//! ([`MfaService`] at `auth.mfa()`, while `AUTH_MFA` is on, with security keys while
+//! `AUTH_MFA_WEBAUTHN` is on too), and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
 //! adapter (routes, guard layer, extractors), the Microsoft verifier, and the OpenID Connect
@@ -86,6 +88,9 @@
 //! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
+//! - `webauthn` (opt-in): the WebAuthn verifier of security keys and passkeys (`webauthn`), on
+//!   ring without OpenSSL and without IO. Whether security keys are a second factor is decided
+//!   at startup (`AUTH_MFA_WEBAUTHN`).
 //! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
 //!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
@@ -110,10 +115,24 @@ pub use rsauth_core::{
     Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
     SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
 };
+/// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
+/// the relying party, the options for the browser, the browser's responses
+/// ([`check_credential`], then [`Attestation::decode`] or [`Assertion::decode`]; with the
+/// `contracts` feature, `Attestation::try_from(&credential)` does both), and the stored keys.
+pub use rsauth_core::{
+    Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
+    RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential,
+};
+
+/// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
+/// vault value: `encode`, and a strict `decode` that accepts only the canonical form.
+pub mod base64url {
+    pub use rsauth_core::values::base64::{decode, encode};
+}
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{
-    FactorKind, MfaBuilder, MfaConfig, MfaService, MfaStep, MfaSummary, SignIn, TotpSetup,
+    FactorKind, MfaBuilder, MfaConfig, MfaProof, MfaService, MfaStep, MfaSummary, SignIn, TotpSetup,
 };
 /// The end-to-end encryption vault (ADR-007): [`VaultService`] at `auth.vault()` while
 /// `AUTH_VAULT` is on, its inputs, and what it returns.
@@ -155,11 +174,24 @@ pub mod contracts {
         MfaVerifyRequest, RecoveryCodesResponse, TotpBeginRequest, TotpConfirmRequest,
         TotpSetupResponse,
     };
+    pub use rsauth_contracts::{
+        PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
+        WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
+        WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
+        WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
+        WebAuthnExtensionResults, WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest,
+        WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
+        WebAuthnUser, WebAuthnVerifyRequest,
+    };
 }
 
 /// The ports the services run on, for [`RsAuthBuilder::ports`]: custom storage, or the fakes
 /// from [`testing`]. The default crypto adapters are here too, to combine with custom storage.
 pub mod ports {
+    pub use rsauth_core::{
+        ALGORITHMS, Added, Ceremony, CeremonyPurpose, EDDSA, ES256, Expectation, NewCredential,
+        PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
+    };
     pub use rsauth_core::{
         Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
         IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
@@ -184,8 +216,8 @@ pub mod ports {
 #[cfg(feature = "testing")]
 pub mod testing {
     pub use rsauth_core::testing::{
-        FAKE_ISSUER, FAKE_TENANT, FakeClock, FakeHasher, FakeMailer, FakeTokens, FakeVerifier,
-        Fakes, MemoryStore,
+        FAKE_ISSUER, FAKE_PRESENT, FAKE_TENANT, FakeClock, FakeHasher, FakeKeys, FakeMailer,
+        FakeTokens, FakeVerifier, Fakes, MemoryStore,
     };
 }
 
@@ -203,6 +235,13 @@ pub mod microsoft {
 #[cfg(feature = "oidc")]
 pub mod oidc {
     pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
+}
+
+/// The WebAuthn verifier of security keys and passkeys (ADR-009), for custom ports. The builder
+/// sets it while `AUTH_MFA_WEBAUTHN` is on.
+#[cfg(feature = "webauthn")]
+pub mod webauthn {
+    pub use rsauth_webauthn::WebAuthnVerifier;
 }
 
 /// The client side of the end-to-end encryption vault (ADR-007), for applications' clients

@@ -11,7 +11,7 @@ use crate::error::AuthError;
 /// session token; `email` redeems a code or link mailed to a verified address for an opaque
 /// session token. More come later, so match with a wildcard arm.
 ///
-/// `totp` and `recovery_code` are second factors (ADR-008), not sign-in methods
+/// `totp`, `recovery_code`, and `webauthn` are second factors (ADR-008, ADR-009), not sign-in methods
 /// ([`AuthMethod::is_factor`]): they appear only in a session's `methods`, after the method it
 /// signed in with, and `AUTH_METHODS` never accepts them.
 ///
@@ -28,6 +28,8 @@ pub enum AuthMethod {
     Totp,
     /// A single-use recovery code, as the second step of a sign-in or a step-up.
     RecoveryCode,
+    /// A security key or passkey (WebAuthn), as the second step of a sign-in or a step-up.
+    WebAuthn,
 }
 
 impl AuthMethod {
@@ -38,6 +40,7 @@ impl AuthMethod {
         match value {
             "totp" => Some(Self::Totp),
             "recovery_code" => Some(Self::RecoveryCode),
+            "webauthn" => Some(Self::WebAuthn),
             other => other.parse().ok(),
         }
     }
@@ -50,12 +53,13 @@ impl AuthMethod {
             Self::Email => "email",
             Self::Totp => "totp",
             Self::RecoveryCode => "recovery_code",
+            Self::WebAuthn => "webauthn",
         }
     }
 
     /// Whether this is a second factor rather than a sign-in method.
     pub fn is_factor(&self) -> bool {
-        matches!(self, Self::Totp | Self::RecoveryCode)
+        matches!(self, Self::Totp | Self::RecoveryCode | Self::WebAuthn)
     }
 }
 
@@ -163,7 +167,11 @@ mod tests {
 
     #[test]
     fn factors_are_stored_but_never_parsed_as_sign_in_methods() {
-        for factor in [AuthMethod::Totp, AuthMethod::RecoveryCode] {
+        for factor in [
+            AuthMethod::Totp,
+            AuthMethod::RecoveryCode,
+            AuthMethod::WebAuthn,
+        ] {
             assert!(factor.is_factor());
             assert_eq!(AuthMethod::stored(factor.as_str()), Some(factor));
             assert!(factor.as_str().parse::<AuthMethod>().is_err());

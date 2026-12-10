@@ -21,6 +21,7 @@ rsauth-microsoft = { path = "crates/rsauth-microsoft" }
 rsauth-oidc = { path = "crates/rsauth-oidc" }
 rsauth-postgres = { path = "crates/rsauth-postgres" }
 rsauth-vault = { path = "crates/rsauth-vault" }
+rsauth-webauthn = { path = "crates/rsauth-webauthn" }
 
 # External crates. Versions match the RustInit template so applications compile one copy of each.
 # Lines carry no features (or only the ones every user needs): each crate enables what it uses, so

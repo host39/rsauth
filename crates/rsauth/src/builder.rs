@@ -49,7 +49,9 @@ pub enum BuildError {
     VaultUnavailable { missing: &'static str },
 
     /// Two-factor authentication is on (`AUTH_MFA`) but custom ports have no storage for it,
-    /// or (without the `crypto` feature) no cipher.
+    /// or (without the `crypto` feature) no cipher; or security keys are on
+    /// (`AUTH_MFA_WEBAUTHN`) but custom ports have no key storage, or (without the `webauthn`
+    /// feature) no verifier.
     #[error("Two-factor authentication is enabled but {missing}")]
     MfaUnavailable { missing: &'static str },
 
@@ -208,6 +210,8 @@ pub struct RsAuthBuilder {
     oidc_documents: Option<Arc<dyn rsauth_oidc::DocumentSource>>,
     #[cfg(feature = "testing")]
     oidc_verifier: Option<Arc<dyn rsauth_core::IdentityVerifier>>,
+    #[cfg(feature = "testing")]
+    webauthn_verifier: Option<Arc<dyn rsauth_core::PasskeyVerifier>>,
 }
 
 impl RsAuthBuilder {
@@ -288,6 +292,17 @@ impl RsAuthBuilder {
         self
     }
 
+    /// Replaces the WebAuthn verifier altogether, also with [`RsAuthBuilder::pool`]: for
+    /// integration tests against a real database that register keys without an authenticator,
+    /// such as with `rsauth::testing::FakeKeys` (feature `testing`, so production builds cannot
+    /// skip signature checks this way). Used only while security keys are on.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn webauthn_verifier(mut self, verifier: Arc<dyn rsauth_core::PasskeyVerifier>) -> Self {
+        self.webauthn_verifier = Some(verifier);
+        self
+    }
+
     /// Where OpenID Connect sign-in gets the provider's discovery document and key set,
     /// instead of the built-in HTTPS client ([`crate::oidc::HttpsDocuments`]): a client of the
     /// application's own, or fixed documents. Used only while OpenID Connect sign-in is enabled.
@@ -328,6 +343,11 @@ impl RsAuthBuilder {
             Some(verifier) if config.enabled(AuthMethod::Oidc) => ports.oidc(verifier),
             _ => ports,
         };
+        #[cfg(feature = "testing")]
+        let ports = match self.webauthn_verifier {
+            Some(verifier) if webauthn(&config) => ports.webauthn(verifier),
+            _ => ports,
+        };
         let ports = match self.mailer {
             Some(mailer) if config.enabled(AuthMethod::Email) => ports.mailer(mailer),
             _ => ports,
@@ -351,6 +371,13 @@ impl RsAuthBuilder {
         #[cfg(feature = "crypto")]
         let ports = if config.mfa().is_some() && ports.mfa_crypto.is_none() {
             ports.mfa_crypto(Arc::new(rsauth_crypto::MfaCipher))
+        } else {
+            ports
+        };
+        // Security keys use the built-in WebAuthn verifier unless the ports bring their own.
+        #[cfg(feature = "webauthn")]
+        let ports = if webauthn(&config) && ports.webauthn.is_none() {
+            ports.webauthn(Arc::new(rsauth_webauthn::WebAuthnVerifier::new()))
         } else {
             ports
         };
@@ -436,6 +463,19 @@ impl RsAuthBuilder {
                 });
             }
         }
+        if webauthn(&config) {
+            if ports.passkeys.is_none() {
+                return Err(BuildError::MfaUnavailable {
+                    missing: "security keys are on but the ports have no key storage \
+                              (Ports::passkeys)",
+                });
+            }
+            if ports.webauthn.is_none() {
+                return Err(BuildError::MfaUnavailable {
+                    missing: "security keys are on but the rsauth `webauthn` feature is off",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(ports.clone(), &config);
         let auth = AuthService::new(ports, config).await?;
@@ -463,6 +503,11 @@ impl fmt::Debug for RsAuthBuilder {
             .field("mailer", &self.mailer.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// Whether security keys are a second factor (`AUTH_MFA` and `AUTH_MFA_WEBAUTHN`).
+fn webauthn(config: &AuthConfig) -> bool {
+    config.mfa().is_some_and(|mfa| mfa.webauthn().is_some())
 }
 
 /// The schema check at startup (see "Upgrades and Compatibility" in the design).
@@ -493,7 +538,8 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 /// The Postgres repositories with the default crypto adapters, plus identity storage while
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
 /// OpenID Connect sign-in is, email storage while email sign-in is, vault storage while the
-/// vault is on, and two-factor storage while `AUTH_MFA` is on.
+/// vault is on, two-factor storage while `AUTH_MFA` is on, and security key storage while
+/// `AUTH_MFA_WEBAUTHN` is on too.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -519,6 +565,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     };
     let ports = if config.mfa().is_some() {
         ports.mfa(Arc::new(rsauth_postgres::SqlxMfaRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if webauthn(config) {
+        ports.passkeys(Arc::new(rsauth_postgres::SqlxPasskeyRepository::new(
             pool.clone(),
         )))
     } else {

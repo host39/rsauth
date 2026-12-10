@@ -21,6 +21,7 @@ mod oidc;
 mod password;
 mod sessions;
 mod vault;
+mod webauthn;
 
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -70,6 +71,12 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 ///   limited), `POST /auth/mfa/totp/begin` and `POST /auth/mfa/totp/confirm` (signed in, or
 ///   public with an enrollment challenge; rate limited), and `POST /auth/mfa/step-up`,
 ///   `DELETE /auth/mfa/totp`, and `POST` and `DELETE /auth/mfa/recovery-codes` (signed in).
+/// - Security keys, while `AUTH_MFA_WEBAUTHN` is on too: `POST /auth/mfa/webauthn/begin` and
+///   `POST /auth/mfa/webauthn/finish` (public, rate limited),
+///   `POST /auth/mfa/webauthn/register/begin` and `POST /auth/mfa/webauthn/register/finish`
+///   (signed in, or public with an enrollment challenge; rate limited), and
+///   `POST /auth/mfa/step-up/webauthn/begin`, `POST /auth/mfa/step-up/webauthn/finish`,
+///   `GET /auth/mfa/webauthn`, and `PATCH` and `DELETE /auth/mfa/webauthn/{id}` (signed in).
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -144,7 +151,7 @@ fn optional_routes(
         public = public.merge(start);
         signed_in = signed_in.merge(account);
     }
-    if auth.mfa().is_some() {
+    if let Some(mfa) = auth.mfa() {
         public = public.routes(routes!(mfa::verify));
         signed_in = signed_in
             .routes(routes!(mfa::step_up))
@@ -152,10 +159,38 @@ fn optional_routes(
             .routes(routes!(mfa::generate, mfa::clear));
         enrollment = enrollment
             .routes(routes!(mfa::begin))
-            .routes(routes!(mfa::confirm))
+            .routes(routes!(mfa::confirm));
+        if mfa.webauthn() {
+            let (keys_public, keys_signed_in, keys_enrollment) = webauthn_routes();
+            public = public.merge(keys_public);
+            signed_in = signed_in.merge(keys_signed_in);
+            enrollment = enrollment.merge(keys_enrollment);
+        }
+        enrollment = enrollment
             .route_layer(state.guard().optional())
             .route_layer(middleware::from_fn_with_state(state.clone(), limit));
     }
+    (public, signed_in, enrollment)
+}
+
+/// The routes of security keys: the public second step of sign-in, the signed-in ones, and
+/// registration (signed in or with an enrollment challenge).
+fn webauthn_routes() -> (
+    OpenApiRouter<AuthState>,
+    OpenApiRouter<AuthState>,
+    OpenApiRouter<AuthState>,
+) {
+    let public = OpenApiRouter::default()
+        .routes(routes!(webauthn::begin))
+        .routes(routes!(webauthn::finish));
+    let signed_in = OpenApiRouter::default()
+        .routes(routes!(webauthn::step_up_begin))
+        .routes(routes!(webauthn::step_up_finish))
+        .routes(routes!(webauthn::list))
+        .routes(routes!(webauthn::rename, webauthn::remove));
+    let enrollment = OpenApiRouter::default()
+        .routes(routes!(webauthn::register_begin))
+        .routes(routes!(webauthn::register_finish));
     (public, signed_in, enrollment)
 }
 

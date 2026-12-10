@@ -17,6 +17,7 @@
 
 mod clock;
 mod hasher;
+mod keys;
 mod mailer;
 mod store;
 mod tokens;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 
 pub use crate::testing::clock::FakeClock;
 pub use crate::testing::hasher::FakeHasher;
+pub use crate::testing::keys::{FAKE_PRESENT, FakeKeys};
 pub use crate::testing::mailer::FakeMailer;
 pub use crate::testing::store::MemoryStore;
 pub use crate::testing::tokens::FakeTokens;
@@ -45,6 +47,8 @@ pub struct Fakes {
     pub oidc: Arc<FakeVerifier>,
     /// Keeps the mail of email sign-in (used only while the configuration enables `email`).
     pub mailer: Arc<FakeMailer>,
+    /// Checks security key responses (used only while security keys are a second factor).
+    pub keys: Arc<FakeKeys>,
 }
 
 impl Fakes {
@@ -57,7 +61,8 @@ impl Fakes {
     /// ones), and `mailer` keeps the mail of email sign-in, whose codes `tokens` hashes (each
     /// used only while the configuration enables its method). `store` also keeps vaults, whose
     /// proofs `tokens` hashes (used only while the vault is on), and second factors, whose
-    /// cipher and MACs `tokens` fakes (used only while `AUTH_MFA` is on).
+    /// cipher and MACs `tokens` fakes (used only while `AUTH_MFA` is on), and security keys,
+    /// whose responses `keys` checks (used only while `AUTH_MFA_WEBAUTHN` is on).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
@@ -77,5 +82,7 @@ impl Fakes {
         .digest(self.tokens.clone())
         .mfa(self.store.clone())
         .mfa_crypto(self.tokens.clone())
+        .passkeys(self.store.clone())
+        .webauthn(self.keys.clone())
     }
 }

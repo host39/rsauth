@@ -152,8 +152,16 @@ mod tests {
             AuthMethod::Email,
         ];
         assert_eq!(
-            to_factors(&[FactorKind::Totp, FactorKind::RecoveryCode]),
-            [MfaFactor::Totp, MfaFactor::RecoveryCode]
+            to_factors(&[
+                FactorKind::Totp,
+                FactorKind::WebAuthn,
+                FactorKind::RecoveryCode
+            ]),
+            [
+                MfaFactor::Totp,
+                MfaFactor::WebAuthn,
+                MfaFactor::RecoveryCode
+            ]
         );
         assert_eq!(
             to_methods(&methods),
