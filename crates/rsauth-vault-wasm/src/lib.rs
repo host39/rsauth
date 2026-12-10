@@ -148,24 +148,31 @@ enum Unlock {
     SecurityKey { output: Vec<u8> },
 }
 
-/// The keys from slot `id` of `header`, after its seal checked. Throws `WrongSecret`, `Seal`,
+/// The keys from slot `id` of `header`, after its seal checked and its epoch is not below
+/// `seen` (`null` only on a first read). Throws `WrongSecret`, `Seal`, `Rollback`,
 /// `RecoveryTypo`, `MissingSlot`, or `UnknownScheme`.
 #[wasm_bindgen]
-pub fn open(header: JsValue, id: &str, secret: JsValue) -> Result<String, JsValue> {
+pub fn open(
+    header: JsValue,
+    id: &str,
+    secret: JsValue,
+    seen: Option<f64>,
+) -> Result<String, JsValue> {
+    let seen = epochs(seen)?;
     let header: Header = read(header)?;
     let secret: Unlock = read(secret)?;
     let opened = match &secret {
         Unlock::Passphrase { passphrase } => {
             let passphrase = Zeroizing::new(passphrase.clone());
-            unlock(&header, id, &Secret::Passphrase(&passphrase), &[])
+            unlock(&header, id, &Secret::Passphrase(&passphrase), seen, &[])
         }
         Unlock::RecoveryKey { recovery } => {
             let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
-            unlock(&header, id, &Secret::RecoveryKey(&recovery), &[])
+            unlock(&header, id, &Secret::RecoveryKey(&recovery), seen, &[])
         }
         Unlock::SecurityKey { output } => {
             let output = Zeroizing::new(output.clone());
-            unlock(&header, id, &Secret::SecurityKey(&output), &[])
+            unlock(&header, id, &Secret::SecurityKey(&output), seen, &[])
         }
     };
     Ok(opened.map_err(thrown)?.export().to_string())
@@ -182,6 +189,12 @@ pub fn check(keys_text: &str, header: JsValue, seen: f64) -> Result<(), JsValue>
 
 /// The largest integer a JavaScript number holds exactly (`Number.MAX_SAFE_INTEGER`).
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+/// An optional epoch from JavaScript: `null` or `undefined` skips the rollback check.
+fn epochs(seen: Option<f64>) -> Result<Option<i64>, JsValue> {
+    seen.map(|seen| epoch(seen).ok_or_else(|| invalid("seen must be a whole number from 0.")))
+        .transpose()
+}
 
 /// An epoch from JavaScript: a whole number from 0 to `Number.MAX_SAFE_INTEGER`. Anything else
 /// (`NaN` from `undefined`, a fraction, a negative number) would quietly turn the check off.
@@ -225,11 +238,17 @@ struct Edited {
 
 /// The `PATCH /auth/vault` body (`change`) and the header the server will store (`header`).
 #[wasm_bindgen]
-pub fn change(keys_text: &str, header: JsValue, edit: JsValue) -> Result<JsValue, JsValue> {
+pub fn change(
+    keys_text: &str,
+    header: JsValue,
+    edit: JsValue,
+    seen: Option<f64>,
+) -> Result<JsValue, JsValue> {
+    let seen = epochs(seen)?;
     let header: Header = read(header)?;
     let edit: Edit = read(edit)?;
     let keys = keys(keys_text)?;
-    let mut changes = keys.change(&header);
+    let mut changes = keys.change(&header, seen);
     for slot in edit.insert {
         changes = changes.insert(slot);
     }
@@ -250,20 +269,23 @@ pub fn rotate(
     current: &str,
     header: JsValue,
     slots: JsValue,
+    seen: Option<f64>,
 ) -> Result<JsValue, JsValue> {
+    let seen = epochs(seen)?;
     let header: Header = read(header)?;
     let slots: Vec<Slot> = read(slots)?;
     let rotation = keys(next)?
-        .rotate(&keys(current)?, &header, slots)
+        .rotate(&keys(current)?, &header, slots, seen)
         .map_err(thrown)?;
     write(&rotation)
 }
 
 /// The `POST /auth/vault/disable` body.
 #[wasm_bindgen]
-pub fn disable(keys_text: &str, header: JsValue) -> Result<JsValue, JsValue> {
+pub fn disable(keys_text: &str, header: JsValue, seen: Option<f64>) -> Result<JsValue, JsValue> {
+    let seen = epochs(seen)?;
     let header: Header = read(header)?;
-    write(&keys(keys_text)?.disable(&header).map_err(thrown)?)
+    write(&keys(keys_text)?.disable(&header, seen).map_err(thrown)?)
 }
 
 #[derive(Serialize)]
