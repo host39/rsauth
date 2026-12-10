@@ -126,6 +126,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_METHODS` | `password` | Enabled sign-in methods, comma-separated: `password`, `microsoft`, `oidc` (for example `password,oidc`). A method that is off has no routes and its tokens are refused unread |
 | `AUTH_PASSWORD_PROTOCOL` | `classic` | How passwords are proven while `password` is enabled: `classic`, `opaque`, or `both` (step 16; `opaque` and `both` need the `opaque` feature) |
 | `AUTH_OPAQUE_SETUP` | required for `opaque` and `both` | The OPAQUE server setup, base64url (step 16) |
+| `AUTH_OPAQUE_ENROLL_HOURS` | `72` | How long an enrollment link from an administrator stays valid, 1 to 720 hours (step 16; read only while OPAQUE is on) |
 | `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
@@ -1294,10 +1295,10 @@ AUTH_OPAQUE_SETUP=...         # cargo run -p rsauth --features opaque --example 
 ```
 
 - `classic` keeps the current behavior: no OPAQUE service, routes, or tables in use.
-- `opaque` runs only OPAQUE: `POST /auth/register`, `POST /auth/login`, and `POST /auth/password` answer `403 PROTOCOL_DISABLED`, and administrators cannot create accounts with or reset to a temporary password (unlock still works). Use it for new deployments.
+- `opaque` runs only OPAQUE: `POST /auth/register`, `POST /auth/login`, and `POST /auth/password` answer `403 PROTOCOL_DISABLED`, and so do an administrator's `POST /admin/users` and a `password` in `PATCH /admin/users/{id}`; administrators invite and enroll instead (see below; unlock still works). Use it for new deployments.
 - `both` signs in OPAQUE accounts with OPAQUE and the others with the classic protocol until they move (see below). Use it to migrate.
 
-`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed and the server's key pairs. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The migration `20261212120000_create_opaque` runs with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`. `GET /auth/setup` tells the web app which protocol runs (`passwordProtocol`).
+`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The migration `20261212120000_create_opaque` runs with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`. `GET /auth/setup` tells the web app which protocol runs (`passwordProtocol`).
 
 ### Browsers
 
@@ -1305,7 +1306,7 @@ Use [`@serenity-kit/opaque`](https://github.com/serenity-kit/opaque) 1.x with it
 
 ```ts
 import * as opaque from "@serenity-kit/opaque";
-import { authRoutes, opaqueLoginStartBodySchema, signInBodySchema } from "@rsauth/contracts";
+import { authRoutes, opaqueLoginStartBodySchema } from "@rsauth/contracts";
 
 await opaque.ready;
 const post = (route: string, body: unknown) =>
@@ -1337,15 +1338,49 @@ const response = await post(authRoutes.opaqueLoginFinish, {
 
 Registration is the same shape: `opaque.client.startRegistration({ password })`, `POST authRoutes.opaqueRegisterStart` with `{ username, registrationRequest }`, `opaque.client.finishRegistration({ clientRegistrationState, registrationResponse, password })`, then `POST authRoutes.opaqueRegisterFinish` with `{ registration, displayName, setupToken?, registrationRecord }` (`201`, a session; the first account needs the setup token, as with `POST /auth/register`). A taken username shows at the finish (`409 USERNAME_TAKEN`).
 
-A password change runs a login and a registration at once: `POST authRoutes.opaquePasswordStart` with `{ credentialRequest, registrationRequest }` (from `startLogin` with the current password and `startRegistration` with the new one), then `finishLogin` and `finishRegistration` on the answer's `credentialResponse` and `registrationResponse`, then `POST authRoutes.opaquePasswordFinish` with `{ change, credentialFinalization, registrationRecord }` (`204`; the other sessions end). A wrong current password fails as `400 VALIDATION_ERROR` on `current` and counts toward the lockout; with a second factor, the change needs a recent step-up (`STEP_UP_REQUIRED`), as the classic change does.
+A password change runs a login and a registration at once: `POST authRoutes.opaquePasswordStart` with `{ credentialRequest, registrationRequest }` (from `startLogin` with the current password and `startRegistration` with the new one), then `finishLogin` and `finishRegistration` on the answer's `credentialResponse` and `registrationResponse`, then `POST authRoutes.opaquePasswordFinish` with `{ change, credentialFinalization, registrationRecord }` (`204`; the other sessions end). A wrong current password fails as `400 VALIDATION_ERROR` on `current` and counts toward the lockout; an account without an OPAQUE record (a classic account under `both`) fails at the start with the same error, before anything counts, and moves instead (below); with a second factor, the change needs a recent step-up (`STEP_UP_REQUIRED`), as the classic change does.
 
 `exportKey` from `finishLogin` and `finishRegistration` is a 64-byte key that only this password and this server's record give back. RsAuth does not use it yet (a vault slot from it is planned); do not send it to the server.
 
 ### Move Classic Accounts
 
-Under `both`, an account with a classic password keeps signing in with `POST /auth/login` until it moves. After a classic sign-in (when `passwordProtocol` is `both`), the web app moves it with the password the person just typed: `startRegistration({ password })`, `POST authRoutes.opaqueUpgradeStart` with `{ current: password, registrationRequest }` and the new session token, `finishRegistration`, then `POST authRoutes.opaqueUpgradeFinish` with `{ registration, registrationRecord }` (`204`). The classic password is asked for again so that a stolen session alone cannot set one; the classic hash is deleted in the same transaction, and the account signs in with OPAQUE from then on. A web app that does not know whether an account moved tries OPAQUE first and falls back to the classic sign-in when `finishLogin` returns `undefined`, as long as the server runs `both`. Once every account moved (or after a deadline, with administrators resetting the rest), switch to `opaque`.
+Under `both`, an account with a classic password keeps signing in with `POST /auth/login` until it moves. A classic sign-in under `both` answers `passwordUpgrade: true` (on the `200` session and on the `202` challenge); the web app then moves the account with the password the person just typed, once the sign-in is complete: `startRegistration({ password })`, `POST authRoutes.opaqueUpgradeStart` with `{ current: password, registrationRequest }` and the new session token, `finishRegistration`, then `POST authRoutes.opaqueUpgradeFinish` with `{ registration, registrationRecord }` (`204`). The classic password is asked for again so that a stolen session alone cannot set one; the classic hash is deleted in the same transaction, the account's other sessions and open second-step challenges end, and the account signs in with OPAQUE from then on.
 
-An administrator's password reset under `both` deletes the account's OPAQUE record and sets the temporary classic password; the person signs in classically and moves again. Under `opaque` there is no reset to a temporary password: switch to `both` for that reset.
+Which protocol to try is the client's to remember, per account and device:
+
+- Store the protocol that last worked for a username on this device (for example `localStorage` under the username) once a sign-in or a move succeeds.
+- An account the device knows moved to OPAQUE signs in with OPAQUE only. When `finishLogin` returns `undefined`, show "Invalid username or password." and never retry with `POST /auth/login`: the password would then reach the server, which is what OPAQUE is there to prevent.
+- An account the device knows as classic signs in with `POST /auth/login` and moves on `passwordUpgrade`.
+- Only an account the device has not seen tries OPAQUE first and falls back to `POST /auth/login` when `finishLogin` returns `undefined`, and only while `passwordProtocol` is `both`. A classic sign-in that succeeds gives back the failure the OPAQUE start reserved for that account and IP, so the fallback costs no lockout attempt.
+
+Once every account moved (or after a deadline, with administrators enrolling the rest), switch to `opaque`.
+
+### Invitations and Password Resets
+
+The server never sees an OPAQUE password, so administrators do not choose one. `POST authRoutes.inviteUser` with `{ username, displayName, role }` creates an account without a credential (`201`), and `POST authRoutes.enrollUser(id)` resets an account (`200`): it deletes the account's OPAQUE record, classic password, and any earlier enrollment in one transaction, unlocks the account, and ends its sessions and open challenges. Both need the administrator role (and a recent step-up while `AUTH_MFA` is on) and answer `enrollmentBodySchema`: `{ user, enrollment, expiresAt }`. `enrollment` is a single-use 256-bit token, stored only as its hash, valid for `AUTH_OPAQUE_ENROLL_HOURS` (default 72); a new one replaces the old one. Under `both`, an administrator may still set a temporary classic password with `PATCH /admin/users/{id}` (which deletes the OPAQUE record); the person then signs in classically and moves again.
+
+Show the token once, as a link the administrator hands over on a channel they trust, with the token in the fragment so it never reaches a server log or a `Referer` header: `https://app.example/enroll#<enrollment>`. Do not store it, log it, or put it in a query string. The enrollment page reads `location.hash`, clears it with `history.replaceState`, and registers the person's password:
+
+```ts
+import { authRoutes, opaqueEnrollStartBodySchema } from "@rsauth/contracts";
+
+const enrollment = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+const { clientRegistrationState, registrationRequest } = opaque.client.startRegistration({ password });
+const started = opaqueEnrollStartBodySchema.parse(
+  await (await post(authRoutes.opaqueEnrollStart, { enrollment, registrationRequest })).json()
+);
+// started.data.username: show it, so the person knows which account they set a password for.
+const { registrationRecord } = opaque.client.finishRegistration({
+  clientRegistrationState,
+  registrationResponse: started.data.registrationResponse,
+  password,
+});
+await post(authRoutes.opaqueEnrollFinish, { registration: started.data.registration, registrationRecord });
+// 204: the password is set; sign in with OPAQUE as above.
+```
+
+An unknown, expired, spent, or replaced token answers `400 VALIDATION_ERROR` on `enrollment`; the token is spent only by the finish, atomically, so a page reload before the finish still works. Both routes are rate limited like `POST /auth/register`.
 
 ### Rust Clients and Calls Without axum
 
@@ -1376,7 +1411,9 @@ let outcome = opaque.login_finish(&body.login, &decode("credentialFinalization",
 // SignIn::Session or a second step, as after PasswordService::sign_in
 ```
 
-`auth.service().purge()` also deletes expired OPAQUE states. With the `testing` feature, `Fakes::new().ports()` wires `FakeOpaque`, a transparent stand-in (`FakeOpaque::request()`, `upload(password)`, `finalization(password)`); set `ports.opaque` to `rsauth::opaque::Server::new()` to run the real protocol in tests.
+The core has no rate limit on `register_start` and `enroll_start` (they prove nothing, so no failure counts): call `auth.limiter().check(client.ip())?` (or your own limit) before them, as before `login_start`. Under `both`, put `passwordUpgrade: true` on a classic sign-in's answer when `auth.password().is_some_and(|password| password.upgradable())`. Administrators call `auth.admin().invite(&actor, Invitee::new(username, display_name, role)?)` and `auth.admin().enroll(&actor, id)`; answer the `Enrollment` they return as `EnrollmentResponse` (`user`, `enrollment` from `token.expose()`, `expiresAt`), and never log it.
+
+`auth.service().purge()` also deletes expired OPAQUE states and expired enrollments; run it on a schedule as for sessions. With the `testing` feature, `Fakes::new().ports()` wires `FakeOpaque`, a transparent stand-in (`FakeOpaque::request()`, `upload(password)`, `finalization(password)`); set `ports.opaque` to `rsauth::opaque::Server::new()` to run the real protocol in tests.
 
 ## 17. Upgrade
 
@@ -1398,7 +1435,7 @@ let outcome = opaque.login_finish(&body.login, &decode("credentialFinalization",
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.
-- [ ] With OPAQUE (`AUTH_PASSWORD_PROTOCOL` `opaque` or `both`): the facade's `opaque` feature; `AUTH_OPAQUE_SETUP` from the secret store, the same on every instance and backed up; browsers on `@serenity-kit/opaque` with its default key stretching and no custom identifiers; the client checks the password policy; under `both`, classic accounts move after their next classic sign-in.
+- [ ] With OPAQUE (`AUTH_PASSWORD_PROTOCOL` `opaque` or `both`): the facade's `opaque` feature; `AUTH_OPAQUE_SETUP` from the secret store, the same on every instance and backed up; browsers on `@serenity-kit/opaque` with its default key stretching and no custom identifiers; the client checks the password policy; under `both`, classic accounts move on `passwordUpgrade` and clients remember the protocol per account and device, never falling back to classic for an account they know moved; invitation and reset links carry the enrollment token in the fragment and are never logged; without axum, `register_start` and `enroll_start` run behind a rate limit.
 - [ ] With security keys (`AUTH_MFA_WEBAUTHN=true`): the facade's `webauthn` feature; `AUTH_WEBAUTHN_RP_ID` set to the domain you will keep and `AUTH_WEBAUTHN_ORIGINS` to the web app's exact origins; the web app offers `webauthn` when the challenge lists it and sends `credential.toJSON()` back.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
