@@ -176,13 +176,7 @@ impl AdminService {
         hash: String,
         at: DateTime<Utc>,
     ) -> AuthResult<()> {
-        // The OPAQUE record goes first: a failure in between leaves the old classic password,
-        // never the old OPAQUE one beside the temporary password.
-        if let Some(records) = &self.records
-            && records.delete(user.id).await?
-        {
-            tracing::info!(user_id = %user.id, by = %actor.user_id, "rsauth.opaque.record-removed");
-        }
+        self.drop_record(actor, user.id).await?;
         self.users.set_password(user.id, hash, at).await?;
         self.users.unlock(user.id).await?;
         if !user.lockout.is_clear() {
@@ -190,6 +184,18 @@ impl AdminService {
         }
         user.lockout = Lockout::default();
         tracing::info!(user_id = %user.id, by = %actor.user_id, "rsauth.admin.password-reset");
+        Ok(())
+    }
+
+    /// Deletes the account's OPAQUE record before a reset to a classic password. It goes first:
+    /// a failure in between leaves the old classic password, never the old OPAQUE one beside
+    /// the temporary password.
+    async fn drop_record(&self, actor: &Principal, user: UserId) -> AuthResult<()> {
+        if let Some(records) = &self.records
+            && records.delete(user).await?
+        {
+            tracing::info!(user_id = %user, by = %actor.user_id, "rsauth.opaque.record-removed");
+        }
         Ok(())
     }
 
