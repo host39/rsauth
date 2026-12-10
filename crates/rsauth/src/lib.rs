@@ -91,6 +91,9 @@
 //! - `webauthn` (opt-in): the WebAuthn verifier of security keys and passkeys (`webauthn`), on
 //!   ring without OpenSSL and without IO. Whether security keys are a second factor is decided
 //!   at startup (`AUTH_MFA_WEBAUTHN`).
+//! - `opaque` (opt-in): OPAQUE password authentication (ADR-011): the server on opaque-ke and a
+//!   Rust client of the same suite (`opaque`). Whether OPAQUE runs is decided at startup
+//!   (`AUTH_PASSWORD_PROTOCOL`).
 //! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
 //!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
@@ -140,6 +143,10 @@ pub use rsauth_core::{
     KdfInput, KeySlot, NewVault, Rotation, SlotInput, SlotKind, Vault, VaultChange, VaultService,
     VaultStatus,
 };
+/// OPAQUE password authentication (ADR-011): [`OpaqueService`] at `auth.opaque()` while
+/// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, the protocol setting, and what the round
+/// trips return.
+pub use rsauth_core::{OpaqueChange, OpaqueService, OpaqueStep, PasswordProtocol};
 
 #[cfg(feature = "axum")]
 pub use rsauth_axum::{
@@ -206,6 +213,9 @@ pub mod ports {
     pub use rsauth_core::{
         Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,
     };
+    pub use rsauth_core::{
+        NewRecord, OpaquePurpose, OpaqueRecord, OpaqueRepository, OpaqueServer, OpaqueState,
+    };
     #[cfg(feature = "crypto")]
     pub use rsauth_crypto::{Argon2Hasher, HmacHasher, MfaCipher, RandomTokens, ShaDigest};
 }
@@ -217,7 +227,7 @@ pub mod ports {
 pub mod testing {
     pub use rsauth_core::testing::{
         FAKE_ISSUER, FAKE_PRESENT, FAKE_TENANT, FakeClock, FakeHasher, FakeKeys, FakeMailer,
-        FakeTokens, FakeVerifier, Fakes, MemoryStore,
+        FakeOpaque, FakeTokens, FakeVerifier, Fakes, MemoryStore,
     };
 }
 
@@ -244,6 +254,18 @@ pub mod webauthn {
     pub use rsauth_webauthn::WebAuthnVerifier;
 }
 
+/// OPAQUE (ADR-011): the server the builder sets while `AUTH_PASSWORD_PROTOCOL` includes OPAQUE,
+/// [`generate_setup`](opaque::generate_setup) for `AUTH_OPAQUE_SETUP`, and a Rust client of the
+/// same suite ([`Registration`](opaque::Registration), [`Login`](opaque::Login)) for native
+/// clients, tools, and tests. Browsers use `@serenity-kit/opaque` with its defaults: see
+/// `docs/integration.md`, "OPAQUE Password Authentication".
+#[cfg(feature = "opaque")]
+pub mod opaque {
+    pub use rsauth_opaque::{
+        ClientError, LoggedIn, Login, Registered, Registration, SUITE, Server, generate_setup,
+    };
+}
+
 /// The client side of the end-to-end encryption vault (ADR-007), for applications' clients
 /// (native, Tauri, WebAssembly): see `docs/integration.md`, "Encrypting Application Data".
 #[cfg(feature = "vault")]
@@ -255,6 +277,8 @@ pub mod vault {
     };
 }
 
+#[cfg(all(test, feature = "opaque"))]
+mod opaque_flow;
 #[cfg(test)]
 mod plain;
 #[cfg(all(test, feature = "axum"))]

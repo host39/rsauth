@@ -1634,6 +1634,7 @@ dependencies = [
  "rsauth-crypto",
  "rsauth-microsoft",
  "rsauth-oidc",
+ "rsauth-opaque",
  "rsauth-postgres",
  "rsauth-vault",
  "rsauth-webauthn",

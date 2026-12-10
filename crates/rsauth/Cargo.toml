@@ -28,6 +28,10 @@ microsoft = ["dep:rsauth-microsoft"]
 # Whether it runs is decided at startup (`AUTH_METHODS`); without this feature it cannot be
 # enabled.
 oidc = ["dep:rsauth-oidc"]
+# OPAQUE password authentication (ADR-011): the server on opaque-ke (ristretto255, 3DH, SHA-512)
+# and a Rust client of the same suite (`rsauth::opaque`). Whether OPAQUE runs is decided at startup
+# (`AUTH_PASSWORD_PROTOCOL`); without this feature it cannot be turned on.
+opaque = ["dep:rsauth-opaque"]
 # The embedded `auth` schema migrations and `schema_status` only, for a crate that runs the
 # migrate step: Postgres and sqlx, without HTTP, OpenAPI, or hashing crates.
 migrate = ["dep:rsauth-postgres", "dep:sqlx"]
@@ -50,6 +54,7 @@ rsauth-core = { workspace = true }
 rsauth-crypto = { workspace = true, optional = true }
 rsauth-microsoft = { workspace = true, optional = true }
 rsauth-oidc = { workspace = true, optional = true }
+rsauth-opaque = { workspace = true, optional = true }
 rsauth-postgres = { workspace = true, optional = true }
 rsauth-vault = { workspace = true, optional = true }
 rsauth-webauthn = { workspace = true, optional = true }
@@ -80,8 +85,14 @@ utoipa = { workspace = true }
 [[example]]
 name = "upgrade"
 # `testing` for `RsAuthBuilder::microsoft_verifier` (the harness stands in for Microsoft), `vault`
-# for the client library that builds the sample key vault.
-required-features = ["postgres", "testing", "vault"]
+# for the client library that builds the sample key vault, `opaque` for the Rust client that moves
+# the sample account to OPAQUE.
+required-features = ["opaque", "postgres", "testing", "vault"]
 
 [lints]
 workspace = true
+
+# Prints a new value for `AUTH_OPAQUE_SETUP`.
+[[example]]
+name = "opaque-setup"
+required-features = ["opaque"]

@@ -10,8 +10,9 @@
 //!   facade, that everything the manifest lists still works, and that email sign-in works on the
 //!   upgraded schema (an administrator confirms an address and signs in with it), and that the
 //!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
-//!   and still accepts a change, and that the account `seed` gave an authenticator app still
-//!   takes the second step (with a recovery code).
+//!   and still accepts a change, that the account `seed` gave an authenticator app still
+//!   takes the second step (with a recovery code), and that the account `seed` moved to OPAQUE
+//!   still signs in with it (and not with its old classic password).
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -54,8 +55,16 @@ const MANIFEST_VAR: &str = "RSAUTH_UPGRADE_MANIFEST";
 const DATABASE_PREFIX: &str = "rsauth_upgrade";
 
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
-/// added `microsoft`, format 3 added `vault`, format 4 added `mfa`, format 5 added `passkeys`.
-const FORMAT: u64 = 5;
+/// added `microsoft`, format 3 added `vault`, format 4 added `mfa`, format 5 added `passkeys`,
+/// format 6 added `opaque`.
+const FORMAT: u64 = 6;
+
+/// The OPAQUE server setup of the harness (`AUTH_OPAQUE_SETUP`, test data): `seed` and `check`
+/// must use the same one, since every OPAQUE record depends on it.
+const OPAQUE_SETUP: &str = "JYECVYFdCsHAos_EmeuQGky0pZxZeRSlbmAHV0pzQr-a9aBpkT27OgG9NumxdzHu5fF8VksHEowaP4FKj4uqmRken_qYbJG0Lv_s1UH0nLu2S8Tke4oK1XQx6EokDvUF0nXdaUVu8uR-iL4-UJ8KQXd5LAPNofD0fQuEvjVs4Ss";
+
+/// The account `seed` moves from its classic password to OPAQUE.
+const OPAQUE_ACCOUNT: &str = "oblivious";
 
 /// The two-factor key of the harness (`AUTH_MFA_KEY`, test data): `seed` and `check` must use the
 /// same one, since it encrypts the authenticator secrets.
@@ -166,8 +175,8 @@ impl IdentityVerifier for SampleVerifier {
     }
 }
 
-/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`], and
-/// security keys through `FakeKeys`.
+/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`],
+/// security keys through `FakeKeys`, and both password protocols.
 async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
@@ -179,6 +188,8 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     env.insert("AUTH_WEBAUTHN_ORIGINS", RP_ORIGIN);
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
+    env.insert("AUTH_PASSWORD_PROTOCOL", "both");
+    env.insert("AUTH_OPAQUE_SETUP", OPAQUE_SETUP);
     Ok(RsAuth::builder()
         .pool(pool.clone())
         .config(AuthConfig::parse(&env)?)
@@ -277,9 +288,14 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     let vault = seed_vault(&auth, &admin, first).await?;
     let mfa = seed_mfa(&auth, &admin).await?;
     let passkeys = seed_passkeys(&auth, &admin).await?;
+    let opaque = seed_opaque(&auth, &admin).await?;
     seed_widgets(&pool, &ids).await?;
 
-    let factors = Factors { mfa, passkeys };
+    let factors = Factors {
+        mfa,
+        passkeys,
+        opaque,
+    };
     write(manifest, sessions, microsoft, vault, factors)?;
     pool.close().await;
     tracing::info!(version = rsauth::VERSION, "upgrade.seed.done");
@@ -334,6 +350,8 @@ async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
 struct Factors {
     mfa: Vec<Value>,
     passkeys: Vec<Value>,
+    /// The account moved to OPAQUE (a password protocol, written here to keep `write` short).
+    opaque: Vec<Value>,
 }
 
 /// Writes the manifest of what `seed` stored.
@@ -365,6 +383,7 @@ fn write(
         "vault": vault,
         "mfa": factors.mfa,
         "passkeys": factors.passkeys,
+        "opaque": factors.opaque,
         "widgets": WIDGETS.len(),
     });
     std::fs::write(manifest, serde_json::to_string_pretty(&written)?)?;
@@ -605,6 +624,36 @@ async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
     })])
 }
 
+/// Creates [`OPAQUE_ACCOUNT`] with a classic password and moves it to OPAQUE with the facade's
+/// Rust client. Returns its manifest entry.
+async fn seed_opaque(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
+    let opaque = auth
+        .opaque()
+        .ok_or("upgrade.config.invalid OPAQUE is off")?;
+    let client = client();
+    let secret = password(OPAQUE_ACCOUNT);
+    let account = NewAccount::new(OPAQUE_ACCOUNT, "Sample account", secret.clone(), Role::User)?;
+    auth.admin().create(admin, account).await?;
+    let signed = passwords(auth)?
+        .login(OPAQUE_ACCOUNT, secret.clone(), &client)
+        .await?;
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let (registration, request) = rsauth::opaque::Registration::start(&secret)?;
+    let step = opaque
+        .upgrade_start(&caller, secret.clone(), &request, &client)
+        .await?;
+    let registered = registration.finish(&secret, &step.response)?;
+    opaque
+        .upgrade_finish(&caller, step.token.expose(), &registered.upload)
+        .await?;
+    Ok(vec![json!({
+        "username": OPAQUE_ACCOUNT,
+        "password": secret,
+        "id": caller.user_id.to_string(),
+        "exportKey": encoding::encode(&registered.export_key),
+    })])
+}
+
 /// Locks the usernames without an account.
 async fn lock_unknown(service: &PasswordService, client: &ClientInfo) -> Result {
     for username in UNKNOWN_LOCKED {
@@ -665,16 +714,8 @@ async fn check(url: &str, manifest: &Path) -> Result {
     check_vault(&auth, &manifest).await?;
     check_mfa(&auth, &manifest).await?;
     check_passkeys(&auth, &manifest).await?;
-    let (_, total) = auth.admin().list(&admin, Page::default()).await?;
-    let accounts = entries(&manifest, "accounts").len()
-        + entries(&manifest, "microsoft").len()
-        + entries(&manifest, "mfa").len()
-        + entries(&manifest, "passkeys").len();
-    assert_eq!(
-        total,
-        u64::try_from(accounts)?,
-        "accounts after the upgrade"
-    );
+    check_opaque(&auth, &manifest).await?;
+    check_total(&auth, &admin, &manifest).await?;
     check_email(&pool, &admin).await?;
     let widgets = manifest["widgets"].as_i64().unwrap_or_default();
     check_widgets(&auth, &admin, &pool, widgets).await?;
@@ -684,6 +725,22 @@ async fn check(url: &str, manifest: &Path) -> Result {
         seeded_by = manifest["version"].as_str().unwrap_or("unknown"),
         version = rsauth::VERSION,
         "upgrade.check.done"
+    );
+    Ok(())
+}
+
+/// No account was lost or added: every one the manifest lists, and no other.
+async fn check_total(auth: &RsAuth, admin: &Principal, manifest: &Value) -> Result {
+    let (_, total) = auth.admin().list(admin, Page::default()).await?;
+    let accounts = entries(manifest, "accounts").len()
+        + entries(manifest, "microsoft").len()
+        + entries(manifest, "mfa").len()
+        + entries(manifest, "passkeys").len()
+        + entries(manifest, "opaque").len();
+    assert_eq!(
+        total,
+        u64::try_from(accounts)?,
+        "accounts after the upgrade"
     );
     Ok(())
 }
@@ -884,6 +941,39 @@ async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
 /// The account with a security key (format 5 and later) still needs its second step, the
 /// options allow its key, an assertion with a higher signature counter finishes the sign-in with
 /// an `aal2` session, and the key and its recovery codes are listed.
+/// The account moved to OPAQUE signs in with it, with the export key it had, and no longer with
+/// its classic password.
+async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
+    let client = client();
+    for entry in entries(manifest, "opaque") {
+        let opaque = auth
+            .opaque()
+            .ok_or("upgrade.config.invalid OPAQUE is off")?;
+        let username = text(&entry, "username")?;
+        let secret = text(&entry, "password")?;
+        let (login, request) = rsauth::opaque::Login::start(secret)?;
+        let step = opaque.login_start(username, &request, &client).await?;
+        let logged = login.finish(secret, &step.response)?;
+        let outcome = opaque
+            .login_finish(step.token.expose(), &logged.finalization, &client)
+            .await?;
+        let signed = outcome
+            .session()
+            .ok_or("upgrade.check.failed OPAQUE sign-in asked for a second step")?;
+        if signed.user.id.to_string() != text(&entry, "id")? {
+            return Err(format!("upgrade.check.failed OPAQUE sign-in of {username}").into());
+        }
+        if encoding::encode(&logged.export_key) != text(&entry, "exportKey")? {
+            return Err(format!("upgrade.check.failed export key of {username} changed").into());
+        }
+        let classic = passwords(auth)?
+            .login(username, secret.to_owned(), &client)
+            .await;
+        expect_code(&classic, "INVALID_CREDENTIALS", username)?;
+    }
+    Ok(())
+}
+
 async fn check_passkeys(auth: &RsAuth, manifest: &Value) -> Result {
     let mfa = auth
         .mfa()
