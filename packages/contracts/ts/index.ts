@@ -1000,6 +1000,18 @@ export const vaultKdfSchema = z.object({
   salt: base64url,
 }) satisfies z.ZodType<VaultKdf>;
 
+/**
+ * A WebAuthn relying party id as the server accepts it: a lowercase domain name with at least one
+ * dot, or `localhost`; never an IP address.
+ */
+const relyingPartyId = z
+  .string()
+  .max(253)
+  .regex(
+    /^(localhost|(?!.*\.[0-9]+$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)$/,
+    "Must be a lowercase domain name with at least one dot, or localhost."
+  );
+
 /** A slot as the client sends it. Unknown fields fail, as on the server. */
 export const vaultSlotRequestSchema = z.strictObject({
   id: z.uuid(),
@@ -1014,6 +1026,8 @@ export const vaultSlotRequestSchema = z.strictObject({
   kdf: vaultKdfSchema.optional(),
   prfSalt: base64url.optional(),
   credentialId: base64url.optional(),
+  /** Security key slots only: the relying party id of the credential (ADR-012). */
+  rpId: relyingPartyId.optional(),
 }) satisfies z.ZodType<VaultSlotRequest>;
 
 export const vaultSlotResponseSchema = z.object({
@@ -1027,6 +1041,7 @@ export const vaultSlotResponseSchema = z.object({
     .optional(),
   prfSalt: z.string().optional(),
   credentialId: z.string().optional(),
+  rpId: z.string().optional(),
   lastUsedAt: timestamp.optional(),
   createdAt: timestamp,
   updatedAt: timestamp,

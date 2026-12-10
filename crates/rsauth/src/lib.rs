@@ -222,8 +222,8 @@ pub mod ports {
         UserRepository,
     };
     pub use rsauth_core::{
-        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, Salt, Scheme, Seal, SlotId,
-        VaultRepository, Verifier, Wrap,
+        CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,
+        SlotId, VaultRepository, Verifier, Wrap,
     };
     pub use rsauth_core::{
         Factors, MfaChallenge, MfaCrypto, MfaPurpose, MfaRepository, TotpFactor,

@@ -19,7 +19,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Digest, Ports, VaultRepository};
 use crate::services::stepup::StepUp;
 use crate::values::{
-    CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, STRONG_MEMORY, Scheme, Seal, SlotId,
+    CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Scheme, Seal, SlotId,
     SlotKind, UserId, Verifier, Wrap,
 };
 
@@ -68,6 +68,9 @@ pub struct SlotInput {
     pub prf_salt: Option<String>,
     /// Required for security key slots, refused for the others.
     pub credential_id: Option<String>,
+    /// The relying party id of a security key slot's credential (ADR-012); optional for security
+    /// key slots, refused for the others.
+    pub rp_id: Option<String>,
 }
 
 impl SlotInput {
@@ -87,6 +90,7 @@ impl SlotInput {
             kdf: None,
             prf_salt: None,
             credential_id: None,
+            rp_id: None,
         }
     }
 
@@ -104,6 +108,13 @@ impl SlotInput {
     ) -> Self {
         self.prf_salt = Some(prf_salt.into());
         self.credential_id = Some(credential_id.into());
+        self
+    }
+
+    /// The relying party id of the security key's credential.
+    #[must_use]
+    pub fn rp_id(mut self, rp_id: impl Into<String>) -> Self {
+        self.rp_id = Some(rp_id.into());
         self
     }
 
@@ -182,6 +193,16 @@ impl SlotInput {
                 ));
             }
             (None, None, false) => {}
+        }
+        match (&self.rp_id, needs_key) {
+            (Some(rp_id), true) => slot = slot.rp_id(RpId::parse(rp_id, &name("rpId"))?),
+            (Some(_), false) => {
+                return Err(AuthError::validation(
+                    name("rpId"),
+                    "Only security key slots have a relying party id.",
+                ));
+            }
+            (None, _) => {}
         }
         Ok(slot)
     }

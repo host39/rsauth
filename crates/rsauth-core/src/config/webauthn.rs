@@ -6,14 +6,13 @@
 //! registered here serves them too.
 
 use crate::config::{ConfigError, Reader};
+use crate::values::rp_id::{valid_host, valid_rp_id};
 
 pub(crate) const WEBAUTHN: &str = "AUTH_MFA_WEBAUTHN";
 pub(crate) const RP_ID: &str = "AUTH_WEBAUTHN_RP_ID";
 pub(crate) const RP_NAME: &str = "AUTH_WEBAUTHN_RP_NAME";
 pub(crate) const ORIGINS: &str = "AUTH_WEBAUTHN_ORIGINS";
 
-/// Longest relying party id (a DNS name).
-const MAX_RP_ID_CHARS: usize = 253;
 /// Longest relying party name.
 const MAX_RP_NAME_CHARS: usize = 64;
 /// Most origins accepted.
@@ -141,36 +140,6 @@ impl WebAuthnBuilder {
             Err(ConfigError { fields })
         }
     }
-}
-
-/// A relying party id: a [`valid_host`] with at least one dot (a registrable domain or a
-/// subdomain of one), or `localhost` for development. A single label such as `intranet` is
-/// refused: browsers accept it only on some setups, and keys bound to it break once the site
-/// moves to a real domain.
-fn valid_rp_id(id: &str) -> bool {
-    valid_host(id) && (id.contains('.') || id == "localhost")
-}
-
-/// A lowercase DNS name of letters, digits, and hyphens, labels of 1 to 63 characters that do
-/// not start or end with a hyphen, not all digits in the last label (no IPv4 address).
-fn valid_host(id: &str) -> bool {
-    if id.is_empty() || id.len() > MAX_RP_ID_CHARS {
-        return false;
-    }
-    let labels: Vec<&str> = id.split('.').collect();
-    let well_formed = labels.iter().all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    });
-    let numeric = labels
-        .last()
-        .is_some_and(|last| last.bytes().all(|byte| byte.is_ascii_digit()));
-    well_formed && !numeric
 }
 
 /// `https://host[:port]` (or `http://localhost[:port]`) whose host is `rp_id` or a subdomain of

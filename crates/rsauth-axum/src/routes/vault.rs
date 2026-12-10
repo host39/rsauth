@@ -55,6 +55,7 @@ fn to_input(slot: VaultSlotRequest) -> SlotInput {
     // A slot with only one of the two keeps it, so the service names the missing one.
     input.prf_salt = slot.prf_salt;
     input.credential_id = slot.credential_id;
+    input.rp_id = slot.rp_id;
     input
 }
 
@@ -74,6 +75,7 @@ fn to_slot(slot: &KeySlot) -> Result<VaultSlotResponse, AuthError> {
         }),
         prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
         credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
+        rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
         last_used_at: slot.last_used_at,
         created_at: slot.created_at,
         updated_at: slot.updated_at,

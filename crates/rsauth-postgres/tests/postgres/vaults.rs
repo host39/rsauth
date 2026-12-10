@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use rsauth_core::{
-    CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, Role, Scheme, Seal, SlotId, SlotKind,
-    UserId, UserRepository, Vault, VaultRepository, Verifier, Wrap,
+    CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, Role, RpId, Scheme, Seal, SlotId,
+    SlotKind, UserId, UserRepository, Vault, VaultRepository, Verifier, Wrap,
 };
 use rsauth_postgres::{SqlxUserRepository, SqlxVaultRepository};
 use sqlx::PgPool;
@@ -64,6 +64,19 @@ fn slots() -> Vec<KeySlot> {
             wrap(3),
             at(0),
         ),
+        KeySlot::new(
+            id(4),
+            SlotKind::SecurityKey,
+            scheme.clone(),
+            Label::parse("Phone passkey", "label").expect("label"),
+            wrap(4),
+            at(0),
+        )
+        .security_key(
+            PrfSalt::parse(&encode(&[4; 32]), "prf").expect("prf"),
+            CredentialId::parse(&encode(&[4; 16]), "credential").expect("credential"),
+        )
+        .rp_id(RpId::parse("vault.example.com", "rp").expect("rp")),
     ]
 }
 
@@ -82,7 +95,7 @@ fn vault(user: UserId, byte: u8) -> Vault {
 #[ignore = "requires Postgres: run make test-db"]
 async fn vaults_round_trip(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
-    let vaults = SqlxVaultRepository::new(pool);
+    let vaults = SqlxVaultRepository::new(pool.clone());
     let user = create(&users, "alice", Role::User).await;
     assert_eq!(vaults.find(user.id).await.expect("read"), None);
     assert_eq!(vaults.status(user.id).await.expect("read"), None);
@@ -103,6 +116,16 @@ async fn vaults_round_trip(pool: PgPool) {
     let read = vaults.find(user.id).await.expect("read").expect("vault");
     assert_eq!(read.slots[2].last_used_at, Some(at(5)));
     assert_eq!(read.epoch, 1);
+    assert_eq!(
+        read.slots[3].rp_id.as_ref().map(RpId::as_str),
+        Some("vault.example.com")
+    );
+    // Only security key slots hold a relying party id.
+    let refused = sqlx::query("UPDATE auth.vault_slots SET rp_id = 'example.com' WHERE id = $1")
+        .bind(id(3).as_uuid())
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err(), "the check refuses it");
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -160,7 +183,7 @@ async fn one_of_two_concurrent_saves_wins(pool: PgPool) {
     assert_eq!(saved, 1);
     let read = vaults.find(user.id).await.expect("read").expect("vault");
     assert_eq!(read.epoch, 2);
-    assert_eq!(read.slots.len(), 3);
+    assert_eq!(read.slots.len(), 4);
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

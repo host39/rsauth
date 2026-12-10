@@ -355,6 +355,20 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
   assert.equal(vaultSlotRequestSchema.safeParse(slot).success, true);
   assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, recoveryKey: "x" }).success, false);
   assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, kind: "password" }).success, false);
+  const key = {
+    ...slot,
+    kind: "security_key",
+    prfSalt: "AAAA",
+    credentialId: "BBBB",
+    rpId: "vault.example.com",
+  };
+  assert.equal(vaultSlotRequestSchema.safeParse(key).success, true);
+  for (const rpId of ["localhost", "example.com"]) {
+    assert.equal(vaultSlotRequestSchema.safeParse({ ...key, rpId }).success, true, rpId);
+  }
+  for (const rpId of ["intranet", "Example.com", "192.0.2.1", "https://example.com", ""]) {
+    assert.equal(vaultSlotRequestSchema.safeParse({ ...key, rpId }).success, false, rpId);
+  }
   const change = { epoch: 1, proof: "AAAA", seal: "BBBB", remove: [slot.id] };
   assert.equal(changeVaultRequestSchema.safeParse(change).success, true);
   assert.equal(changeVaultRequestSchema.safeParse({ ...change, passphrase: "x" }).success, false);

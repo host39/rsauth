@@ -200,6 +200,43 @@ async fn invalid_values_name_their_field() {
     assert_eq!(reply.body["field"], "slots[1].wrap", "{}", reply.body);
 }
 
+/// A security key slot carries its relying party id there and back; one on another kind is
+/// refused by name.
+#[tokio::test]
+async fn security_key_slots_carry_their_relying_party() {
+    let (app, token) = vault_app().await;
+    let key = json!({
+        "id": "0195a2b4-7c1d-7e3f-8a9b-000000000003",
+        "kind": "security_key",
+        "scheme": "rsauth/v1",
+        "label": "Blue key",
+        "wrap": wrap(3),
+        "prfSalt": encode(&[3; 32]),
+        "credentialId": encode(&[4; 48]),
+        "rpId": "vault.example.com",
+    });
+    let mut wrong = body(&app);
+    wrong["slots"][1]["rpId"] = json!("vault.example.com");
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(wrong))
+        .await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    assert_eq!(reply.body["field"], "slots[1].rpId", "{}", reply.body);
+
+    let mut sent = body(&app);
+    sent["slots"]
+        .as_array_mut()
+        .expect("slots")
+        .push(key.clone());
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    let slot = &reply.body["data"]["slots"][2];
+    assert_eq!(slot["rpId"], "vault.example.com", "{}", reply.body);
+    assert_eq!(slot["credentialId"], key["credentialId"]);
+    assert!(reply.body["data"]["slots"][0].get("rpId").is_none());
+}
+
 /// Every vault route works on the caller's own vault only: another account sees no vault, and
 /// the first account's proof, epoch, and slot ids get it nothing.
 #[tokio::test]

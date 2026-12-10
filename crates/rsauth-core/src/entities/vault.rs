@@ -4,8 +4,8 @@
 use chrono::{DateTime, Utc};
 
 use crate::values::{
-    CredentialId, KdfParams, Kid, Label, PrfSalt, Scheme, Seal, SlotId, SlotKind, UserId, Verifier,
-    Wrap,
+    CredentialId, KdfParams, Kid, Label, PrfSalt, RpId, Scheme, Seal, SlotId, SlotKind, UserId,
+    Verifier, Wrap,
 };
 
 /// The most slots one vault holds.
@@ -26,6 +26,9 @@ pub struct KeySlot {
     pub prf_salt: Option<PrfSalt>,
     /// The WebAuthn credential; set for security key slots only.
     pub credential_id: Option<CredentialId>,
+    /// The relying party id the credential is bound to (ADR-012); security key slots only, and
+    /// optional, since slots of earlier clients have none.
+    pub rp_id: Option<RpId>,
     pub wrap: Wrap,
     /// When a client last reported unlocking with this slot.
     pub last_used_at: Option<DateTime<Utc>>,
@@ -52,6 +55,7 @@ impl KeySlot {
             kdf: None,
             prf_salt: None,
             credential_id: None,
+            rp_id: None,
             wrap,
             last_used_at: None,
             created_at: at,
@@ -71,6 +75,13 @@ impl KeySlot {
     pub fn security_key(mut self, prf_salt: PrfSalt, credential_id: CredentialId) -> Self {
         self.prf_salt = Some(prf_salt);
         self.credential_id = Some(credential_id);
+        self
+    }
+
+    /// The same slot with the relying party id of its security key.
+    #[must_use]
+    pub fn rp_id(mut self, rp_id: RpId) -> Self {
+        self.rp_id = Some(rp_id);
         self
     }
 
