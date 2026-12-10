@@ -51,6 +51,10 @@ check(unlocked, header, seenEpoch); // for each later read of the header
 
 A passphrase slot runs Argon2id with the library's defaults (64 MiB, 10 passes), about half a second in Node and longer on phones. It blocks the thread, so run `passphraseSlot` and `open` with a passphrase in a worker or after the input handler returns. Passphrases are NFC-normalized before use, so the same words typed on another platform still unlock.
 
+## Secrets in JavaScript
+
+The data key reaches JavaScript as the `kid.key` text of `generateKeys` and `open`, and passphrases and recovery keys arrive as strings. JavaScript strings cannot be wiped, so they stay in memory until the garbage collector reuses it. The WebAssembly side wipes its own copies (keys, key-encryption keys, Argon2id output) when it is done with them. Keep the key text in one place (the platform's secret store or a worker), drop references to it when the vault locks, and never log or post it.
+
 ## Test
 
 ```sh

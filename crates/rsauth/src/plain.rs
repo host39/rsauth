@@ -561,6 +561,75 @@ async fn security_key_json_runs_without_a_framework() {
     assert_eq!(json["userVerification"], "preferred");
 }
 
+/// The client and the server accept the same Argon2id parameters at every edge, so a slot one
+/// side makes the other never refuses.
+#[cfg(feature = "vault")]
+#[test]
+fn the_client_and_the_server_agree_on_kdf_bounds() {
+    use rsauth_core::values::{MAX_LANES, MAX_MEMORY, MAX_PASSES, MIN_MEMORY};
+
+    let salt = rsauth_core::values::base64::encode(&[1; 16]);
+    let memories = [
+        MIN_MEMORY - 1,
+        MIN_MEMORY,
+        65536,
+        MAX_MEMORY,
+        MAX_MEMORY + 1,
+    ];
+    let passes = [0, 1, MAX_PASSES, MAX_PASSES + 1];
+    let lanes = [0, 1, MAX_LANES, MAX_LANES + 1];
+    for &m in &memories {
+        for &t in &passes {
+            for &p in &lanes {
+                let client = crate::vault::KdfParams {
+                    alg: "argon2id".to_owned(),
+                    m,
+                    t,
+                    p,
+                    salt: salt.clone(),
+                }
+                .check()
+                .is_ok();
+                let server =
+                    rsauth_core::KdfParams::parse("argon2id", m, t, p, &salt, "kdf").is_ok();
+                assert_eq!(client, server, "m {m}, t {t}, p {p}");
+            }
+        }
+    }
+    assert_eq!(rsauth_vault::kdf::MIN_MEMORY, MIN_MEMORY);
+    assert_eq!(rsauth_vault::kdf::MAX_MEMORY, MAX_MEMORY);
+    assert_eq!(rsauth_vault::kdf::MAX_PASSES, MAX_PASSES);
+    assert_eq!(rsauth_vault::kdf::MAX_LANES, MAX_LANES);
+}
+
+/// The client and the server write the same base64url and refuse the same non-canonical text
+/// (padding, standard alphabet, stray bits, whitespace).
+#[cfg(feature = "vault")]
+#[test]
+fn the_client_and_the_server_agree_on_base64() {
+    use rsauth_core::values::base64;
+
+    for length in 0..70usize {
+        let bytes: Vec<u8> = (0..length)
+            .map(|index| (index * 37 + length) as u8)
+            .collect();
+        let text = crate::vault::encoding::encode(&bytes);
+        assert_eq!(text, base64::encode(&bytes));
+        assert_eq!(base64::decode(&text).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(
+            crate::vault::encoding::decode(&text, "x").ok().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    for text in [
+        "AQ==", "AQ=", "a+b/", "AR", "AB", "A", " AQ", "AQ\n", "A Q", "AQ.", "\u{e9}",
+    ] {
+        let client = crate::vault::encoding::decode(text, "x").ok();
+        let server = base64::decode(text);
+        assert_eq!(client, server, "{text:?}");
+    }
+}
+
 /// What the client library makes, the service accepts, and what the service stores, the client
 /// checks: the two halves agree on the formats, the sort order, and the proof.
 #[cfg(all(feature = "vault", feature = "crypto"))]

@@ -31,12 +31,30 @@ pub use crate::keys::{Change, Changes, Disable, Header, Keys, Legacy, NewVault, 
 pub use crate::recovery::RecoveryKey;
 pub use crate::slot::{SCHEME, Secret, Slot, SlotKind, new_id, new_prf_salt};
 
-/// A source of cryptographically secure random bytes: the operating system or
-/// `crypto.getRandomValues` in applications, a fixed stream in tests.
+/// A source of cryptographically secure random bytes: the operating system ([`OsRandom`], feature
+/// `os`) or `crypto.getRandomValues` in applications, a fixed stream only in tests. Nonces come
+/// from it, so a source that repeats itself reuses nonces and breaks every key it touches.
 pub trait Random {
     fn fill(&mut self, bytes: &mut [u8]);
 }
 
+/// The operating system's generator (`getrandom`). Panics only on a platform without one,
+/// where no key could be made safely anyway.
+#[cfg(feature = "os")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsRandom;
+
+#[cfg(feature = "os")]
+impl Random for OsRandom {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        if let Err(error) = getrandom::fill(bytes) {
+            panic!("the platform has no secure random generator: {error}");
+        }
+    }
+}
+
+/// Closures for applications with their own generator, such as `crypto.getRandomValues`
+/// behind WebAssembly bindings. Never a fixed or seeded stream outside tests.
 impl<F: FnMut(&mut [u8])> Random for F {
     fn fill(&mut self, bytes: &mut [u8]) {
         self(bytes);

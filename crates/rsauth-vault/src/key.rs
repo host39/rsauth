@@ -38,20 +38,19 @@ impl DataKey {
     }
 
     /// Encrypts `message` under a fresh random nonce; returns the nonce and the ciphertext with
-    /// its tag.
+    /// its tag. Fails with `Invalid` only for a message beyond 256 GiB.
     pub fn seal(
         &self,
         source: &mut dyn Random,
         message: &[u8],
         aad: &[u8],
-    ) -> ([u8; NONCE_BYTES], Vec<u8>) {
+    ) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
         let nonce: [u8; NONCE_BYTES] = random(source);
         let sealed = self
             .cipher()
             .encrypt(&XNonce::from(nonce), Payload { msg: message, aad })
-            // Encryption only fails for messages beyond 256 GiB.
-            .unwrap_or_default();
-        (nonce, sealed)
+            .map_err(|_| VaultError::invalid("the message is too long to encrypt"))?;
+        Ok((nonce, sealed))
     }
 
     /// Decrypts and authenticates; any change to the nonce, ciphertext, or `aad` is `Damaged`.

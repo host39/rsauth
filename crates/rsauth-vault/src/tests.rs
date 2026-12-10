@@ -463,8 +463,9 @@ fn legacy_schemes_open_through_their_handler() {
         "my-app/wrap/recovery/v1",
         &[keys.kid().to_string().as_bytes()],
     );
-    let (nonce, sealed) =
-        DataKey::new(*recovery.bytes()).seal(&mut random, keys.key().bytes(), &aad);
+    let (nonce, sealed) = DataKey::new(*recovery.bytes())
+        .seal(&mut random, keys.key().bytes(), &aad)
+        .expect("sealed");
     let slot = Slot {
         id: RECOVERY_ID.to_owned(),
         kind: SlotKind::RecoveryKey,
@@ -557,11 +558,36 @@ fn slot_ids_and_labels_follow_the_server_rules() {
 }
 
 #[test]
+fn records_are_bound_to_the_key_kind_and_id() {
+    let keys = keys();
+    let mut random = stream(4);
+    let (nonce, sealed) = keys
+        .seal_record(&mut random, "my-app/record/v1", "widgets", "42", b"{}")
+        .expect("sealed");
+    let plain = keys
+        .open_record("my-app/record/v1", "widgets", "42", &nonce, &sealed)
+        .expect("opens");
+    assert_eq!(plain.as_slice(), b"{}");
+    for (kind, id) in [("widgets", "43"), ("gadgets", "42"), ("widgets4", "2")] {
+        assert_eq!(
+            keys.open_record("my-app/record/v1", kind, id, &nonce, &sealed),
+            Err(VaultError::Damaged)
+        );
+    }
+    let other = Keys::new(DataKey::new([7; 32]), Kid::new([8; 16]));
+    assert_eq!(
+        other.open_record("my-app/record/v1", "widgets", "42", &nonce, &sealed),
+        Err(VaultError::Damaged)
+    );
+}
+
+#[test]
 fn application_data_is_bound_to_its_label_and_fields() {
     let keys = keys();
     let mut random = stream(3);
-    let (nonce, sealed) =
-        keys.encrypt(&mut random, "my-app/record/v1", &[b"widgets", b"42"], b"{}");
+    let (nonce, sealed) = keys
+        .encrypt(&mut random, "my-app/record/v1", &[b"widgets", b"42"], b"{}")
+        .expect("sealed");
     let plain = keys
         .decrypt("my-app/record/v1", &[b"widgets", b"42"], &nonce, &sealed)
         .expect("opens");
@@ -608,12 +634,15 @@ fn headers_read_the_server_response() {
 fn matches_the_test_vectors() {
     let vault = vault();
     let mut random = stream(200);
-    let (nonce, sealed) = vault.keys.encrypt(
-        &mut random,
-        "my-app/record/v1",
-        &[b"widgets", b"42"],
-        b"{\"name\":\"a\"}",
-    );
+    let (nonce, sealed) = vault
+        .keys
+        .encrypt(
+            &mut random,
+            "my-app/record/v1",
+            &[b"widgets", b"42"],
+            b"{\"name\":\"a\"}",
+        )
+        .expect("sealed");
     let actual = json!({
         "comment": "rsauth-vault test vectors (ADR-007). Random bytes come from a counter stream; the passphrase slot uses m=19456, t=1, p=1.",
         "dataKey": encode(vault.keys.key().bytes()),
@@ -789,4 +818,50 @@ fn every_operation_refuses_a_rolled_back_header() {
             .err(),
         Some(VaultError::Rollback)
     );
+}
+
+/// Mangled header JSON from a hostile server: parsing, the seal check, and opening a recovery
+/// slot never panic, and only the untouched header checks.
+#[test]
+fn mangled_headers_never_panic() {
+    let vault = vault();
+    let text = serde_json::to_vec(&vault.header).expect("json");
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let alphabet = b"{}[]\",:0123456789-eE.ntrufals\\ abcAZ_";
+    let mut parsed = 0;
+    for _ in 0..3000 {
+        let mut bytes = text.clone();
+        for _ in 0..(next() % 4 + 1) {
+            let at = (next() as usize) % bytes.len();
+            match next() % 3 {
+                0 => bytes[at] = alphabet[(next() as usize) % alphabet.len()],
+                1 => {
+                    bytes.remove(at);
+                }
+                _ => bytes.insert(at, alphabet[(next() as usize) % alphabet.len()]),
+            }
+        }
+        let Ok(header) = serde_json::from_slice::<Header>(&bytes) else {
+            continue;
+        };
+        parsed += 1;
+        let checked = vault.keys.check(&header);
+        if header != vault.header {
+            assert!(checked.is_err(), "a changed header checked: {header:?}");
+        }
+        let _ = unlock(
+            &header,
+            RECOVERY_ID,
+            &Secret::RecoveryKey(&vault.recovery),
+            Some(1),
+            &[],
+        );
+    }
+    assert!(parsed > 0, "some mutations still parse");
 }
