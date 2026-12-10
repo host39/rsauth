@@ -1266,6 +1266,7 @@ name = "rsauth-contracts"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rsauth-core",
  "serde",
  "serde_json",
  "ts-rs",

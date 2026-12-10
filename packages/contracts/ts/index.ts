@@ -522,6 +522,21 @@ const binary = base64url.min(1);
 /** The only WebAuthn credential type. */
 const publicKey = z.literal("public-key");
 
+/**
+ * WebAuthn's requirement levels (`ResidentKeyRequirement`, `UserVerificationRequirement`), so
+ * the options type-check against `PublicKeyCredential.parseCreationOptionsFromJSON`.
+ */
+const requirement = z.enum(["discouraged", "preferred", "required"]);
+
+/** `AttestationConveyancePreference`; RsAuth always asks for `none`. */
+const attestationPreference = z.enum(["none", "indirect", "direct", "enterprise"]);
+
+/**
+ * `AuthenticatorAttachment` of a browser's credential. An unknown value is dropped instead of
+ * refusing the credential, since the server does not read it.
+ */
+const authenticatorAttachment = z.enum(["platform", "cross-platform"]).optional().catch(undefined);
+
 /** Extension outputs the server reads; a browser's other outputs are dropped. */
 const webauthnExtensionResults = z.object({
   credProps: z.object({ rk: z.boolean().optional() }).optional(),
@@ -547,10 +562,7 @@ export const webauthnAuthenticationSchema = z
       signature: binary,
       userHandle: base64url.nullish().transform((value) => value ?? undefined),
     }),
-    authenticatorAttachment: z
-      .string()
-      .nullish()
-      .transform((value) => value ?? undefined),
+    authenticatorAttachment,
     clientExtensionResults: webauthnExtensionResults.optional(),
   })
   .refine(sameId, {
@@ -575,10 +587,7 @@ export const webauthnRegistrationSchema = z
       publicKey: base64url.optional(),
       publicKeyAlgorithm: z.number().int().optional(),
     }),
-    authenticatorAttachment: z
-      .string()
-      .nullish()
-      .transform((value) => value ?? undefined),
+    authenticatorAttachment,
     clientExtensionResults: webauthnExtensionResults.optional(),
   })
   .refine(sameId, {
@@ -659,7 +668,7 @@ export const passkeyRenameRequestSchema = z.object({
 
 /** A credential to allow or exclude. */
 const webauthnDescriptor = z.object({
-  type: z.string(),
+  type: publicKey,
   id: z.string(),
   transports: z.array(z.string()).optional(),
 });
@@ -673,15 +682,15 @@ export const webauthnCreationOptionsSchema = z.object({
   rp: z.object({ id: z.string(), name: z.string() }),
   user: z.object({ id: z.string(), name: z.string(), displayName: z.string() }),
   challenge: z.string(),
-  pubKeyCredParams: z.array(z.object({ type: z.string(), alg: z.number().int() })),
+  pubKeyCredParams: z.array(z.object({ type: publicKey, alg: z.number().int() })),
   timeout: z.number().int().nonnegative(),
   excludeCredentials: z.array(webauthnDescriptor),
   authenticatorSelection: z.object({
-    residentKey: z.string(),
+    residentKey: requirement,
     requireResidentKey: z.boolean(),
-    userVerification: z.string(),
+    userVerification: requirement,
   }),
-  attestation: z.string(),
+  attestation: attestationPreference,
   extensions: z.object({ credProps: z.boolean() }),
 }) satisfies z.ZodType<WebAuthnCreationOptions>;
 
@@ -695,7 +704,7 @@ export const webauthnRequestOptionsSchema = z.object({
   timeout: z.number().int().nonnegative(),
   rpId: z.string(),
   allowCredentials: z.array(webauthnDescriptor),
-  userVerification: z.string(),
+  userVerification: requirement,
 }) satisfies z.ZodType<WebAuthnRequestOptions>;
 
 /** One of the caller's security keys. */

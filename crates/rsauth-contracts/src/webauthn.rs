@@ -9,10 +9,20 @@
 //! adds that this release does not read are ignored.
 //!
 //! Types that carry a challenge or a signed response print `***` for it in `Debug`.
+//!
+//! The conversions from and to the core's types live here too, so every framework sends the
+//! same options and runs the same shape checks: `WebAuthnCreationOptions::from(&options)`,
+//! `WebAuthnRequestOptions::from(&options)`, `Attestation::try_from(&credential)`,
+//! `Assertion::try_from(&credential)`, and `PasskeyResponse::from(&key)`.
 
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use rsauth_core::values::base64;
+use rsauth_core::{
+    Assertion, Attestation, AuthError, AuthResult, CreationOptions, KeyDescriptor, Passkey,
+    RequestOptions, check_credential,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -21,7 +31,7 @@ use uuid::Uuid;
 const REDACTED: &str = "***";
 
 /// The only credential type, `public-key`.
-pub const PUBLIC_KEY: &str = "public-key";
+pub const PUBLIC_KEY: &str = rsauth_core::PUBLIC_KEY;
 
 /// The relying party (`PublicKeyCredentialRpEntity`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -424,6 +434,128 @@ pub struct PasskeyResponse {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,
+}
+
+/// The JSON of a key the browser may use or must not create again.
+impl From<&KeyDescriptor> for WebAuthnCredentialDescriptor {
+    fn from(key: &KeyDescriptor) -> Self {
+        Self {
+            kind: PUBLIC_KEY.to_owned(),
+            id: base64::encode(&key.id),
+            transports: key.transports.clone(),
+        }
+    }
+}
+
+/// The `PublicKeyCredentialCreationOptionsJSON` of the core's options, with the policy the core
+/// sets ([`CreationOptions::ATTESTATION`], [`CreationOptions::RESIDENT_KEY`],
+/// [`CreationOptions::CRED_PROPS`], [`CreationOptions::verification`]). Applications on another
+/// framework serialize it with serde as the axum routes do.
+impl From<&CreationOptions> for WebAuthnCreationOptions {
+    fn from(options: &CreationOptions) -> Self {
+        Self {
+            rp: WebAuthnRelyingParty {
+                id: options.rp_id.clone(),
+                name: options.rp_name.clone(),
+            },
+            user: WebAuthnUser {
+                id: base64::encode(&options.user_handle),
+                name: options.user_name.clone(),
+                display_name: options.display_name.clone(),
+            },
+            challenge: base64::encode(&options.challenge),
+            pub_key_cred_params: options
+                .algorithms
+                .iter()
+                .map(|alg| WebAuthnCredentialParameters {
+                    kind: PUBLIC_KEY.to_owned(),
+                    alg: *alg,
+                })
+                .collect(),
+            timeout: options.timeout_ms,
+            exclude_credentials: options.exclude.iter().map(Into::into).collect(),
+            authenticator_selection: WebAuthnAuthenticatorSelection {
+                resident_key: CreationOptions::RESIDENT_KEY.to_owned(),
+                require_resident_key: false,
+                user_verification: options.verification().to_owned(),
+            },
+            attestation: CreationOptions::ATTESTATION.to_owned(),
+            extensions: WebAuthnCreationExtensions {
+                cred_props: CreationOptions::CRED_PROPS,
+            },
+        }
+    }
+}
+
+/// The `PublicKeyCredentialRequestOptionsJSON` of the core's options.
+impl From<&RequestOptions> for WebAuthnRequestOptions {
+    fn from(options: &RequestOptions) -> Self {
+        Self {
+            challenge: base64::encode(&options.challenge),
+            timeout: options.timeout_ms,
+            rp_id: options.rp_id.clone(),
+            allow_credentials: options.allow.iter().map(Into::into).collect(),
+            user_verification: options.verification().to_owned(),
+        }
+    }
+}
+
+/// The core's attestation of a browser's `RegistrationResponseJSON`: the shape checks
+/// ([`check_credential`]), then [`Attestation::decode`]. `Validation` on the field at fault.
+impl TryFrom<&WebAuthnRegistration> for Attestation {
+    type Error = AuthError;
+
+    fn try_from(credential: &WebAuthnRegistration) -> AuthResult<Self> {
+        check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
+        let response = &credential.response;
+        let discoverable = credential
+            .client_extension_results
+            .cred_props
+            .as_ref()
+            .and_then(|props| props.rk);
+        Attestation::decode(
+            &credential.raw_id,
+            &response.client_data_json,
+            &response.attestation_object,
+            response.transports.clone(),
+            discoverable,
+        )
+    }
+}
+
+/// The core's assertion of a browser's `AuthenticationResponseJSON`: the shape checks
+/// ([`check_credential`]), then [`Assertion::decode`]. `Validation` on the field at fault.
+impl TryFrom<&WebAuthnAuthentication> for Assertion {
+    type Error = AuthError;
+
+    fn try_from(credential: &WebAuthnAuthentication) -> AuthResult<Self> {
+        check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
+        let response = &credential.response;
+        Assertion::decode(
+            &credential.raw_id,
+            &response.client_data_json,
+            &response.authenticator_data,
+            &response.signature,
+            response.user_handle.as_deref(),
+        )
+    }
+}
+
+/// A stored key as the routes list it.
+impl From<&Passkey> for PasskeyResponse {
+    fn from(key: &Passkey) -> Self {
+        Self {
+            id: key.id.as_uuid(),
+            credential_id: base64::encode(&key.credential_id),
+            label: key.label.clone(),
+            transports: key.transports.clone(),
+            backup_eligible: key.backup_eligible,
+            backup_state: key.backup_state,
+            discoverable: key.discoverable,
+            created_at: key.created_at,
+            last_used_at: key.last_used_at,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -94,7 +94,8 @@ pub(crate) async fn step_up(
 }
 
 /// Starts enrolling an authenticator app: a new secret to type in or scan, shown once. Signed in
-/// (with a recent sign-in), or with the challenge of an enrollment step. The route sits behind
+/// (with a recent step-up while the account has a security key, otherwise a recent sign-in), or
+/// with the challenge of an enrollment step. The route sits behind
 /// the optional guard, so a pending account's token is treated as no token.
 #[utoipa::path(
     post,
@@ -105,7 +106,7 @@ pub(crate) async fn step_up(
     request_body = TotpBeginRequest,
     responses(
         (status = 200, description = "The new secret", body = DetailsResponse<TotpSetupResponse>),
-        (status = 401, description = "No valid token and no challenge (`UNAUTHORIZED`; the token of a pending account counts as none here), a sign-in older than `AUTH_RECENT_SIGNIN_MINUTES` (`REAUTH_REQUIRED`), or an unknown, expired, or spent challenge (`INVALID_CODE`)", body = ErrorResponse),
+        (status = 401, description = "No valid token and no challenge (`UNAUTHORIZED`; the token of a pending account counts as none here), no recent step-up while the account has a security key (`STEP_UP_REQUIRED`), otherwise a sign-in older than `AUTH_RECENT_SIGNIN_MINUTES` (`REAUTH_REQUIRED`), or an unknown, expired, or spent challenge (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
         (status = 409, description = "An authenticator is set up already (`FACTOR_EXISTS`)", body = ErrorResponse),
         (status = 429, description = "Too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,

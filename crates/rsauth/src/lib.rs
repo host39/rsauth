@@ -117,11 +117,18 @@ pub use rsauth_core::{
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
-/// ([`Attestation::decode`], [`Assertion::decode`]), and the stored keys.
+/// ([`check_credential`], then [`Attestation::decode`] or [`Assertion::decode`]; with the
+/// `contracts` feature, `Attestation::try_from(&credential)` does both), and the stored keys.
 pub use rsauth_core::{
     Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
-    RequestOptions, WebAuthnBuilder, WebAuthnConfig,
+    RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential,
 };
+
+/// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
+/// vault value: `encode`, and a strict `decode` that accepts only the canonical form.
+pub mod base64url {
+    pub use rsauth_core::values::base64::{decode, encode};
+}
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{

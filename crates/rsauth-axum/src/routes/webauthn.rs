@@ -3,25 +3,21 @@
 //!
 //! The begin routes answer WebAuthn Level 3 options JSON for
 //! `PublicKeyCredential.parseCreationOptionsFromJSON` and `parseRequestOptionsFromJSON`; the
-//! finish routes read what `credential.toJSON()` returns.
+//! finish routes read what `credential.toJSON()` returns. The conversions and the credential
+//! shape checks live with the contracts (`WebAuthnCreationOptions::from`,
+//! `Attestation::try_from`, ...), so applications on another framework send and check the same.
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use rsauth_contracts::{
-    DetailsResponse, ErrorResponse, ListResponse, MfaCodeRequest, PUBLIC_KEY, PasskeyRenameRequest,
-    PasskeyResponse, SignInResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
-    WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
-    WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnRegisterBeginRequest,
-    WebAuthnRegisterRequest, WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions,
-    WebAuthnStepUpRequest, WebAuthnUser, WebAuthnVerifyRequest,
+    DetailsResponse, ErrorResponse, ListResponse, MfaCodeRequest, PasskeyRenameRequest,
+    PasskeyResponse, SignInResponse, WebAuthnBeginRequest, WebAuthnCreationOptions,
+    WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest, WebAuthnRequestOptions,
+    WebAuthnStepUpRequest, WebAuthnVerifyRequest,
 };
-use rsauth_core::values::base64;
-use rsauth_core::{
-    Assertion, Attestation, AuthError, AuthResult, CreationOptions, KeyDescriptor, MfaProof,
-    Passkey, PasskeyId, RequestOptions,
-};
+use rsauth_core::{Assertion, Attestation, AuthError, AuthResult, MfaProof, PasskeyId};
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, IdPath, JsonBody, OptionalAuthUser};
@@ -32,120 +28,6 @@ type Details<T> = Json<DetailsResponse<T>>;
 
 fn details<T>(data: T) -> Details<T> {
     Json(DetailsResponse { data })
-}
-
-/// `preferred` or `required`.
-fn verification(required: bool) -> String {
-    if required { "required" } else { "preferred" }.to_owned()
-}
-
-fn to_descriptor(key: &KeyDescriptor) -> WebAuthnCredentialDescriptor {
-    WebAuthnCredentialDescriptor {
-        kind: PUBLIC_KEY.to_owned(),
-        id: base64::encode(&key.id),
-        transports: key.transports.clone(),
-    }
-}
-
-fn to_request(options: &RequestOptions) -> WebAuthnRequestOptions {
-    WebAuthnRequestOptions {
-        challenge: base64::encode(&options.challenge),
-        timeout: options.timeout_ms,
-        rp_id: options.rp_id.clone(),
-        allow_credentials: options.allow.iter().map(to_descriptor).collect(),
-        user_verification: verification(options.user_verification),
-    }
-}
-
-fn to_creation(options: &CreationOptions) -> WebAuthnCreationOptions {
-    WebAuthnCreationOptions {
-        rp: WebAuthnRelyingParty {
-            id: options.rp_id.clone(),
-            name: options.rp_name.clone(),
-        },
-        user: WebAuthnUser {
-            id: base64::encode(&options.user_handle),
-            name: options.user_name.clone(),
-            display_name: options.display_name.clone(),
-        },
-        challenge: base64::encode(&options.challenge),
-        pub_key_cred_params: options
-            .algorithms
-            .iter()
-            .map(|alg| WebAuthnCredentialParameters {
-                kind: PUBLIC_KEY.to_owned(),
-                alg: *alg,
-            })
-            .collect(),
-        timeout: options.timeout_ms,
-        exclude_credentials: options.exclude.iter().map(to_descriptor).collect(),
-        authenticator_selection: WebAuthnAuthenticatorSelection {
-            resident_key: "preferred".to_owned(),
-            require_resident_key: false,
-            user_verification: verification(options.user_verification),
-        },
-        attestation: "none".to_owned(),
-        extensions: WebAuthnCreationExtensions { cred_props: true },
-    }
-}
-
-fn to_passkey(key: &Passkey) -> PasskeyResponse {
-    PasskeyResponse {
-        id: key.id.as_uuid(),
-        credential_id: base64::encode(&key.credential_id),
-        label: key.label.clone(),
-        transports: key.transports.clone(),
-        backup_eligible: key.backup_eligible,
-        backup_state: key.backup_state,
-        discoverable: key.discoverable,
-        created_at: key.created_at,
-        last_used_at: key.last_used_at,
-    }
-}
-
-/// `type` must be `public-key` and `id` must repeat `rawId`.
-fn check_credential(kind: &str, id: &str, raw_id: &str) -> AuthResult<()> {
-    if kind != PUBLIC_KEY {
-        return Err(AuthError::validation(
-            "credential.type",
-            "Must be public-key.",
-        ));
-    }
-    if id != raw_id {
-        return Err(AuthError::validation("credential.id", "Must equal rawId."));
-    }
-    Ok(())
-}
-
-/// The core assertion for a browser's `AuthenticationResponseJSON`.
-pub(crate) fn to_assertion(credential: &WebAuthnAuthentication) -> AuthResult<Assertion> {
-    check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
-    let response = &credential.response;
-    Assertion::decode(
-        &credential.raw_id,
-        &response.client_data_json,
-        &response.authenticator_data,
-        &response.signature,
-        response.user_handle.as_deref(),
-    )
-}
-
-/// The core attestation for a browser's `RegistrationResponseJSON`.
-fn to_attestation(credential: &WebAuthnRegistration) -> AuthResult<Attestation> {
-    check_credential(&credential.kind, &credential.id, &credential.raw_id)?;
-    let response = &credential.response;
-    let discoverable = credential
-        .client_extension_results
-        .cred_props
-        .as_ref()
-        .and_then(|props| props.rk);
-    Attestation::decode(
-        &credential.raw_id,
-        &response.client_data_json,
-        &response.attestation_object,
-        response.transports.clone(),
-        discoverable,
-    )
 }
 
 /// A fresh second factor read from [`MfaCodeRequest`]: a code or a security key's assertion.
@@ -159,7 +41,7 @@ impl Fresh {
     pub(crate) fn read(body: MfaCodeRequest) -> AuthResult<Self> {
         match (body.code, body.credential) {
             (Some(code), None) => Ok(Self::Code(code)),
-            (None, Some(credential)) => Ok(Self::Key(Box::new(to_assertion(&credential)?))),
+            (None, Some(credential)) => Ok(Self::Key(Box::new(Assertion::try_from(&credential)?))),
             _ => Err(AuthError::validation(
                 "code",
                 "Send either a code or a security key's credential.",
@@ -200,7 +82,7 @@ pub(crate) async fn begin(
         .mfa()?
         .sign_in_options(&body.challenge, &client)
         .await?;
-    Ok(details(to_request(&options)))
+    Ok(details(WebAuthnRequestOptions::from(&options)))
 }
 
 /// Finishes a sign-in that answered `mfa_required` with the security key's assertion.
@@ -224,7 +106,7 @@ pub(crate) async fn finish(
     Client(client): Client,
     JsonBody(body): JsonBody<WebAuthnVerifyRequest>,
 ) -> Result<Details<SignInResponse>, HttpError> {
-    let assertion = to_assertion(&body.credential)?;
+    let assertion = Assertion::try_from(&body.credential)?;
     let signed = state
         .mfa()?
         .verify(&body.challenge, &assertion, &client)
@@ -253,7 +135,7 @@ pub(crate) async fn step_up_begin(
     user: AuthUser,
 ) -> Result<Details<WebAuthnRequestOptions>, HttpError> {
     let options = state.mfa()?.step_up_options(&user).await?;
-    Ok(details(to_request(&options)))
+    Ok(details(WebAuthnRequestOptions::from(&options)))
 }
 
 /// Raises the caller's session to `aal2` with a security key's assertion.
@@ -279,7 +161,7 @@ pub(crate) async fn step_up_finish(
     Client(client): Client,
     JsonBody(body): JsonBody<WebAuthnStepUpRequest>,
 ) -> Result<StatusCode, HttpError> {
-    let assertion = to_assertion(&body.credential)?;
+    let assertion = Assertion::try_from(&body.credential)?;
     state.mfa()?.step_up(&user, &assertion, &client).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -316,7 +198,7 @@ pub(crate) async fn register_begin(
         (None, Some(user)) => mfa.register_options(&user).await?,
         (None, None) => return Err(AuthError::Unauthorized.into()),
     };
-    Ok(details(to_creation(&options)))
+    Ok(details(WebAuthnCreationOptions::from(&options)))
 }
 
 /// Finishes registering a security key with the browser's new credential. Signed in: the key is
@@ -347,7 +229,7 @@ pub(crate) async fn register_finish(
     JsonBody(body): JsonBody<WebAuthnRegisterRequest>,
 ) -> Result<Response, HttpError> {
     let mfa = state.mfa()?;
-    let attestation = to_attestation(&body.credential)?;
+    let attestation = Attestation::try_from(&body.credential)?;
     let label = body.label.as_deref();
     match (body.challenge, user) {
         (Some(challenge), _) => {
@@ -358,7 +240,7 @@ pub(crate) async fn register_finish(
         }
         (None, Some(user)) => {
             let key = mfa.register(&user, &attestation, label).await?;
-            Ok((StatusCode::CREATED, details(to_passkey(&key))).into_response())
+            Ok((StatusCode::CREATED, details(PasskeyResponse::from(&key))).into_response())
         }
         (None, None) => Err(AuthError::Unauthorized.into()),
     }
@@ -382,7 +264,7 @@ pub(crate) async fn list(
     user: AuthUser,
 ) -> Result<Json<ListResponse<PasskeyResponse>>, HttpError> {
     let keys = state.mfa()?.passkeys(&user).await?;
-    let items: Vec<PasskeyResponse> = keys.iter().map(to_passkey).collect();
+    let items: Vec<PasskeyResponse> = keys.iter().map(PasskeyResponse::from).collect();
     let total = u64::try_from(items.len()).unwrap_or(u64::MAX);
     Ok(Json(ListResponse { items, total }))
 }

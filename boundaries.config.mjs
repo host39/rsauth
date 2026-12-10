@@ -172,6 +172,7 @@ export default {
         "axum",
         "http",
         "hyper",
+        "reqwest",
         "rustls",
         "sqlx",
         "tokio",

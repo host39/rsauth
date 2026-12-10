@@ -452,6 +452,12 @@ test("security key routes and requests follow WebAuthn Level 3 JSON", () => {
     credential: assertion,
   });
   assert.equal(verify.credential.response.userHandle, undefined);
+  assert.equal(verify.credential.authenticatorAttachment, "cross-platform");
+  const unknownAttachment = webauthnVerifyRequestSchema.parse({
+    challenge: "c",
+    credential: { ...assertion, authenticatorAttachment: "wearable" },
+  });
+  assert.equal(unknownAttachment.credential.authenticatorAttachment, undefined);
   assert.deepEqual(verify.credential.clientExtensionResults, {});
   const mismatched = { ...assertion, id: "AQID" };
   assert.equal(
@@ -515,6 +521,14 @@ test("security key responses parse", () => {
   });
   assert.equal(creation.data.rp.id, "example.com");
   assert.equal(creation.data.excludeCredentials.length, 1);
+  // What `PublicKeyCredential.parseCreationOptionsFromJSON` takes, checked by `tsc`.
+  const creationJson: PublicKeyCredentialCreationOptionsJSON = creation.data;
+  assert.equal(creationJson.attestation, "none");
+  const unknownLevel = {
+    ...creation.data,
+    authenticatorSelection: { ...creation.data.authenticatorSelection, userVerification: "always" },
+  };
+  assert.equal(webauthnCreationBodySchema.safeParse({ data: unknownLevel }).success, false);
   const request = webauthnRequestBodySchema.parse({
     data: {
       challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
@@ -525,6 +539,8 @@ test("security key responses parse", () => {
     },
   });
   assert.equal(request.data.allowCredentials[0]?.id, "AQID");
+  const requestJson: PublicKeyCredentialRequestOptionsJSON = request.data;
+  assert.equal(requestJson.userVerification, "preferred");
   const keys = passkeyListBodySchema.parse({
     items: [
       {
