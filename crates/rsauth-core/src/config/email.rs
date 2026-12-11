@@ -1,5 +1,6 @@
-//! `EmailConfig`: the settings of email sign-in (a code and a link mailed to the address), read
-//! from the `AUTH_EMAIL_*` variables only while `email` is in `AUTH_METHODS`.
+//! `EmailConfig`: the settings of email sign-in (a code and a link mailed to the address) and of
+//! password recovery by email, read from the `AUTH_EMAIL_*` variables, `AUTH_PRODUCT_NAME`, and
+//! `AUTH_PASSWORD_RECOVERY_URL` only while `email` is in `AUTH_METHODS`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,7 +13,10 @@ use crate::config::{ConfigError, Reader};
 pub(crate) const LINK_URL: &str = "AUTH_EMAIL_LINK_URL";
 pub(crate) const SECRET: &str = "AUTH_EMAIL_SECRET";
 pub(crate) const SECRET_PREVIOUS: &str = "AUTH_EMAIL_SECRET_PREVIOUS";
-pub(crate) const PRODUCT_NAME: &str = "AUTH_EMAIL_PRODUCT_NAME";
+/// The product the mails name.
+pub(crate) const PRODUCT: &str = "AUTH_PRODUCT_NAME";
+/// The page a password recovery link opens; setting it turns recovery on.
+pub(crate) const RECOVERY_URL: &str = "AUTH_PASSWORD_RECOVERY_URL";
 pub(crate) const NEW_ACCOUNTS: &str = "AUTH_EMAIL_NEW_ACCOUNTS";
 pub(crate) const TTL_MINUTES: &str = "AUTH_EMAIL_TTL_MINUTES";
 pub(crate) const PER_HOUR: &str = "AUTH_EMAIL_PER_HOUR";
@@ -133,6 +137,7 @@ pub struct EmailConfig {
     secret: Secret,
     previous_secret: Option<Secret>,
     product: Option<String>,
+    recovery_url: Option<String>,
     new_accounts: EmailAccounts,
     ttl: TimeDelta,
     per_hour: u32,
@@ -159,6 +164,7 @@ impl EmailConfig {
                 secret: Secret(secret.into()),
                 previous_secret: None,
                 product: None,
+                recovery_url: None,
                 new_accounts: EmailAccounts::default(),
                 ttl: TimeDelta::minutes(DEFAULT_TTL_MINUTES.into()),
                 per_hour: DEFAULT_PER_HOUR,
@@ -193,10 +199,24 @@ impl EmailConfig {
         self.secret.bytes()
     }
 
-    /// The product name the mail mentions (`AUTH_EMAIL_PRODUCT_NAME`); `None` (the default)
-    /// leaves it out.
+    /// The product name the mail mentions (`AUTH_PRODUCT_NAME`); `None` (the default) leaves it
+    /// out.
     pub fn product(&self) -> Option<&str> {
         self.product.as_deref()
+    }
+
+    /// The page a password recovery link opens (`AUTH_PASSWORD_RECOVERY_URL`), before the
+    /// token is appended; `None` (the default) while password recovery is off.
+    pub fn recovery_url(&self) -> Option<&str> {
+        self.recovery_url.as_deref()
+    }
+
+    /// The recovery link for `token`: the recovery page with `#token=<token>` appended as a
+    /// fragment; `None` while recovery is off.
+    pub fn recovery_link(&self, token: &str) -> Option<String> {
+        self.recovery_url
+            .as_ref()
+            .map(|url| format!("{url}#token={token}"))
     }
 
     /// What the first sign-in of an address without an account does. Default
@@ -237,7 +257,8 @@ impl EmailConfig {
             reader.reject(SECRET);
         }
         let previous = reader.text(SECRET_PREVIOUS);
-        let product = reader.text(PRODUCT_NAME);
+        let product = reader.text(PRODUCT);
+        let recovery = reader.text(RECOVERY_URL);
         let new_accounts = reader.choice(NEW_ACCOUNTS, EmailAccounts::default());
         let ttl = reader.number(TTL_MINUTES, DEFAULT_TTL_MINUTES, MAX_TTL_MINUTES);
         let per_hour = reader.number(PER_HOUR, DEFAULT_PER_HOUR, MAX_PER_HOUR);
@@ -249,6 +270,9 @@ impl EmailConfig {
             .ip_per_hour(ip_per_hour);
         if let Some(product) = product {
             builder = builder.product(product);
+        }
+        if let Some(recovery) = recovery {
+            builder = builder.recovery(recovery);
         }
         if let Some(previous) = previous {
             builder = builder.previous_secret(previous);
@@ -287,6 +311,18 @@ impl EmailBuilder {
     #[must_use]
     pub fn product(mut self, product: impl Into<String>) -> Self {
         self.config.product = Some(product.into().trim().to_owned());
+        self
+    }
+
+    /// Turns on password recovery by email (`AUTH_PASSWORD_RECOVERY_URL`): the application page
+    /// a recovery link opens, with the same rules as the sign-in link page. The page asks for
+    /// the new password, POSTs the token to `/auth/password/reset` for an enrollment token, and
+    /// registers the password with OPAQUE (`/auth/opaque/enroll/*`); RsAuth appends
+    /// `#token=<token>` as a fragment. Recovery also needs `password` in `AUTH_METHODS` with a
+    /// protocol that includes OPAQUE, which `AuthConfigBuilder::build` checks.
+    #[must_use]
+    pub fn recovery(mut self, url: impl Into<String>) -> Self {
+        self.config.recovery_url = Some(url.into());
         self
     }
 
@@ -337,12 +373,16 @@ impl EmailBuilder {
                     .is_none_or(|previous| previous.strong() && *previous != config.secret),
             ),
             (
-                PRODUCT_NAME,
+                PRODUCT,
                 config.product.as_deref().is_none_or(|name| {
                     !name.is_empty()
                         && name.chars().count() <= MAX_NAME_CHARS
                         && !name.chars().any(char::is_control)
                 }),
+            ),
+            (
+                RECOVERY_URL,
+                config.recovery_url.as_deref().is_none_or(link_url),
             ),
             (
                 TTL_MINUTES,
@@ -442,14 +482,32 @@ mod tests {
             .expect_err("invalid");
         assert_eq!(
             error.fields,
-            [
-                PRODUCT_NAME,
-                TTL_MINUTES,
-                PER_HOUR,
-                IP_PER_HOUR,
-                MAX_ATTEMPTS
-            ]
+            [PRODUCT, TTL_MINUTES, PER_HOUR, IP_PER_HOUR, MAX_ATTEMPTS]
         );
+    }
+
+    #[test]
+    fn builds_recovery_links_from_a_safe_page() {
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+            .build()
+            .expect("valid");
+        assert_eq!(config.recovery_url(), None);
+        assert_eq!(config.recovery_link("abc"), None);
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+            .recovery("https://app.example/auth/reset")
+            .build()
+            .expect("valid");
+        assert_eq!(
+            config.recovery_link("abc").as_deref(),
+            Some("https://app.example/auth/reset#token=abc")
+        );
+        for value in ["http://app.example/reset", "https://app.example/r#x", ""] {
+            let error = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+                .recovery(value)
+                .build()
+                .expect_err(value);
+            assert_eq!(error.fields, [RECOVERY_URL], "{value}");
+        }
     }
 
     #[test]

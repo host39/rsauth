@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Amended by [ADR-013](./013-smtp-mailer.md): the opt-in `smtp` feature adds a built-in SMTP mailer; mail stays out of the default features.
 
 ## Context
 
@@ -36,7 +36,7 @@ The forces besides those:
 ### Sending Mail
 
 - A `Mailer` port in the core, which the application implements with whatever it uses (SMTP with `lettre`, a provider's API, a queue): `async fn send(&self, mail: &Mail) -> AuthResult<()>`. `Mail` holds the recipient, subject, plain text, and HTML, and also the code and link on their own for applications that render their own template. RsAuth never sends mail itself and adds no mail or HTTP crate.
-- The text is generic: no application names. It names the product only when `AUTH_EMAIL_PRODUCT_NAME` is set, and the link goes to `AUTH_EMAIL_LINK_URL` with `#token=<token>` appended as a fragment: browsers never send fragments to servers, so the token stays out of access, proxy, and CDN logs and out of `Referer`.
+- The text is generic: no application names. It names the product only when `AUTH_PRODUCT_NAME` is set, and the link goes to `AUTH_EMAIL_LINK_URL` with `#token=<token>` appended as a fragment: browsers never send fragments to servers, so the token stays out of access, proxy, and CDN logs and out of `Referer`.
 
 ### The Link and Mail Scanners
 
@@ -100,7 +100,7 @@ Codes, tokens, links, and mail bodies are never logged; addresses only masked (`
 | Link only | Breaks with mail scanners unless confirmed, signs in the wrong device when mail is read elsewhere, awkward in native apps |
 | Six-digit codes | Too few codes for the attempt budget an attacker gets over months |
 | Sign in on `GET` of the link | Scanners consume it, and RsAuth would have to serve HTML |
-| RsAuth sends mail (SMTP client in the library) | Adds a mail stack and credentials to every application, against the no-outbound-calls rule |
+| RsAuth sends mail (SMTP client in the library) | Adds a mail stack and credentials to every application, against the no-outbound-calls rule. Revisited in [ADR-013](./013-smtp-mailer.md) as an opt-in feature |
 | Link accounts by any email field | An address nobody verified could hand over an account |
 | Distinct errors for expired, used, and wrong codes | Tells a stranger whether a challenge exists for an address, so whether it has an account |
 | Plain SHA-256 of codes and tokens | A database copy reveals every open code by brute force within its lifetime |

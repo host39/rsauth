@@ -11,7 +11,7 @@ use crate::config::AuthConfig;
 use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
-use crate::services::email::EmailService;
+use crate::services::email::{EmailService, RecoveryService};
 use crate::services::guard::LoginGuard;
 use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
 use crate::services::mfa::MfaService;
@@ -21,6 +21,7 @@ use crate::services::opaque::OpaqueService;
 use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::stepup::StepUp;
 use crate::services::vault::VaultService;
 use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
 
@@ -34,6 +35,7 @@ pub struct AuthService {
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
+    recovery: Option<Arc<RecoveryService>>,
     vault: Option<Arc<VaultService>>,
     mfa: Option<Arc<MfaService>>,
 }
@@ -128,6 +130,14 @@ impl AuthService {
             }
             _ => (None, None),
         };
+        // Password recovery needs both methods: `email` mails, `password` is what it resets.
+        let recovery =
+            match (&email, &password) {
+                (Some(email), Some(_)) if config.recovery() => Some(Arc::new(
+                    RecoveryService::new(&ports, email.clone(), StepUp::new(&ports, &config))?,
+                )),
+                _ => None,
+            };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
@@ -138,6 +148,7 @@ impl AuthService {
             microsoft,
             oidc,
             email,
+            recovery,
             vault,
             mfa,
         })
@@ -173,6 +184,12 @@ impl AuthService {
         self.email.as_ref()
     }
 
+    /// Password recovery by email, while `password` and `email` are enabled and
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set.
+    pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
+        self.recovery.as_ref()
+    }
+
     /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.vault.as_ref()
@@ -206,6 +223,7 @@ impl AuthService {
                 issuer: oidc.issuer().to_owned(),
                 client_id: oidc.client_id().to_owned(),
             }),
+            password_recovery: self.recovery.is_some(),
         })
     }
 

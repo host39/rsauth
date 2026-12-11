@@ -30,6 +30,7 @@ async fn setup_status_reports_the_first_run() {
             "registrationOpen": false,
             "methods": ["password"],
             "passwordProtocol": "classic",
+            "passwordRecovery": false,
         } })
     );
     app.root().await;

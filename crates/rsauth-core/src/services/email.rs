@@ -10,11 +10,15 @@
 //! (the axum route spawns it), so neither the answer nor its timing tells whether the address
 //! has an account. See ADR-006.
 //!
+//! Password recovery ([`RecoveryService`]) mails its codes and links through the same
+//! challenges, limits, and delivery slots; see `recovery`.
+//!
 //! Built by `AuthService::new` only while `email` is enabled (`AUTH_METHODS`). While it is not,
 //! nothing in this module runs: no route reaches it, no mail is sent, and the sessions it issued
 //! no longer verify.
 
 mod message;
+mod recovery;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +31,8 @@ use crate::entities::{
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
-    Clock, EmailRepository, KeyedHasher, Mailer, Ports, TokenIssuer, UserRepository,
+    Clock, EmailRepository, KeyedHasher, Mailer, OpaqueRepository, Ports, TokenIssuer,
+    UserRepository,
 };
 use crate::services::email::message::{compose, notice};
 use crate::services::guard::LoginGuard;
@@ -40,6 +45,8 @@ use crate::services::stepup::StepUp;
 use crate::values::{
     AuthMethod, ChallengeId, ClientInfo, DisplayName, Email, Role, TokenHash, UserId,
 };
+
+pub use crate::services::email::recovery::RecoveryService;
 
 /// The window the per-address limit counts challenges in.
 const WINDOW: TimeDelta = TimeDelta::hours(1);
@@ -78,7 +85,21 @@ pub struct EmailService {
     mfa: Option<Arc<MfaService>>,
     /// The step-up check of address changes.
     step: StepUp,
+    /// OPAQUE records, while the password protocol includes OPAQUE: an account with one has a
+    /// password that recovery may replace.
+    records: Option<Arc<dyn OpaqueRepository>>,
     config: EmailConfig,
+}
+
+/// What a delivery mails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    /// A sign-in code and link.
+    SignIn,
+    /// A code that confirms a new address of the account.
+    Change(UserId),
+    /// A password recovery code and link, to the account the address is verified for.
+    Recover,
 }
 
 impl EmailService {
@@ -120,6 +141,11 @@ impl EmailService {
             deliveries: Arc::new(AtomicUsize::new(0)),
             mfa,
             step: StepUp::new(ports, config),
+            records: config
+                .password_protocol()
+                .opaque()
+                .then(|| ports.opaque_records.clone())
+                .flatten(),
             config: settings.clone(),
         })
     }
@@ -135,14 +161,14 @@ impl EmailService {
     /// [`Delivery::send`] after (spawn it): the answer must not depend on the address. While
     /// 256 deliveries are in flight, further starts fail with `RateLimited` for every address.
     pub fn start(self: &Arc<Self>, email: &str, client: &ClientInfo) -> AuthResult<Delivery> {
-        self.delivery(email, None, client)
+        self.delivery(email, Kind::SignIn, client)
     }
 
     /// Validates `email`, counts the start against the client's IP, and takes a delivery slot.
     fn delivery(
         self: &Arc<Self>,
         email: &str,
-        change: Option<UserId>,
+        kind: Kind,
         client: &ClientInfo,
     ) -> AuthResult<Delivery> {
         let email = Email::new(email)?;
@@ -156,7 +182,7 @@ impl EmailService {
         Ok(Delivery {
             service: self.clone(),
             email,
-            change,
+            kind,
             ip: client.ip(),
             _slot: slot,
         })
@@ -239,7 +265,7 @@ impl EmailService {
         let challenge = if valid_token(token) {
             let hashes = self.token_hashes(token);
             self.emails
-                .redeem_token(&hashes, self.clock.now(), self.config.max_attempts())
+                .redeem_link(Purpose::SignIn, &hashes, self.clock.now())
                 .await?
         } else {
             None
@@ -278,7 +304,7 @@ impl EmailService {
             return Err(AuthError::ReauthRequired);
         }
         self.step.check(principal).await?;
-        self.delivery(email, Some(principal.user_id), client)
+        self.delivery(email, Kind::Change(principal.user_id), client)
     }
 
     /// Confirms the caller's new address with the `code` from its mail: the address becomes
@@ -406,6 +432,27 @@ impl EmailService {
             .collect()
     }
 
+    /// Whether `user` has a password: a classic credential, or an OPAQUE record while the
+    /// protocol includes OPAQUE. Accounts that sign in only by email or through a provider have
+    /// none, and password recovery leaves them alone.
+    async fn has_password(&self, user: &User) -> AuthResult<bool> {
+        let classic = self
+            .users
+            .find(&user.username)
+            .await?
+            .is_some_and(|(found, credential)| found.id == user.id && credential.is_some());
+        if classic {
+            return Ok(true);
+        }
+        let Some(records) = &self.records else {
+            return Ok(false);
+        };
+        Ok(records
+            .find(&user.username)
+            .await?
+            .is_some_and(|(found, record)| found.id == user.id && record.is_some()))
+    }
+
     /// The session of a redeemed sign-in challenge, or the second step the account needs.
     async fn sign_in(
         &self,
@@ -477,8 +524,7 @@ impl EmailService {
 pub struct Delivery {
     service: Arc<EmailService>,
     email: Email,
-    /// The account of an address change; `None` for sign-in.
-    change: Option<UserId>,
+    kind: Kind,
     ip: Option<std::net::IpAddr>,
     /// Held until the delivery is sent or dropped.
     _slot: Slot,
@@ -524,26 +570,87 @@ impl Delivery {
     }
 
     /// What to store and whether to mail it: a change is always mailed; a sign-in only to an
-    /// enabled account, or to an address without one while new accounts are allowed.
-    async fn plan(&self) -> AuthResult<(Purpose, ChallengeKey, bool)> {
-        if let Some(user) = self.change {
-            return Ok((Purpose::Change, ChallengeKey::Change(user), true));
+    /// enabled account, or to an address without one while new accounts are allowed. A
+    /// recovery is stored and mailed only for an enabled account with a password whose
+    /// verified address this is; `None` (nothing stored, nothing mailed) otherwise.
+    async fn plan(&self) -> AuthResult<Option<Plan>> {
+        let service = &self.service;
+        match self.kind {
+            Kind::Change(user) => Ok(Some(Plan {
+                purpose: Purpose::Change,
+                key: ChallengeKey::Change(user),
+                user: Some(user),
+                mailed: true,
+            })),
+            Kind::SignIn => {
+                let mailed = match service.emails.account(&self.email).await? {
+                    Some(user) => !user.is_disabled(),
+                    None => service.config.new_accounts() != EmailAccounts::Off,
+                };
+                Ok(Some(Plan {
+                    purpose: Purpose::SignIn,
+                    key: ChallengeKey::SignIn(self.email.clone()),
+                    user: None,
+                    mailed,
+                }))
+            }
+            Kind::Recover => self.recovery().await,
         }
-        let mailed = match self.service.emails.account(&self.email).await? {
-            Some(user) => !user.is_disabled(),
-            None => self.service.config.new_accounts() != EmailAccounts::Off,
+    }
+
+    /// The plan of a recovery: only for an enabled account with a password whose verified
+    /// address this is.
+    async fn recovery(&self) -> AuthResult<Option<Plan>> {
+        let service = &self.service;
+        let Some(user) = service.emails.account(&self.email).await? else {
+            return Ok(None);
         };
-        Ok((
-            Purpose::SignIn,
-            ChallengeKey::SignIn(self.email.clone()),
-            mailed,
-        ))
+        if user.is_disabled() || !service.has_password(&user).await? {
+            return Ok(None);
+        }
+        Ok(Some(Plan {
+            purpose: Purpose::Recover,
+            key: ChallengeKey::Recover(user.id),
+            user: Some(user.id),
+            mailed: true,
+        }))
     }
 
     async fn deliver(&self) -> AuthResult<()> {
+        let Some(plan) = self.plan().await? else {
+            tracing::debug!(email = %self.email, "rsauth.recovery.not-mailed");
+            return Ok(());
+        };
+        let Some((code, token)) = self.store(&plan).await? else {
+            tracing::info!(email = %self.email, ip = ?self.ip, "rsauth.email.limited");
+            return Ok(());
+        };
+        if !plan.mailed {
+            tracing::debug!(email = %self.email, "rsauth.email.not-mailed");
+            return Ok(());
+        }
+        self.mail(&plan, &code, &token).await
+    }
+
+    /// Mails the stored challenge of `plan`.
+    async fn mail(&self, plan: &Plan, code: &str, token: &str) -> AuthResult<()> {
+        let config = &self.service.config;
+        let link = match plan.purpose {
+            Purpose::SignIn => Some(config.link(token)),
+            Purpose::Recover => config.recovery_link(token),
+            _ => None,
+        };
+        let mail = compose(config, self.email.clone(), plan.purpose, code, link);
+        self.service.mailer.send(&mail).await?;
+        tracing::info!(email = %self.email, purpose = %plan.purpose, ip = ?self.ip, "rsauth.email.sent");
+        Ok(())
+    }
+
+    /// Stores the challenge of `plan`, with a fresh code and link token; returns both, or
+    /// `None` when the address (or the account) is over its limit.
+    async fn store(&self, plan: &Plan) -> AuthResult<Option<(String, String)>> {
         let service = &self.service;
         let config = &service.config;
-        let (purpose, key, mailed) = self.plan().await?;
         let now = service.clock.now();
         let (token, _) = service.tokens.issue();
         let token_hash = service.token_hash(token.expose());
@@ -552,33 +659,30 @@ impl Delivery {
         let challenge = Challenge {
             id: ChallengeId::generate(),
             email: self.email.clone(),
-            purpose,
-            user_id: self.change,
-            code_hash: service.code_hash(&key, &code),
+            purpose: plan.purpose,
+            user_id: plan.user,
+            code_hash: service.code_hash(&plan.key, &code),
             token_hash,
             attempts: 0,
             created_at: now,
             expires_at: now + config.ttl(),
             consumed_at: None,
         };
-        if !service
+        let stored = service
             .emails
             .issue(&challenge, now - WINDOW, config.per_hour())
-            .await?
-        {
-            tracing::info!(email = %self.email, ip = ?self.ip, "rsauth.email.limited");
-            return Ok(());
-        }
-        if !mailed {
-            tracing::debug!(email = %self.email, "rsauth.email.not-mailed");
-            return Ok(());
-        }
-        let link = (purpose == Purpose::SignIn).then(|| config.link(token.expose()));
-        let mail = compose(config, self.email.clone(), purpose, &code, link);
-        service.mailer.send(&mail).await?;
-        tracing::info!(email = %self.email, purpose = %purpose, ip = ?self.ip, "rsauth.email.sent");
-        Ok(())
+            .await?;
+        Ok(stored.then(|| (code, token.expose().to_owned())))
     }
+}
+
+/// What a delivery stores and whether it mails it.
+struct Plan {
+    purpose: Purpose,
+    key: ChallengeKey,
+    /// The account of a change or a recovery; `None` for sign-in.
+    user: Option<UserId>,
+    mailed: bool,
 }
 
 /// The session of an outcome without a second step (`screen` without a challenge fails

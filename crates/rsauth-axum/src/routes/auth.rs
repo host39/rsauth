@@ -45,6 +45,7 @@ pub(crate) async fn setup(
             client_id: oidc.client_id,
         }),
         password_protocol: status.password_protocol.map(PasswordProtocol::from),
+        password_recovery: status.password_recovery,
     }))
 }
 

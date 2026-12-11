@@ -504,6 +504,15 @@ impl OpaqueRepository for MemoryStore {
         Ok(())
     }
 
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        let mut state = self.open()?;
+        state.user(enrollment.user_id)?;
+        state
+            .enrollments
+            .insert(enrollment.user_id, enrollment.clone());
+        Ok(())
+    }
+
     async fn enrollment(
         &self,
         hash: &TokenHash,
@@ -746,6 +755,9 @@ fn key_matches(key: &ChallengeKey, challenge: &Challenge) -> bool {
         ChallengeKey::Change(user) => {
             challenge.purpose == Purpose::Change && challenge.user_id == Some(*user)
         }
+        ChallengeKey::Recover(user) => {
+            challenge.purpose == Purpose::Recover && challenge.user_id == Some(*user)
+        }
     }
 }
 
@@ -775,7 +787,11 @@ impl EmailRepository for MemoryStore {
             let changes = state
                 .challenges
                 .values()
-                .filter(|stored| stored.user_id == Some(user) && stored.created_at > since)
+                .filter(|stored| {
+                    stored.user_id == Some(user)
+                        && stored.purpose == challenge.purpose
+                        && stored.created_at > since
+                })
                 .count();
             if changes >= limit as usize {
                 return Ok(false);
@@ -783,6 +799,7 @@ impl EmailRepository for MemoryStore {
         }
         let key = match challenge.user_id {
             Some(user) if challenge.purpose == Purpose::Change => ChallengeKey::Change(user),
+            Some(user) if challenge.purpose == Purpose::Recover => ChallengeKey::Recover(user),
             _ => ChallengeKey::SignIn(challenge.email.clone()),
         };
         for stored in state.challenges.values_mut() {
@@ -818,19 +835,20 @@ impl EmailRepository for MemoryStore {
         }
     }
 
-    async fn redeem_token(
+    async fn redeem_link(
         &self,
+        purpose: Purpose,
         token_hashes: &[TokenHash],
         at: DateTime<Utc>,
-        max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         let mut state = self.open()?;
         let Some(challenge) = state.challenges.values_mut().find(|challenge| {
-            challenge.purpose == Purpose::SignIn && token_hashes.contains(&challenge.token_hash)
+            challenge.purpose == purpose && token_hashes.contains(&challenge.token_hash)
         }) else {
             return Ok(None);
         };
-        if !challenge.is_open(at, max_attempts) {
+        // Wrong codes do not close the link: its token is too long to guess.
+        if challenge.consumed_at.is_some() || at >= challenge.expires_at {
             return Ok(None);
         }
         challenge.consumed_at = Some(at);

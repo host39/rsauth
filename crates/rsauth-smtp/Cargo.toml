@@ -1,0 +1,36 @@
+[package]
+name = "rsauth-smtp"
+description = "RsAuth SMTP mailer: the core Mailer port over SMTP with lettre, rustls on aws-lc-rs, and a development log mode."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+# SMTP over TLS (`smtps://`) or STARTTLS (`tls=required`) with the tokio executor and rustls on
+# aws-lc-rs, hybrid post-quantum key exchange (X25519MLKEM768) first, and the bundled Mozilla
+# roots. No native TLS, no OpenSSL, no reqwest.
+lettre = { workspace = true, features = [
+  "aws-lc-rs",
+  "builder",
+  "hostname",
+  "pool",
+  "smtp-transport",
+  "tokio1-rustls",
+  "webpki-roots",
+] }
+rsauth-core = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rsauth-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread"] }
+tokio-rustls = { workspace = true }
+
+[lints]
+workspace = true

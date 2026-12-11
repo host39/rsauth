@@ -87,7 +87,7 @@ async fn redeems_the_newest_challenge_once(pool: PgPool) {
     let token = TokenHash::new([102; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&[token], at(2), 5)
+            .redeem_link(Purpose::SignIn, &[token], at(2))
             .await
             .expect("read")
             .is_none()
@@ -102,7 +102,7 @@ async fn redeems_the_newest_challenge_once(pool: PgPool) {
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
-async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
+async fn counts_wrong_codes_and_ends_the_code(pool: PgPool) {
     let emails = SqlxEmailRepository::new(pool.clone());
     emails
         .issue(&challenge(JANE, 1, 0), at(-60), 5)
@@ -129,13 +129,14 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
             .expect("read")
             .is_none()
     );
+    // Wrong codes do not close the link: its token cannot be guessed.
     let token = TokenHash::new([101; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&[token], at(1), 3)
+            .redeem_link(Purpose::SignIn, &[token], at(1))
             .await
             .expect("read")
-            .is_none()
+            .is_some()
     );
     // Expired challenges fail as well.
     emails
@@ -152,14 +153,14 @@ async fn counts_wrong_codes_and_ends_the_challenge(pool: PgPool) {
     let token = TokenHash::new([103; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&[token], at(17), 3)
+            .redeem_link(Purpose::SignIn, &[token], at(17))
             .await
             .expect("read")
             .is_none()
     );
     assert!(
         emails
-            .redeem_token(&[token], at(16), 3)
+            .redeem_link(Purpose::SignIn, &[token], at(16))
             .await
             .expect("read")
             .is_some()
@@ -308,21 +309,21 @@ async fn redeems_a_token_by_any_accepted_hash(pool: PgPool) {
     let other = TokenHash::new([77; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&[other], at(1), 5)
+            .redeem_link(Purpose::SignIn, &[other], at(1))
             .await
             .expect("read")
             .is_none()
     );
     assert!(
         emails
-            .redeem_token(&[other, stored], at(1), 5)
+            .redeem_link(Purpose::SignIn, &[other, stored], at(1))
             .await
             .expect("read")
             .is_some()
     );
     assert!(
         emails
-            .redeem_token(&[], at(1), 5)
+            .redeem_link(Purpose::SignIn, &[], at(1))
             .await
             .expect("read")
             .is_none()
@@ -345,7 +346,7 @@ async fn concurrent_redemptions_succeed_once(pool: PgPool) {
                 emails.redeem(&key(JANE), &[code(1)], at(1), 5).await
             } else {
                 let token = TokenHash::new([101; TokenHash::LEN]);
-                emails.redeem_token(&[token], at(1), 5).await
+                emails.redeem_link(Purpose::SignIn, &[token], at(1)).await
             }
         });
     }
@@ -466,7 +467,7 @@ async fn change_challenges_belong_to_their_account(pool: PgPool) {
     let token = TokenHash::new([101; TokenHash::LEN]);
     assert!(
         emails
-            .redeem_token(&[token], at(1), 5)
+            .redeem_link(Purpose::SignIn, &[token], at(1))
             .await
             .expect("read")
             .is_none()
@@ -492,6 +493,89 @@ async fn change_challenges_belong_to_their_account(pool: PgPool) {
         .await
         .expect("read");
     assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn recovery_challenges_belong_to_their_account(pool: PgPool) {
+    let users = SqlxUserRepository::new(pool.clone());
+    let emails = SqlxEmailRepository::new(pool.clone());
+    let alice = create(&users, "alice", Role::User).await;
+    let recover = |seed, minutes| Challenge {
+        purpose: Purpose::Recover,
+        user_id: Some(alice.id),
+        ..challenge(JANE, seed, minutes)
+    };
+    emails
+        .issue(&recover(1, 0), at(-60), 5)
+        .await
+        .expect("issued");
+    emails
+        .issue(&recover(2, 1), at(-59), 5)
+        .await
+        .expect("issued");
+    // A recovery challenge without its account is refused by the schema.
+    let orphan = Challenge {
+        user_id: None,
+        ..recover(3, 2)
+    };
+    assert!(emails.issue(&orphan, at(-58), 5).await.is_err());
+    let token = |seed: u8| TokenHash::new([seed.wrapping_add(100); TokenHash::LEN]);
+    // Neither a sign-in nor a change redeems it.
+    assert!(
+        emails
+            .redeem_link(Purpose::SignIn, &[token(2)], at(2))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        emails
+            .redeem_link(Purpose::Change, &[token(2)], at(2))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        emails
+            .redeem(&ChallengeKey::Change(alice.id), &[code(2)], at(2), 5)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    // The first one was superseded by the second.
+    assert!(
+        emails
+            .redeem_link(Purpose::Recover, &[token(1)], at(2))
+            .await
+            .expect("read")
+            .is_none()
+    );
+    let redeemed = emails
+        .redeem_link(Purpose::Recover, &[token(2)], at(2))
+        .await
+        .expect("read")
+        .expect("redeemed");
+    assert_eq!(redeemed.purpose, Purpose::Recover);
+    assert_eq!(redeemed.user_id, Some(alice.id));
+    assert!(
+        emails
+            .redeem_link(Purpose::Recover, &[token(2)], at(3))
+            .await
+            .expect("read")
+            .is_none(),
+        "used once"
+    );
+    emails
+        .issue(&recover(4, 5), at(-55), 5)
+        .await
+        .expect("issued");
+    let redeemed = emails
+        .redeem(&ChallengeKey::Recover(alice.id), &[code(4)], at(6), 5)
+        .await
+        .expect("read")
+        .expect("redeemed by code");
+    assert_eq!(redeemed.purpose, Purpose::Recover);
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -615,4 +699,34 @@ async fn a_right_and_a_wrong_guess_racing_redeem_once(pool: PgPool) {
             .is_none(),
         "spent"
     );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn recoveries_and_address_changes_have_their_own_budgets(pool: PgPool) {
+    let users = SqlxUserRepository::new(pool.clone());
+    let emails = SqlxEmailRepository::new(pool.clone());
+    let alice = create(&users, "alice", Role::User).await;
+    // A stranger asks for five recoveries of the account in an hour.
+    for seed in 1..=5u8 {
+        let recover = Challenge {
+            purpose: Purpose::Recover,
+            user_id: Some(alice.id),
+            ..challenge(JANE, seed, i64::from(seed))
+        };
+        assert!(emails.issue(&recover, at(-60), 5).await.expect("issued"));
+    }
+    let more = Challenge {
+        purpose: Purpose::Recover,
+        user_id: Some(alice.id),
+        ..challenge(JANE, 6, 6)
+    };
+    assert!(!emails.issue(&more, at(-60), 5).await.expect("limited"));
+    // The owner can still confirm a new address.
+    let change = Challenge {
+        purpose: Purpose::Change,
+        user_id: Some(alice.id),
+        ..challenge("alice.new@example.com", 7, 7)
+    };
+    assert!(emails.issue(&change, at(-60), 5).await.expect("issued"));
 }

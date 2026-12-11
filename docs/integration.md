@@ -38,6 +38,7 @@ Each member enables only the features it needs. The default is `postgres` alone:
 | `crypto` | `rsauth::ports::{Argon2Hasher, HmacHasher, RandomTokens}`, to combine with custom storage | crate with custom storage |
 | `microsoft` (opt-in) | `rsauth::microsoft`, the Microsoft sign-in verifier and the HTTPS fetch of the tenant's keys; rustls on aws-lc-rs ([TLS and Build Requirements](#tls-and-build-requirements)) | the crate that serves requests, with Microsoft sign-in |
 | `oidc` (opt-in) | `rsauth::oidc`, the OpenID Connect verifier and the HTTPS fetch of the provider's documents; rustls on aws-lc-rs ([TLS and Build Requirements](#tls-and-build-requirements)) | the crate that serves requests, with OpenID Connect sign-in |
+| `smtp` (opt-in) | `rsauth::smtp::{SmtpConfig, SmtpBuilder, SmtpMailer}`, the built-in `Mailer` over SMTP with lettre and rustls on aws-lc-rs ([Send Mail With the Built-In Mailer](#send-mail-with-the-built-in-mailer)); off by default, so applications with their own mailer build no mail crate | the crate that serves requests, when it does not bring its own mailer |
 | `webauthn` (opt-in) | `rsauth::webauthn::WebAuthnVerifier`, which the builder uses while `AUTH_MFA_WEBAUTHN` is on; ring, no OpenSSL, no IO | the crate that serves requests, when security keys are on |
 | `vault` (opt-in) | `rsauth::vault`, the client side of the end-to-end encryption vault; pure Rust, builds for `wasm32-unknown-unknown` with `default-features = false` | a client crate (native, Tauri, WebAssembly) |
 | `testing` | `rsauth::testing::Fakes`, in-memory ports for tests without Postgres | `[dev-dependencies]` |
@@ -60,9 +61,9 @@ The library turns on no sqlx TLS backend: the application builds the `PgPool` an
 
 ### TLS and Build Requirements
 
-The `microsoft` and `oidc` features make the library's only outbound requests (the provider's signing keys). Their TLS runs on rustls's aws-lc-rs provider with `prefer-post-quantum`: the client offers the hybrid post-quantum key exchange `X25519MLKEM768` first and falls back to `X25519` for servers without it, so a recorded fetch cannot be decrypted later by a quantum computer ([ADR-010](./adr/010-post-quantum-tls.md)).
+The `microsoft` and `oidc` features make the library's HTTPS requests (the provider's signing keys), and the `smtp` feature opens SMTP connections to the mail server. Their TLS runs on rustls's aws-lc-rs provider with `prefer-post-quantum`: the client offers the hybrid post-quantum key exchange `X25519MLKEM768` first and falls back to `X25519` for servers without it, so a recorded fetch cannot be decrypted later by a quantum computer ([ADR-010](./adr/010-post-quantum-tls.md)).
 
-- **Build.** aws-lc-rs compiles the AWS-LC C library (`aws-lc-sys`): every machine and image that builds the application needs a C compiler (`build-essential` on Debian and Ubuntu, `build-base` on Alpine, the MSVC build tools on Windows), and `cmake` on targets where the build script asks for it and for FIPS builds. Applications without these two features build no C.
+- **Build.** aws-lc-rs compiles the AWS-LC C library (`aws-lc-sys`): every machine and image that builds the application needs a C compiler (`build-essential` on Debian and Ubuntu, `build-base` on Alpine, the MSVC build tools on Windows), and `cmake` on targets where the build script asks for it and for FIPS builds. Applications without these three features build no C.
 - **One provider in your own TLS code.** The library hands its provider to each client configuration and never installs a process-wide default. When the application's rustls has both ring and aws-lc-rs compiled in (for example sqlx with `tls-rustls-ring-webpki` plus one of these features) and the application calls `rustls::ClientConfig::builder()` or `ServerConfig::builder()` itself, rustls cannot choose and panics: install one provider at startup (`rustls::crypto::aws_lc_rs::default_provider().install_default()`) or use `builder_with_provider`. sqlx and the library are not affected.
 - **Database.** The Postgres TLS backend stays the application's choice. `tls-rustls-aws-lc-rs` is recommended: one TLS provider in the build, and hybrid post-quantum key exchange once the Postgres server offers it (OpenSSL 3.5 or later, with `X25519MLKEM768` in Postgres 18's `ssl_groups`).
 - **Inbound TLS.** Requests to the application are the reverse proxy's (or load balancer's) job, not the library's. Offer `X25519MLKEM768` there too: Caddy 2.10 and later offer it by default, and nginx built against OpenSSL 3.5 or later offers it with its default groups (if `ssl_ecdh_curve` is set, list `X25519MLKEM768` first). Check a host with `openssl s_client -groups X25519MLKEM768 -connect <host>:443` from OpenSSL 3.5 or later.
@@ -889,6 +890,46 @@ let auth = RsAuth::builder()
 
 Never log `Mail` bodies, codes, or links in production: whoever reads them can sign in. The example server's `LogMailer` logs only the masked recipient and the subject; it writes codes and links to the log only with the explicit development flag `EXAMPLE_DEV_MAIL_LOG=true`.
 
+### Send Mail With the Built-In Mailer
+
+Applications that do not need their own mailer turn on the `smtp` feature ([ADR-013](./adr/013-smtp-mailer.md)) instead of writing one. `SmtpMailer` implements `Mailer` with lettre over TLS or STARTTLS (rustls on aws-lc-rs, hybrid post-quantum key exchange first), sends the text and HTML alternatives, and keeps the URL's credentials and the mailed codes out of the logs.
+
+```toml
+rsauth = { workspace = true, features = ["postgres", "smtp"] }
+```
+
+```rust,ignore
+use std::sync::Arc;
+use rsauth::smtp::{SmtpConfig, SmtpMailer};
+
+let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+let mailer = match SmtpConfig::parse(&env)? {
+    // Ok(None) while neither AUTH_SMTP_URL nor AUTH_SMTP_LOG is set.
+    Some(config) => Some(Arc::new(SmtpMailer::start(&config).await?)),
+    None => None,
+};
+
+let mut builder = RsAuth::builder().pool(pool).config(config);
+if let Some(mailer) = mailer {
+    builder = builder.mailer(mailer);
+}
+let auth = builder.build().await?;
+```
+
+`SmtpConfig::parse` reports every invalid variable in one `ConfigError`. `SmtpMailer::start` connects once when `AUTH_SMTP_CHECK` is on, so a wrong host or wrong credentials stop the application at startup; `SmtpMailer::new` skips that check. Build a config in code with `SmtpConfig::builder(url, from)` (then `reply_to`, `timeout`, `check`, `allow_plain`, `build`).
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_SMTP_URL` | none | `smtps://user:password@mail.example.com` (TLS from the first byte, port 465) or `smtp://user:password@mail.example.com:587?tls=required` (STARTTLS, refused when the server does not offer it). Percent-encode reserved characters of the user and password (`#` as `%23`). A URL that sends in the clear is refused unless `AUTH_SMTP_ALLOW_PLAIN` is set |
+| `AUTH_SMTP_FROM` | required | The sender, `My App <no-reply@example.com>` or an address |
+| `AUTH_SMTP_REPLY_TO` | none | The reply address |
+| `AUTH_SMTP_TIMEOUT_SECONDS` | `10` | Connect and command timeout, 1 to 120 |
+| `AUTH_SMTP_CHECK` | `false` | Connect once at startup, in `SmtpMailer::start` |
+| `AUTH_SMTP_ALLOW_PLAIN` | `false` | Accept a URL without TLS, for a mail catcher on the local host; credentials and codes then cross the network unencrypted |
+| `AUTH_SMTP_LOG` | `false` | Development only: log the recipient, purpose, and subject of each mail instead of sending it, never its code or link; no `AUTH_SMTP_URL` then; it warns at startup |
+
+The mails name the product from `AUTH_PRODUCT_NAME`. The mailer installs no rustls provider: lettre builds its TLS configuration on the process's default provider when the application installed one, and on aws-lc-rs otherwise. `AUTH_SMTP_LOG` never logs codes or links, so nobody can sign in with it: use your own `Mailer` when you need them in development.
+
 ### Configure the Server
 
 | Variable | Default | Purpose |
@@ -896,7 +937,7 @@ Never log `Mail` bodies, codes, or links in production: whoever reads them can s
 | `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
 | `AUTH_EMAIL_SECRET` | required | Server secret that keys the HMAC-SHA256 hashes codes and link tokens are stored as, so a copy of the database alone does not reveal codes. At least 32 bytes of random text (`openssl rand -base64 32`), the same on every instance, kept in the secret store with the database password, never in the database. Weak values (short, few distinct characters, whitespace, placeholder words such as `changeme` or `secret`) fail at startup |
 | `AUTH_EMAIL_SECRET_PREVIOUS` | empty | The secret before a rotation: challenges issued under it still verify, new ones use `AUTH_EMAIL_SECRET`. To rotate, move the old value here and set a new `AUTH_EMAIL_SECRET` on every instance; remove this one after `AUTH_EMAIL_TTL_MINUTES` |
-| `AUTH_EMAIL_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
+| `AUTH_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
 | `AUTH_EMAIL_NEW_ACCOUNTS` | `off` | `off`: only addresses of existing accounts get mail; `pending`: the first sign-in creates an account that waits for approval; `open`: it creates an active account |
 | `AUTH_EMAIL_TTL_MINUTES` | `15` | How long a code and its link work (1 to 60) |
 | `AUTH_EMAIL_PER_HOUR` | `5` | Challenges per address per hour, counted in the database; over it, no mail (1 to 100). Plus-addressed variants (`jane+tag@example.com`) count against their mailbox (`jane@example.com`); they stay separate addresses otherwise. The same number bounds address changes per account per hour |
@@ -949,6 +990,28 @@ Because a confirmed address can then sign in, `change` needs a recent sign-in: t
 ### First Administrator
 
 No email sign-in creates an administrator. While no active administrator exists, the operator signs in by email (with `AUTH_EMAIL_NEW_ACCOUNTS` `pending` or `open`, so the first sign-in creates their account) and calls `POST /auth/email/setup` (`authRoutes.emailSetup`) with the session token and `{ "setupToken": "..." }`.
+
+### Recover a Forgotten Password
+
+With password sign-in on and OPAQUE in the protocol, the same mail setup recovers a forgotten password without an administrator ([ADR-013](./adr/013-smtp-mailer.md)). Recovery is on while `password` and `email` are in `AUTH_METHODS`, `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, and `AUTH_PASSWORD_RECOVERY_URL` names the web app's recovery page (`https`, or `http` to the loopback host; no fragment); with the variable set and no OPAQUE protocol, startup fails. `GET /auth/setup` then answers `passwordRecovery: true`, so a sign-in screen can offer "Forgot password" (`SetupStatusResponse.passwordRecovery`).
+
+1. The person enters their address. `POST authRoutes.passwordForgot` with `{ email }` answers `202` `{ expiresInSecs }` for every address. Only an enabled account with a password whose verified address it is gets a mail with a code (`ABCD-EFGH`) and a link (`AUTH_PASSWORD_RECOVERY_URL` with `#token=<token>` appended). Accounts get a verified address through email sign-in or an address change, so recovery does not reach an account without one.
+2. The person redeems the mail. `POST authRoutes.passwordReset` with `{ email, code }` or with `{ token }` (the fragment of the link, read from `location.hash` and removed from the address bar) answers `200` with an `EnrollmentResponse` (`user`, `enrollment`, `expiresAt`). Every session of the account is signed out and its lockout is cleared; the old password keeps working until the new one is registered, so a recovery left unfinished changes nothing. Second factors stay, so the next sign-in still asks for one. A wrong, expired, used, or superseded code or link answers `401 INVALID_CODE`, and failed attempts count against the client's IP.
+3. The page registers the new password with OPAQUE in the browser, exactly as the enrollment of an invitation ([Invitations and Password Resets](#invitations-and-password-resets)): `POST authRoutes.opaqueEnrollStart` with `{ enrollment, registrationRequest }`, then `POST authRoutes.opaqueEnrollFinish` with `{ registration, registrationRecord }` (`204`). The server never sees the new password. The enrollment works for `AUTH_EMAIL_TTL_MINUTES`; a person who loses it asks for another mail.
+
+```ts
+import { authRoutes, enrollmentBodySchema, passwordResetRequestSchema } from "@rsauth/contracts";
+
+await post(authRoutes.passwordForgot, { email });                 // 202, whatever the address
+// On the recovery page, from the mailed link:
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+history.replaceState(null, "", location.pathname);
+const body = passwordResetRequestSchema.parse({ token });         // or { email, code }
+const reset = enrollmentBodySchema.parse(await (await post(authRoutes.passwordReset, body)).json());
+const enrollment = reset.data.enrollment;                         // then the OPAQUE enrollment calls
+```
+
+A reset cannot recover an end-to-end encrypted vault: its data key needs a recovery key or another slot ([ADR-007](./adr/007-e2ee-vault.md)). Without axum, `auth.recovery()` is `Some` while recovery is on: `forgot(&address, &client)?` returns a `Delivery` to spawn after answering, as `EmailService::start` does, and `reset_token(&token, &client).await?` or `reset_code(&address, &code, &client).await?` returns the `Enrollment` to answer as `EnrollmentResponse`. Custom `EmailRepository` implementations must implement `redeem_link(purpose, ...)`, which replaced `redeem_token`.
 
 ### Call It Without axum
 
@@ -1464,7 +1527,8 @@ The core has no rate limit on `register_start` and `enroll_start` (they prove no
 - [ ] With Microsoft or OpenID Connect sign-in: a C compiler in the build image (aws-lc-rs); one rustls provider installed at startup if the application builds rustls configurations without `builder_with_provider`.
 - [ ] The reverse proxy offers `X25519MLKEM768` (Caddy 2.10 or later, nginx with OpenSSL 3.5 or later); the Postgres connection uses `tls-rustls-aws-lc-rs` where TLS is on.
 - [ ] With Microsoft sign-in: a single-tenant registration with v2 access tokens and the API scope; "Assignment required" or `AUTH_MICROSOFT_NEW_ACCOUNTS=pending` decides who gets in; outbound HTTPS to the sign-in host; the web app handles `pending` and `ACCOUNT_PENDING`.
-- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`); a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
+- [ ] With email sign-in: a `Mailer` that sends real mail (never the example's `LogMailer`, never `AUTH_SMTP_LOG` outside development), either the `smtp` feature with `AUTH_SMTP_URL` over TLS or STARTTLS, `AUTH_SMTP_FROM`, and `AUTH_SMTP_CHECK=true`, or your own; a random `AUTH_EMAIL_SECRET` from the secret store, the same on every instance; the web app handles `REAUTH_REQUIRED` on address changes; `AUTH_EMAIL_LINK_URL` pointing at a page that redeems the token only when a button is pressed, with `Referrer-Policy: no-referrer`; the sign-in screen says the same thing for every address.
+- [ ] With password recovery (`AUTH_PASSWORD_RECOVERY_URL`): OPAQUE on, a recovery page that reads the token from the fragment, removes it from the address bar, and registers the new password with the enrollment; a way back for vault users (a recovery key or another slot).
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.

@@ -35,11 +35,13 @@ import {
   PASSWORD_PROTOCOLS,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
+  passwordResetRequestSchema,
   recoveryCodesBodySchema,
   registerRequestSchema,
   retryAfterSecs,
   sessionListBodySchema,
   setupStatusBodySchema,
+  setupStatusResponseSchema,
   signInBodySchema,
   totpConfirmRequestSchema,
   totpSetupBodySchema,
@@ -77,12 +79,14 @@ describe("responses", () => {
         needsSetup: true,
         registrationOpen: false,
         methods: ["microsoft", "saml", "password"],
+        passwordRecovery: false,
       },
     });
     assert.deepEqual(body.data, {
       needsSetup: true,
       registrationOpen: false,
       methods: ["microsoft", "password"],
+      passwordRecovery: false,
     });
   });
 
@@ -92,6 +96,7 @@ describe("responses", () => {
         needsSetup: false,
         registrationOpen: false,
         methods: ["oidc"],
+        passwordRecovery: false,
         oidc: { name: "Example SSO", issuer: "https://auth.example.com", clientId: "my-app" },
       },
     });
@@ -101,7 +106,7 @@ describe("responses", () => {
 
   test("an older server's setup status means password sign-in", () => {
     const body = setupStatusBodySchema.parse({
-      data: { needsSetup: true, registrationOpen: false },
+      data: { needsSetup: true, registrationOpen: false, passwordRecovery: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
     assert.equal(body.data.passwordProtocol, undefined);
@@ -109,11 +114,21 @@ describe("responses", () => {
 
   test("setup status names the password protocol and skips an unknown one", () => {
     const opaque = setupStatusBodySchema.parse({
-      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque" },
+      data: {
+        needsSetup: false,
+        registrationOpen: true,
+        passwordProtocol: "opaque",
+        passwordRecovery: true,
+      },
     });
     assert.equal(opaque.data.passwordProtocol, "opaque");
     const newer = setupStatusBodySchema.parse({
-      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque-pq" },
+      data: {
+        needsSetup: false,
+        registrationOpen: true,
+        passwordProtocol: "opaque-pq",
+        passwordRecovery: false,
+      },
     });
     assert.equal(newer.data.passwordProtocol, undefined);
     assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
@@ -340,6 +355,20 @@ test("email sign-in takes a code with its address or the token of a link", () =>
   assert.equal(emailVerifyRequestSchema.safeParse({ token: "a-token" }).success, true);
   assert.equal(emailVerifyRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
   assert.equal(emailVerifyRequestSchema.safeParse({}).success, false);
+});
+
+test("password recovery takes a code with its address or the token of a link", () => {
+  assert.equal(authRoutes.passwordForgot, "/auth/password/forgot");
+  assert.equal(authRoutes.passwordReset, "/auth/password/reset");
+  const code = { email: "jane@example.com", code: "ABCD-EFGH" };
+  assert.equal(passwordResetRequestSchema.safeParse(code).success, true);
+  assert.equal(passwordResetRequestSchema.safeParse({ token: "a-token" }).success, true);
+  assert.equal(passwordResetRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
+  assert.equal(passwordResetRequestSchema.safeParse({ email: "jane@example.com" }).success, false);
+  const status = { needsSetup: false, registrationOpen: false, methods: ["password"] };
+  assert.equal(setupStatusResponseSchema.safeParse(status).success, false);
+  const recovery = { ...status, passwordRecovery: true };
+  assert.equal(setupStatusResponseSchema.parse(recovery).passwordRecovery, true);
 });
 
 test("vault requests refuse plaintext secrets and responses parse", () => {

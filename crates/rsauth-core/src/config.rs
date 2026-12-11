@@ -47,7 +47,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 55] = [
+const ORDER: [&str; 56] = [
     METHODS,
     opaque::PROTOCOL,
     opaque::SETUP,
@@ -82,7 +82,8 @@ const ORDER: [&str; 55] = [
     email::LINK_URL,
     email::SECRET,
     email::SECRET_PREVIOUS,
-    email::PRODUCT_NAME,
+    email::PRODUCT,
+    email::RECOVERY_URL,
     email::NEW_ACCOUNTS,
     email::TTL_MINUTES,
     email::PER_HOUR,
@@ -378,6 +379,14 @@ impl AuthConfig {
         self.email
             .as_ref()
             .filter(|_| self.enabled(AuthMethod::Email))
+    }
+
+    /// Whether password recovery by email is on: `password` and `email` are enabled and
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set (which `build` accepts only while the password
+    /// protocol includes OPAQUE: recovery registers the new password with OPAQUE).
+    pub fn recovery(&self) -> bool {
+        self.enabled(AuthMethod::Password)
+            && self.email().and_then(EmailConfig::recovery_url).is_some()
     }
 
     /// Whether a sign-in method that issues RsAuth sessions (`password`, `oidc`, or `email`) is
@@ -676,6 +685,16 @@ impl AuthConfigBuilder {
             (oidc::ISSUER, oidc),
             (oidc::CLIENT_ID, oidc),
             (email::LINK_URL, email),
+            (
+                email::RECOVERY_URL,
+                config
+                    .email
+                    .as_ref()
+                    .and_then(EmailConfig::recovery_url)
+                    .is_none_or(|_| {
+                        config.enabled(AuthMethod::Password) && config.password_protocol().opaque()
+                    }),
+            ),
             (
                 SETUP_TOKEN,
                 config.setup_token.as_ref().is_none_or(|token| {
@@ -1335,7 +1354,7 @@ mod tests {
             ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
             ("AUTH_EMAIL_SECRET", SECRET),
             ("AUTH_EMAIL_SECRET_PREVIOUS", PREVIOUS),
-            ("AUTH_EMAIL_PRODUCT_NAME", "Example"),
+            ("AUTH_PRODUCT_NAME", "Example"),
             ("AUTH_EMAIL_NEW_ACCOUNTS", "pending"),
             ("AUTH_EMAIL_TTL_MINUTES", "10"),
             ("AUTH_EMAIL_PER_HOUR", "3"),
@@ -1355,6 +1374,47 @@ mod tests {
         assert_eq!(secrets, [SECRET.as_bytes(), PREVIOUS.as_bytes()]);
         assert!(!format!("{config:?}").contains(SECRET));
         assert!(!format!("{config:?}").contains(PREVIOUS));
+    }
+
+    #[test]
+    fn recovery_needs_opaque_password_sign_in() {
+        let setup = crate::values::base64::encode(&[9; 128]);
+        let base = [
+            ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+            ("AUTH_EMAIL_SECRET", SECRET),
+            (
+                "AUTH_PASSWORD_RECOVERY_URL",
+                "https://app.example/auth/reset",
+            ),
+            ("AUTH_OPAQUE_SETUP", setup.as_str()),
+        ];
+        let read = |extra: &[(&str, &str)]| {
+            let pairs: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
+            AuthConfig::parse(&env(&pairs))
+        };
+        for protocol in ["opaque", "both"] {
+            let config = read(&[
+                ("AUTH_METHODS", "password,email"),
+                ("AUTH_PASSWORD_PROTOCOL", protocol),
+            ])
+            .expect("valid");
+            assert!(config.recovery(), "{protocol}");
+            assert_eq!(
+                config.email().and_then(EmailConfig::recovery_url),
+                Some("https://app.example/auth/reset")
+            );
+        }
+        let error = read(&[("AUTH_METHODS", "password,email")]).expect_err("classic only");
+        assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
+        let error = read(&[("AUTH_METHODS", "email")]).expect_err("no password sign-in");
+        assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
+        // Without email sign-in the variable is not read.
+        let config = read(&[
+            ("AUTH_METHODS", "password"),
+            ("AUTH_PASSWORD_PROTOCOL", "opaque"),
+        ])
+        .expect("valid");
+        assert!(!config.recovery());
     }
 
     const SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";

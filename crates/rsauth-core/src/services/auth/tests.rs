@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 
 use crate::config::{AuthConfig, EmailAccounts, EmailConfig, MicrosoftConfig, OidcConfig};
 use crate::entities::{
-    Challenge, ChallengeKey, Identity, IdentityKey, NewUser, Principal, Session, User,
+    Challenge, ChallengeKey, Identity, IdentityKey, NewUser, Principal, Purpose, Session, User,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -135,11 +135,11 @@ impl EmailRepository for Sealed {
         self.touched()
     }
 
-    async fn redeem_token(
+    async fn redeem_link(
         &self,
+        _purpose: Purpose,
         _token_hashes: &[TokenHash],
         _at: DateTime<Utc>,
-        _max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         self.touched()
     }

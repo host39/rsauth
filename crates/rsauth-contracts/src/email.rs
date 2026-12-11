@@ -1,5 +1,8 @@
 //! DTOs for the `/auth/email/*` routes of email sign-in: starting a sign-in, redeeming its code
-//! or link, first-run setup, and confirming a new address.
+//! or link, first-run setup, and confirming a new address; and for password recovery by email
+//! (`POST /auth/password/forgot` takes [`EmailStartRequest`] and answers [`EmailStartResponse`],
+//! `POST /auth/password/reset` takes [`PasswordResetRequest`] and answers an
+//! [`crate::EnrollmentResponse`]).
 //!
 //! Types that carry an address, a code, or a token print `***` for them in `Debug`.
 
@@ -11,7 +14,8 @@ use utoipa::ToSchema;
 /// What `Debug` prints instead of a secret or an address.
 const REDACTED: &str = "***";
 
-/// `POST /auth/email/start` and `POST /auth/email/change`: the address to mail a code to.
+/// `POST /auth/email/start`, `POST /auth/email/change`, and `POST /auth/password/forgot`: the
+/// address to mail a code to.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -29,8 +33,9 @@ impl fmt::Debug for EmailStartRequest {
     }
 }
 
-/// `202` answer of `POST /auth/email/start` and `POST /auth/email/change`. The same for every
-/// address, whether or not it has an account or was mailed.
+/// `202` answer of `POST /auth/email/start`, `POST /auth/email/change`, and
+/// `POST /auth/password/forgot`. The same for every address, whether or not it has an account
+/// or was mailed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +111,37 @@ impl fmt::Debug for EmailSetupRequest {
     }
 }
 
+/// `POST /auth/password/reset`: either the address and the code from the recovery mail, or the
+/// token from its link (the `token` fragment of the page the link opens). Exactly one of the two.
+/// The answer is an [`crate::EnrollmentResponse`]: register the new password with OPAQUE
+/// (`POST /auth/opaque/enroll/start` and `/finish`) using its `enrollment`.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::PasswordResetRequest)]
+pub struct PasswordResetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// The code as the mail shows it (`ABCD-EFGH`); letter case, spaces, and hyphens do not
+    /// matter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+impl fmt::Debug for PasswordResetRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |value: &Option<String>| value.as_ref().map(|_| REDACTED);
+        formatter
+            .debug_struct("PasswordResetRequest")
+            .field("email", &redact(&self.email))
+            .field("code", &redact(&self.code))
+            .field("token", &redact(&self.token))
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +159,16 @@ mod tests {
             serde_json::to_value(&link).expect("serializes"),
             serde_json::json!({ "token": "t" })
         );
+    }
+
+    #[test]
+    fn reset_requests_hide_every_secret() {
+        let request: PasswordResetRequest =
+            serde_json::from_value(serde_json::json!({ "token": "secret-token" }))
+                .expect("link form");
+        assert_eq!(request.email, None);
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("secret"), "{debug}");
     }
 
     #[test]
