@@ -25,6 +25,8 @@ export type VaultErrorName =
   | "Seal"
   | "Rollback"
   | "UnknownScheme"
+  | "UnknownVaultScheme"
+  | "UnknownAlgorithm"
   | "MissingSlot"
   | "Damaged"
   | "NoPrf"
@@ -58,6 +60,8 @@ export type Slot = {
 
 /** `GET /auth/vault` (`data`). */
 export type Header = {
+  /** `rsauth/v1`; `open` and `check` throw `UnknownVaultScheme` for another. */
+  scheme: string;
   kid: string;
   epoch: number;
   verifier: string;
@@ -67,6 +71,7 @@ export type Header = {
 
 /** The `POST /auth/vault` body. */
 export type NewVault = {
+  scheme: string;
   kid: string;
   verifier: string;
   seal: string;
@@ -89,6 +94,7 @@ export type Change = {
 export type Rotation = {
   epoch: number;
   proof: string;
+  scheme: string;
   kid: string;
   verifier: string;
   seal: string;
@@ -109,8 +115,12 @@ export type Secret =
 /** What a change does to the slots. */
 export type Edit = { insert?: Slot[]; replace?: Slot[]; remove?: string[] };
 
-/** Ciphertext of `encrypt`. */
-export type Sealed = { nonce: Uint8Array; ciphertext: Uint8Array };
+/**
+ * What `encrypt` returns, one value to store: the algorithm id (one byte, 1 for XChaCha20-Poly1305),
+ * the 24-byte nonce, and the ciphertext with its tag. `decrypt` throws `UnknownAlgorithm` for
+ * another id.
+ */
+export type Sealed = Uint8Array;
 
 /** Which authenticators a new vault credential may live on (ADR-012). */
 export type Attachment = "any" | "security_key" | "platform";
@@ -586,17 +596,13 @@ export function disable(keys: Keys, header: Header, seen: number | null): Disabl
 
 /** Encrypts `message` under the data key, bound to the application's `label` and `fields`. */
 export function encrypt(keys: Keys, label: string, fields: string[], message: Uint8Array): Sealed {
-  // Byte arrays come back from the module as plain arrays of numbers.
-  const sealed: { nonce: number[]; ciphertext: number[] } = wasm.encrypt(
-    keys,
-    label,
-    fields,
-    message
-  );
-  return { nonce: Uint8Array.from(sealed.nonce), ciphertext: Uint8Array.from(sealed.ciphertext) };
+  return wasm.encrypt(keys, label, fields, message);
 }
 
-/** Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`. */
+/**
+ * Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`, or
+ * `UnknownAlgorithm` for an algorithm id this version does not know.
+ */
 export function decrypt(keys: Keys, label: string, fields: string[], sealed: Sealed): Uint8Array {
-  return wasm.decrypt(keys, label, fields, sealed.nonce, sealed.ciphertext);
+  return wasm.decrypt(keys, label, fields, sealed);
 }

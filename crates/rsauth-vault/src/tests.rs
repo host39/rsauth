@@ -2,9 +2,11 @@ use serde_json::{Value, json};
 
 use crate::encoding::{decode, encode};
 use crate::kdf::{KdfParams, MIN_MEMORY};
+use crate::key::{NONCE_BYTES, TAG_BYTES};
 use crate::slot::SCHEME;
 use crate::{
-    DataKey, Header, Keys, Kid, RecoveryKey, Secret, Slot, SlotKind, VaultError, new_id, unlock,
+    DataKey, Header, Keys, Kid, RECORD_ALGORITHM, RecoveryKey, Secret, Slot, SlotKind,
+    VAULT_SCHEME, VaultError, new_id, unlock,
 };
 
 /// A deterministic byte stream: 0, 1, 2, ... from `start`.
@@ -396,6 +398,7 @@ fn rotation_moves_to_a_new_key() {
         "proven with the old key"
     );
     let header = Header {
+        scheme: rotation.scheme.clone(),
         kid: rotation.kid.clone(),
         epoch: 2,
         verifier: rotation.verifier.clone(),
@@ -514,22 +517,22 @@ fn slot_ids_and_labels_follow_the_server_rules() {
 fn records_are_bound_to_the_key_kind_and_id() {
     let keys = keys();
     let mut random = stream(4);
-    let (nonce, sealed) = keys
+    let sealed = keys
         .seal_record(&mut random, "my-app/record/v1", "widgets", "42", b"{}")
         .expect("sealed");
     let plain = keys
-        .open_record("my-app/record/v1", "widgets", "42", &nonce, &sealed)
+        .open_record("my-app/record/v1", "widgets", "42", &sealed)
         .expect("opens");
     assert_eq!(plain.as_slice(), b"{}");
     for (kind, id) in [("widgets", "43"), ("gadgets", "42"), ("widgets4", "2")] {
         assert_eq!(
-            keys.open_record("my-app/record/v1", kind, id, &nonce, &sealed),
+            keys.open_record("my-app/record/v1", kind, id, &sealed),
             Err(VaultError::Damaged)
         );
     }
     let other = Keys::new(DataKey::new([7; 32]), Kid::new([8; 16]));
     assert_eq!(
-        other.open_record("my-app/record/v1", "widgets", "42", &nonce, &sealed),
+        other.open_record("my-app/record/v1", "widgets", "42", &sealed),
         Err(VaultError::Damaged)
     );
 }
@@ -538,11 +541,11 @@ fn records_are_bound_to_the_key_kind_and_id() {
 fn application_data_is_bound_to_its_label_and_fields() {
     let keys = keys();
     let mut random = stream(3);
-    let (nonce, sealed) = keys
+    let sealed = keys
         .encrypt(&mut random, "my-app/record/v1", &[b"widgets", b"42"], b"{}")
         .expect("sealed");
     let plain = keys
-        .decrypt("my-app/record/v1", &[b"widgets", b"42"], &nonce, &sealed)
+        .decrypt("my-app/record/v1", &[b"widgets", b"42"], &sealed)
         .expect("opens");
     assert_eq!(plain.as_slice(), b"{}");
     for (label, fields) in [
@@ -553,10 +556,60 @@ fn application_data_is_bound_to_its_label_and_fields() {
         ("my-app/other/v1", [b"widgets".as_slice(), b"42".as_slice()]),
     ] {
         assert_eq!(
-            keys.decrypt(label, &fields, &nonce, &sealed),
+            keys.decrypt(label, &fields, &sealed),
             Err(VaultError::Damaged)
         );
     }
+}
+
+/// Sealed data starts with its algorithm id, then the nonce: another id is refused before any
+/// decryption, and a value too short for a nonce and a tag is damaged.
+#[test]
+fn records_carry_their_algorithm_id() {
+    let keys = keys();
+    let fields: [&[u8]; 2] = [b"widgets", b"42"];
+    let sealed = keys
+        .encrypt(&mut stream(5), "my-app/record/v1", &fields, b"{}")
+        .expect("sealed");
+    assert_eq!(sealed[0], RECORD_ALGORITHM);
+    assert_eq!(sealed.len(), 1 + NONCE_BYTES + 2 + TAG_BYTES);
+    for algorithm in [0, 2, 255] {
+        let mut other = sealed.clone();
+        other[0] = algorithm;
+        assert_eq!(
+            keys.decrypt("my-app/record/v1", &fields, &other),
+            Err(VaultError::UnknownAlgorithm(algorithm))
+        );
+    }
+    for length in [0, 1, 1 + NONCE_BYTES, 1 + NONCE_BYTES + TAG_BYTES - 1] {
+        assert_eq!(
+            keys.decrypt("my-app/record/v1", &fields, &sealed[..length]),
+            Err(VaultError::Damaged),
+            "{length} bytes"
+        );
+    }
+}
+
+/// A header of a scheme this library does not know is refused, by `unlock` before any slot is
+/// opened and by `check`.
+#[test]
+fn headers_of_unknown_schemes_are_refused() {
+    let vault = vault();
+    let mut header = vault.header.clone();
+    assert_eq!(header.scheme, VAULT_SCHEME);
+    header.scheme = "rsauth/v2".to_owned();
+    let expected = Err(VaultError::UnknownVaultScheme("rsauth/v2".to_owned()));
+    assert_eq!(vault.keys.check(&header), expected);
+    assert_eq!(
+        unlock(
+            &header,
+            RECOVERY_ID,
+            &Secret::RecoveryKey(&vault.recovery),
+            None
+        )
+        .map(|_| ()),
+        expected
+    );
 }
 
 #[test]
@@ -587,7 +640,7 @@ fn headers_read_the_server_response() {
 fn matches_the_test_vectors() {
     let vault = vault();
     let mut random = stream(200);
-    let (nonce, sealed) = vault
+    let sealed = vault
         .keys
         .encrypt(
             &mut random,
@@ -609,8 +662,7 @@ fn matches_the_test_vectors() {
             "label": "my-app/record/v1",
             "fields": ["widgets", "42"],
             "plaintext": "{\"name\":\"a\"}",
-            "nonce": encode(&nonce),
-            "ciphertext": encode(&sealed),
+            "sealed": encode(&sealed),
         },
     });
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/vectors.json");

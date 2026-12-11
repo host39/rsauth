@@ -37,8 +37,7 @@ type Vectors = {
   envelope: {
     label: string;
     fields: string[];
-    nonce: string;
-    ciphertext: string;
+    sealed: string;
     plaintext: string;
   };
 };
@@ -131,11 +130,26 @@ describe("the test vectors", () => {
 
   test("the envelope opens", () => {
     const { envelope } = vectors;
-    const plain = decrypt(keys(), envelope.label, envelope.fields, {
-      nonce: bytes(envelope.nonce),
-      ciphertext: bytes(envelope.ciphertext),
-    });
+    const sealed = bytes(envelope.sealed);
+    const plain = decrypt(keys(), envelope.label, envelope.fields, sealed);
     assert.equal(new TextDecoder().decode(plain), envelope.plaintext);
+    // The first byte is the algorithm id: another one is refused.
+    assert.equal(sealed[0], 1);
+    const other = Uint8Array.from(sealed);
+    other[0] = 2;
+    assert.throws(
+      () => decrypt(keys(), envelope.label, envelope.fields, other),
+      (error) => isVaultError(error, "UnknownAlgorithm")
+    );
+  });
+
+  test("a header of an unknown scheme is refused", () => {
+    assert.equal(vectors.header.scheme, "rsauth/v1");
+    const header = { ...vectors.header, scheme: "rsauth/v2" };
+    assert.throws(
+      () => check(keys(), header, vectors.header.epoch),
+      (error) => isVaultError(error, "UnknownVaultScheme")
+    );
   });
 });
 
@@ -168,6 +182,7 @@ describe("a vault's life", () => {
       1
     );
     assert.equal(created.kid, keyId(keys));
+    assert.equal(created.scheme, "rsauth/v1");
     assert.equal(created.epoch, undefined);
     const header: Header = { ...created, epoch: 1 };
     assert.equal(open(header, recoveryId, { kind: "recovery_key", recovery }, null), keys);
@@ -191,6 +206,7 @@ describe("a vault's life", () => {
       2
     );
     assert.equal(rotation.kid, keyId(next));
+    assert.equal(rotation.scheme, "rsauth/v1");
 
     const message = new TextEncoder().encode("a widget");
     const sealed = encrypt(keys, "my-app/widget/v1", ["w1"], message);

@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::ports::MfaCrypto;
+use crate::values::same;
 
 /// Seconds per time step.
 pub const STEP_SECS: i64 = 30;
@@ -33,6 +34,24 @@ pub fn code(crypto: &dyn MfaCrypto, secret: &[u8], step: i64) -> u32 {
         mac[offset + 3],
     ]) & 0x7fff_ffff;
     binary % MODULUS
+}
+
+/// The first of `steps` whose code is `code`, or `None`. Every step's code is computed and
+/// compared in constant time ([`same`]), so timing tells neither which step matched nor how
+/// close a wrong code came.
+pub fn find(
+    crypto: &dyn MfaCrypto,
+    secret: &[u8],
+    steps: impl IntoIterator<Item = i64>,
+    code: u32,
+) -> Option<i64> {
+    steps.into_iter().fold(None, |found, step| {
+        let hit = same(
+            &self::code(crypto, secret, step).to_be_bytes(),
+            &code.to_be_bytes(),
+        );
+        found.or(hit.then_some(step))
+    })
 }
 
 /// The code as an app shows it: six digits with leading zeros.
@@ -120,6 +139,17 @@ mod tests {
                 "T = {time}"
             );
         }
+    }
+
+    #[test]
+    fn finds_the_first_matching_step_only() {
+        let crypto = FakeTokens::default();
+        let secret = b"12345678901234567890";
+        let wanted = code(&crypto, secret, 41);
+        assert_eq!(find(&crypto, secret, 39..=43, wanted), Some(41));
+        assert_eq!(find(&crypto, secret, 42..=43, wanted), None);
+        assert_eq!(find(&crypto, secret, 39..=43, (wanted + 1) % MODULUS), None);
+        assert_eq!(find(&crypto, secret, std::iter::empty(), wanted), None);
     }
 
     #[test]

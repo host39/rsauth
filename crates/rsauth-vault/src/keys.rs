@@ -18,6 +18,14 @@ use crate::prf::Target;
 use crate::recovery::RecoveryKey;
 use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, check_rp_id, label};
 
+/// The scheme of the header this library makes and reads (ADR-007, ADR-018): the key id, the
+/// verifier from `rsauth/vault/proof/v1`, and the seal from `rsauth/vault/seal/v1`. A header of
+/// another scheme is refused ([`VaultError::UnknownVaultScheme`]).
+pub const VAULT_SCHEME: &str = "rsauth/v1";
+/// The algorithm id of record encryption: the first byte of every sealed record, XChaCha20-
+/// Poly1305 with a random 24-byte nonce under the data key ([`Keys::encrypt`]). Other ids are
+/// refused ([`VaultError::UnknownAlgorithm`]).
+pub const RECORD_ALGORITHM: u8 = 1;
 const SEAL: &str = "rsauth/vault/seal/v1";
 const PROOF: &str = "rsauth/vault/proof/v1";
 /// The most slots one vault holds (the server's limit).
@@ -27,6 +35,8 @@ pub const MAX_SLOTS: usize = 24;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Header {
+    /// `rsauth/v1` ([`VAULT_SCHEME`]).
+    pub scheme: String,
     pub kid: String,
     pub epoch: i64,
     pub verifier: String,
@@ -47,6 +57,7 @@ impl Header {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewVault {
+    pub scheme: String,
     pub kid: String,
     pub verifier: String,
     pub seal: String,
@@ -69,6 +80,7 @@ impl NewVault {
     /// The header the server stores for this request (at `epoch`).
     pub fn header(&self) -> Header {
         Header {
+            scheme: self.scheme.clone(),
             kid: self.kid.clone(),
             epoch: self.epoch,
             verifier: self.verifier.clone(),
@@ -96,6 +108,7 @@ pub struct Change {
 pub struct Rotation {
     pub epoch: i64,
     pub proof: String,
+    pub scheme: String,
     pub kid: String,
     pub verifier: String,
     pub seal: String,
@@ -343,6 +356,7 @@ impl Keys {
     /// key over exactly these slots at this epoch. Anything else is [`VaultError::Seal`]. Clients
     /// should also refuse an epoch lower than one they saw.
     pub fn check(&self, header: &Header) -> Result<(), VaultError> {
+        known(header)?;
         let kid = Kid::parse(&header.kid).map_err(|_| VaultError::Seal)?;
         if kid != self.kid || header.verifier != self.verifier() {
             return Err(VaultError::Seal);
@@ -398,6 +412,7 @@ impl Keys {
         let verifier = self.verifier();
         let seal = self.seal(epoch, &verifier, &slots)?;
         Ok(NewVault {
+            scheme: VAULT_SCHEME.to_owned(),
             kid: self.kid.to_string(),
             verifier,
             seal,
@@ -447,6 +462,7 @@ impl Keys {
         Ok(Rotation {
             epoch: header.epoch,
             proof: old.proof(),
+            scheme: VAULT_SCHEME.to_owned(),
             kid: self.kid.to_string(),
             verifier,
             seal,
@@ -459,14 +475,22 @@ impl Keys {
     /// never opens under another label or other fields. Put everything that names the data in
     /// `fields` (at least the record's kind and id): a server can otherwise swap two
     /// ciphertexts under the same label. [`Keys::seal_record`] does that for records.
+    ///
+    /// The result is one value to store: the algorithm id ([`RECORD_ALGORITHM`], one byte), the
+    /// 24-byte nonce, and the ciphertext with its tag.
     pub fn encrypt(
         &self,
         source: &mut dyn Random,
         label: &str,
         fields: &[&[u8]],
         message: &[u8],
-    ) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
-        self.key.seal(source, message, &frame(label, fields))
+    ) -> Result<Vec<u8>, VaultError> {
+        let (nonce, ciphertext) = self.key.seal(source, message, &frame(label, fields))?;
+        let mut sealed = Vec::with_capacity(1 + NONCE_BYTES + ciphertext.len());
+        sealed.push(RECORD_ALGORITHM);
+        sealed.extend_from_slice(&nonce);
+        sealed.extend_from_slice(&ciphertext);
+        Ok(sealed)
     }
 
     /// [`Keys::encrypt`] bound to the key id, `kind`, and `id`, so a record never opens as
@@ -478,7 +502,7 @@ impl Keys {
         kind: &str,
         id: &str,
         message: &[u8],
-    ) -> Result<([u8; NONCE_BYTES], Vec<u8>), VaultError> {
+    ) -> Result<Vec<u8>, VaultError> {
         let kid = self.kid.to_string();
         self.encrypt(
             source,
@@ -489,33 +513,48 @@ impl Keys {
     }
 
     /// Opens what [`Keys::seal_record`] made with the same label, kind, and id; anything else
-    /// is `Damaged`.
+    /// is `Damaged`, and another algorithm id `UnknownAlgorithm`.
     pub fn open_record(
         &self,
         label: &str,
         kind: &str,
         id: &str,
-        nonce: &[u8; NONCE_BYTES],
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let kid = self.kid.to_string();
         self.decrypt(
             label,
             &[kid.as_bytes(), kind.as_bytes(), id.as_bytes()],
-            nonce,
             sealed,
         )
     }
 
-    /// Decrypts what [`Keys::encrypt`] made with the same label and fields.
+    /// Decrypts what [`Keys::encrypt`] made with the same label and fields. Refuses an
+    /// algorithm id other than [`RECORD_ALGORITHM`] ([`VaultError::UnknownAlgorithm`]); a value
+    /// too short to hold a nonce and a tag, or one that does not authenticate, is `Damaged`.
     pub fn decrypt(
         &self,
         label: &str,
         fields: &[&[u8]],
-        nonce: &[u8; NONCE_BYTES],
         sealed: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        self.key.open(nonce, sealed, &frame(label, fields))
+        let (&algorithm, rest) = sealed.split_first().ok_or(VaultError::Damaged)?;
+        if algorithm != RECORD_ALGORITHM {
+            return Err(VaultError::UnknownAlgorithm(algorithm));
+        }
+        let (nonce, ciphertext) = rest
+            .split_first_chunk::<NONCE_BYTES>()
+            .ok_or(VaultError::Damaged)?;
+        self.key.open(nonce, ciphertext, &frame(label, fields))
+    }
+}
+
+/// Refuses a header of a scheme this library does not know.
+fn known(header: &Header) -> Result<(), VaultError> {
+    if header.scheme == VAULT_SCHEME {
+        Ok(())
+    } else {
+        Err(VaultError::UnknownVaultScheme(header.scheme.clone()))
     }
 }
 
@@ -682,6 +721,7 @@ impl Changes<'_> {
         let epoch = next(self.header.epoch)?;
         let seal = self.keys.seal(epoch, &self.header.verifier, &slots)?;
         let header = Header {
+            scheme: self.header.scheme.clone(),
             kid: self.header.kid.clone(),
             epoch,
             verifier: self.header.verifier.clone(),
@@ -709,6 +749,7 @@ pub fn unlock(
     secret: &Secret<'_>,
     seen: Option<i64>,
 ) -> Result<Keys, VaultError> {
+    known(header)?;
     let kid = Kid::parse(&header.kid)?;
     let slot = header
         .slots

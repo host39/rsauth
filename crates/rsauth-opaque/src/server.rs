@@ -25,10 +25,15 @@ impl Server {
 }
 
 /// A new random server setup (the OPRF seed, the server's key pair, and the key pair of fake
-/// records), base64url without padding: the value of `AUTH_OPAQUE_SETUP`. Every record depends
-/// on it, so keep it as long as the records and as secret as a signing key.
+/// records) for `AUTH_OPAQUE_SETUP`: the suite's name, a colon, and the setup as base64url
+/// without padding (`opaque-v1:...`). The server refuses at startup a setup of another suite.
+/// Every record depends on it, so keep it as long as the records and as secret as a signing
+/// key.
 pub fn generate_setup() -> String {
-    base64::encode(&ServerSetup::<Suite>::new(&mut OsRng).serialize())
+    format!(
+        "{SUITE}:{}",
+        base64::encode(&ServerSetup::<Suite>::new(&mut OsRng).serialize())
+    )
 }
 
 fn setup(bytes: &[u8]) -> AuthResult<ServerSetup<Suite>> {

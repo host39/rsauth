@@ -90,6 +90,7 @@ fn to_slot(slot: &KeySlot) -> Result<VaultSlotResponse, AuthError> {
 fn to_vault(vault: &Vault) -> Result<DetailsResponse<VaultResponse>, AuthError> {
     Ok(DetailsResponse {
         data: VaultResponse {
+            scheme: vault.scheme.as_str().to_owned(),
             kid: vault.kid.as_str().to_owned(),
             epoch: vault.epoch,
             verifier: vault.verifier.as_str().to_owned(),
@@ -167,6 +168,7 @@ pub(crate) async fn create(
     JsonBody(body): JsonBody<CreateVaultRequest>,
 ) -> Result<(StatusCode, Json<DetailsResponse<VaultResponse>>), HttpError> {
     let mut input = NewVault::new(
+        body.scheme,
         body.kid,
         body.verifier,
         body.seal,
@@ -233,6 +235,7 @@ pub(crate) async fn rotate(
     JsonBody(body): JsonBody<RotateVaultRequest>,
 ) -> Result<Json<DetailsResponse<VaultResponse>>, HttpError> {
     let vault = NewVault::new(
+        body.scheme,
         body.kid,
         body.verifier,
         body.seal,

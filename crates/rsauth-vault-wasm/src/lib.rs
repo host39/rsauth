@@ -31,6 +31,8 @@ fn thrown(error: VaultError) -> JsValue {
         VaultError::Seal => "Seal",
         VaultError::Rollback => "Rollback",
         VaultError::UnknownScheme(_) => "UnknownScheme",
+        VaultError::UnknownVaultScheme(_) => "UnknownVaultScheme",
+        VaultError::UnknownAlgorithm(_) => "UnknownAlgorithm",
         VaultError::MissingSlot => "MissingSlot",
         VaultError::Damaged => "Damaged",
         VaultError::NoPrf => "NoPrf",
@@ -489,47 +491,35 @@ pub fn disable(keys_text: &str, header: JsValue, seen: Option<f64>) -> Result<Js
     write(&keys(keys_text)?.disable(&header, seen).map_err(thrown)?)
 }
 
-#[derive(Serialize)]
-struct Sealed {
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
-}
-
 fn field_bytes(fields: &[String]) -> Vec<&[u8]> {
     fields.iter().map(String::as_bytes).collect()
 }
 
-/// Encrypts `message` under the data key, bound to `label` and `fields`.
+/// Encrypts `message` under the data key, bound to `label` and `fields`: the algorithm id
+/// (one byte), the nonce, and the ciphertext, as one value to store.
 #[wasm_bindgen]
 pub fn encrypt(
     keys_text: &str,
     label: &str,
     fields: Vec<String>,
     message: &[u8],
-) -> Result<JsValue, JsValue> {
-    let (nonce, ciphertext) = keys(keys_text)?
+) -> Result<Vec<u8>, JsValue> {
+    keys(keys_text)?
         .encrypt(&mut system, label, &field_bytes(&fields), message)
-        .map_err(thrown)?;
-    write(&Sealed {
-        nonce: nonce.to_vec(),
-        ciphertext,
-    })
+        .map_err(thrown)
 }
 
-/// Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`.
+/// Decrypts what `encrypt` made with the same label and fields. Throws `Damaged`, or
+/// `UnknownAlgorithm` for another algorithm id.
 #[wasm_bindgen]
 pub fn decrypt(
     keys_text: &str,
     label: &str,
     fields: Vec<String>,
-    nonce: &[u8],
-    ciphertext: &[u8],
+    sealed: &[u8],
 ) -> Result<Vec<u8>, JsValue> {
-    let nonce: [u8; 24] = nonce
-        .try_into()
-        .map_err(|_| invalid("nonce must be 24 bytes"))?;
     let plain = keys(keys_text)?
-        .decrypt(label, &field_bytes(&fields), &nonce, ciphertext)
+        .decrypt(label, &field_bytes(&fields), sealed)
         .map_err(thrown)?;
     Ok(plain.to_vec())
 }

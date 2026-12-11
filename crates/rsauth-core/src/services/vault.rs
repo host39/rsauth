@@ -26,7 +26,7 @@ use crate::services::opaque::Setups;
 use crate::services::stepup::StepUp;
 use crate::values::{
     AuthMethod, CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Salt,
-    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap,
+    Scheme, Seal, SlotId, SlotKind, UserId, VaultScheme, Verifier, Wrap, same,
 };
 
 /// Argon2id parameters of a passphrase slot, as the client sends them.
@@ -279,10 +279,12 @@ enum Record {
     Bound([u8; 32]),
 }
 
-/// A new vault: key id, verifier, the seal for its start epoch, and at least one slot.
+/// A new vault: scheme, key id, verifier, the seal for its start epoch, and at least one slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct NewVault {
+    /// The header's scheme (`rsauth/v1`, [`VaultScheme`]); unknown schemes are refused.
+    pub scheme: String,
     pub kid: String,
     pub verifier: String,
     pub seal: String,
@@ -294,12 +296,14 @@ pub struct NewVault {
 
 impl NewVault {
     pub fn new(
+        scheme: impl Into<String>,
         kid: impl Into<String>,
         verifier: impl Into<String>,
         seal: impl Into<String>,
         slots: Vec<SlotInput>,
     ) -> Self {
         Self {
+            scheme: scheme.into(),
             kid: kid.into(),
             verifier: verifier.into(),
             seal: seal.into(),
@@ -717,18 +721,6 @@ fn next(epoch: i64) -> AuthResult<i64> {
         .ok_or_else(|| AuthError::internal("rsauth.vault.epoch-overflow", "epoch overflow"))
 }
 
-/// Constant-time equality of two byte strings of public length.
-fn same(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let difference = left
-        .iter()
-        .zip(right)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-    std::hint::black_box(difference) == 0
-}
-
 /// A new vault from client input; `prefix` goes before every field name (`vault.`). Password
 /// slots are bound to `record`.
 fn build(
@@ -738,6 +730,7 @@ fn build(
     at: DateTime<Utc>,
     record: &Record,
 ) -> AuthResult<Vault> {
+    let scheme = VaultScheme::parse(&input.scheme, &format!("{prefix}scheme"))?;
     let kid = Kid::parse(&input.kid, &format!("{prefix}kid"))?;
     let verifier = Verifier::parse(&input.verifier, &format!("{prefix}verifier"))?;
     let seal = Seal::parse(&input.seal, &format!("{prefix}seal"))?;
@@ -754,7 +747,7 @@ fn build(
         .map(|(index, slot)| slot.parse(&format!("{prefix}slots[{index}]"), at, record))
         .collect::<AuthResult<Vec<_>>>()?;
     check(&slots, &format!("{prefix}slots"))?;
-    Ok(Vault::new(user, kid, verifier, seal, slots, at))
+    Ok(Vault::new(user, scheme, kid, verifier, seal, slots, at))
 }
 
 /// The slots after `change`: removals, then replacements (same id and kind; timestamps and

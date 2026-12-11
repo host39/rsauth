@@ -8,6 +8,7 @@ use crate::config::AuthConfig;
 use crate::services::AuthService;
 use crate::services::fixture::Harness;
 use crate::testing::Fakes;
+use crate::values::VaultScheme;
 use crate::values::base64::encode;
 
 const PASSPHRASE_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
@@ -84,6 +85,7 @@ fn slot_id(index: usize) -> String {
 
 fn new_vault() -> NewVault {
     NewVault::new(
+        "rsauth/v1",
         kid(1),
         verifier(1),
         seal(1),
@@ -318,7 +320,7 @@ async fn slot_sets_are_checked_on_create() {
         ),
     ];
     for (slots, expected) in cases {
-        let input = NewVault::new(kid(1), verifier(1), seal(1), slots);
+        let input = NewVault::new("rsauth/v1", kid(1), verifier(1), seal(1), slots);
         let error = setup
             .vault
             .create(&setup.caller, input)
@@ -331,6 +333,7 @@ async fn slot_sets_are_checked_on_create() {
         .create(
             &setup.caller,
             NewVault::new(
+                "rsauth/v1",
                 "short",
                 verifier(1),
                 seal(1),
@@ -357,6 +360,7 @@ async fn security_key_slots_store_their_relying_party() {
     let setup = setup().await;
     let other = "0195a2b4-7c1d-7e3f-8a9b-000000000004";
     let input = NewVault::new(
+        "rsauth/v1",
         kid(1),
         verifier(1),
         seal(1),
@@ -384,6 +388,7 @@ async fn security_key_slots_store_their_relying_party() {
         .create(
             &fresh.caller,
             NewVault::new(
+                "rsauth/v1",
                 kid(1),
                 verifier(1),
                 seal(1),
@@ -417,7 +422,7 @@ async fn new_passphrase_slots_meet_the_argon2_floor() {
             .vault
             .create(
                 &setup.caller,
-                NewVault::new(kid(1), verifier(1), seal(1), vec![slot]),
+                NewVault::new("rsauth/v1", kid(1), verifier(1), seal(1), vec![slot]),
             )
             .await;
         match result {
@@ -449,7 +454,7 @@ async fn a_full_vault_is_accepted() {
         .vault
         .create(
             &setup.caller,
-            NewVault::new(kid(1), verifier(1), seal(1), slots),
+            NewVault::new("rsauth/v1", kid(1), verifier(1), seal(1), slots),
         )
         .await
         .expect("21 slots");
@@ -618,13 +623,55 @@ async fn the_last_slot_stays() {
     assert_eq!(vault.slots.len(), 1);
 }
 
+/// The header's scheme is checked on creation and rotation (ADR-018): only `rsauth/v1`.
+#[tokio::test]
+async fn unknown_vault_schemes_are_refused() {
+    let setup = setup().await;
+    let mut input = new_vault();
+    input.scheme = "rsauth/v2".to_owned();
+    let error = setup
+        .vault
+        .create(&setup.caller, input)
+        .await
+        .expect_err("unknown scheme");
+    assert_eq!(field(&error), "scheme");
+    let setup = created().await;
+    assert_eq!(
+        setup.vault.get(&setup.caller).await.expect("read").scheme,
+        VaultScheme::RsAuthV1
+    );
+    let rotation = Rotation::new(
+        1,
+        proof(1),
+        NewVault::new(
+            "",
+            kid(2),
+            verifier(2),
+            seal(2),
+            vec![recovery(KEY_SLOT, 4)],
+        ),
+    );
+    let error = setup
+        .vault
+        .rotate(&setup.caller, rotation)
+        .await
+        .expect_err("no scheme");
+    assert_eq!(field(&error), "vault.scheme");
+}
+
 #[tokio::test]
 async fn rotation_replaces_the_key() {
     let setup = created().await;
     let same = Rotation::new(
         1,
         proof(1),
-        NewVault::new(kid(1), verifier(2), seal(2), vec![recovery(KEY_SLOT, 4)]),
+        NewVault::new(
+            "rsauth/v1",
+            kid(1),
+            verifier(2),
+            seal(2),
+            vec![recovery(KEY_SLOT, 4)],
+        ),
     );
     let error = setup
         .vault
@@ -635,7 +682,13 @@ async fn rotation_replaces_the_key() {
     let rotation = Rotation::new(
         1,
         proof(1),
-        NewVault::new(kid(2), verifier(2), seal(2), vec![recovery(KEY_SLOT, 4)]),
+        NewVault::new(
+            "rsauth/v1",
+            kid(2),
+            verifier(2),
+            seal(2),
+            vec![recovery(KEY_SLOT, 4)],
+        ),
     );
     let vault = setup
         .vault
@@ -835,24 +888,18 @@ async fn untrimmed_labels_are_refused() {
         .vault
         .create(
             &setup.caller,
-            NewVault::new(kid(1), verifier(1), seal(1), vec![slot]),
+            NewVault::new("rsauth/v1", kid(1), verifier(1), seal(1), vec![slot]),
         )
         .await
         .expect_err("untrimmed");
     assert_eq!(field(&error), "slots[0].label");
 }
 
-#[test]
-fn equality_is_constant_time_and_exact() {
-    assert!(same(&[1, 2, 3], &[1, 2, 3]));
-    assert!(!same(&[1, 2, 3], &[1, 2, 4]));
-    assert!(!same(&[1, 2], &[1, 2, 3]));
-}
-
 /// A vault of the caller with a recovery key slot and a password slot.
 async fn with_password() -> Setup {
     let setup = setup().await;
     let input = NewVault::new(
+        "rsauth/v1",
         kid(1),
         verifier(1),
         seal(1),
@@ -994,7 +1041,7 @@ async fn a_rekey_makes_the_slot_stale_until_it_is_rewrapped() {
 
     let setup = with_password().await;
     // The record was made under a setup that is now the previous one.
-    let previous = encode(&[6; 128]);
+    let previous = crate::testing::Fakes::setup(6);
     let store = setup.harness.fakes.store.clone();
     let (_, record) = OpaqueRepository::find(store.as_ref(), &setup.caller.username)
         .await
@@ -1071,6 +1118,7 @@ async fn a_password_reset_makes_the_slot_stale() {
         .expect("signed in");
     let principal = setup.harness.principal(&signed).await;
     let input = NewVault::new(
+        "rsauth/v1",
         kid(1),
         verifier(1),
         seal(1),
@@ -1177,7 +1225,7 @@ async fn password_slots_keep_their_rules() {
             .vault
             .create(
                 &setup.caller,
-                NewVault::new(kid(1), verifier(1), seal(1), slots),
+                NewVault::new("rsauth/v1", kid(1), verifier(1), seal(1), slots),
             )
             .await
             .expect_err(case);
@@ -1227,6 +1275,7 @@ async fn rotation_binds_the_new_password_wrap() {
         1,
         proof(1),
         NewVault::new(
+            "rsauth/v1",
             kid(2),
             verifier(2),
             seal(2),

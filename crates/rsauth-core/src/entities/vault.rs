@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 
 use crate::values::{
     CredentialId, KdfParams, Kid, Label, PrfSalt, RpId, Salt, Scheme, Seal, SlotId, SlotKind,
-    UserId, Verifier, Wrap,
+    UserId, VaultScheme, Verifier, Wrap,
 };
 
 /// The most slots one vault holds.
@@ -125,11 +125,14 @@ impl KeySlot {
     }
 }
 
-/// An account's vault: the header (key id, epoch, verifier, seal) and its slots, sorted by id.
+/// An account's vault: the header (scheme, key id, epoch, verifier, seal) and its slots, sorted
+/// by id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Vault {
     pub user_id: UserId,
+    /// How the client derives the key id, verifier, and seal (ADR-018).
+    pub scheme: VaultScheme,
     pub kid: Kid,
     /// Starts at 1 and grows by one with every change of the header or the slots.
     pub epoch: i64,
@@ -145,6 +148,7 @@ impl Vault {
     /// start epoch.
     pub fn new(
         user_id: UserId,
+        scheme: VaultScheme,
         kid: Kid,
         verifier: Verifier,
         seal: Seal,
@@ -154,6 +158,7 @@ impl Vault {
         slots.sort_by_key(|slot| slot.id);
         Self {
             user_id,
+            scheme,
             kid,
             epoch: 1,
             verifier,

@@ -76,6 +76,9 @@ serde_json = "1.0.145"
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = "0.11.2"
 sqlx = { version = "0.9.1", default-features = false }
+# Constant-time equality of secrets in the core (`rsauth_core::values::same`); already a dependency
+# of the RustCrypto crates.
+subtle = { version = "2.6.1", default-features = false }
 thiserror = "2.0.17"
 tokio = "1.48.0"
 tower = "0.5.2"

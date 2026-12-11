@@ -8,6 +8,7 @@ import {
   AUTH_ERROR_CODES,
   authRoutes,
   changeVaultRequestSchema,
+  createVaultRequestSchema,
   emailStartRequestSchema,
   emailVerifyRequestSchema,
   enrollmentBodySchema,
@@ -42,6 +43,7 @@ import {
   passwordResetRequestSchema,
   recoveryCodesBodySchema,
   retryAfterSecs,
+  rotateVaultRequestSchema,
   SIGN_IN_METHODS,
   SIGNUPS,
   sessionListBodySchema,
@@ -422,6 +424,7 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
   const at = "2026-12-06T00:00:00Z";
   const body = {
     data: {
+      scheme: "rsauth/v1",
       kid: "AAAA",
       epoch: 2,
       verifier: "BBBB",
@@ -435,6 +438,21 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
     },
   };
   assert.equal(vaultBodySchema.parse(body).data.slots[1]?.stale, true);
+  // The header names its scheme, and requests carry only the one the server accepts.
+  const created = {
+    scheme: "rsauth/v1",
+    kid: "AAAA",
+    verifier: "BBBB",
+    seal: "CCCC",
+    slots: [slot],
+  };
+  assert.equal(createVaultRequestSchema.safeParse(created).success, true);
+  for (const scheme of ["rsauth/v2", "", undefined]) {
+    assert.equal(createVaultRequestSchema.safeParse({ ...created, scheme }).success, false, scheme);
+  }
+  const rotation = { ...created, epoch: 2, proof: "DDDD" };
+  assert.equal(rotateVaultRequestSchema.safeParse(rotation).success, true);
+  assert.equal(rotateVaultRequestSchema.safeParse({ ...rotation, scheme: "x" }).success, false);
 });
 
 test("two-factor sign-in answers a challenge and skips unknown factor kinds", () => {

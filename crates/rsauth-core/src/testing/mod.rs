@@ -56,9 +56,19 @@ pub struct Fakes {
 }
 
 impl Fakes {
-    /// A valid `AUTH_OPAQUE_SETUP` for tests with [`FakeOpaque`] (128 bytes, base64url), which
-    /// password sign-in requires. Any value works with the fake; never use it in production.
-    pub const SETUP: &'static str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
+    /// A valid `AUTH_OPAQUE_SETUP` for tests with [`FakeOpaque`] (its suite, then 128 bytes as
+    /// base64url), which password sign-in requires. Never use it in production.
+    pub const SETUP: &'static str = "fake-v1:BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
+
+    /// Another setup for [`FakeOpaque`]: 128 copies of `byte` (the fake's server key is the
+    /// first 32 bytes, so setups of different bytes have different keys).
+    pub fn setup(byte: u8) -> String {
+        format!(
+            "{}:{}",
+            FakeOpaque::SUITE,
+            crate::values::base64::encode(&[byte; 128])
+        )
+    }
 
     pub fn new() -> Self {
         Self::default()

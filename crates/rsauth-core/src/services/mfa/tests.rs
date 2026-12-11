@@ -1093,7 +1093,8 @@ async fn while_off_there_is_no_service_and_no_port_is_touched() {
         .expect("sent");
     // The vault's writes run past the step-up check to their own validation.
     let vault = auth.vault().expect("vault").clone();
-    let input = || crate::services::NewVault::new("kid", "verifier", "seal", Vec::new());
+    let input =
+        || crate::services::NewVault::new("rsauth/v1", "kid", "verifier", "seal", Vec::new());
     let create = vault.create(&jane, input()).await;
     assert!(matches!(create, Err(AuthError::Validation { .. })));
     let change = crate::services::VaultChange::new(1, "proof", "seal");
@@ -1565,7 +1566,7 @@ async fn an_unreadable_secret_is_an_internal_error_that_counts_no_failure() {
     mfa.confirm(&root, &at(0), &client())
         .await
         .expect("confirms");
-    // The previous key was dropped too early: the secret opens with no configured key.
+    // The previous key was dropped too early: the secret names a key that is not configured.
     let dropped = AuthService::new(fakes.ports(), config(MfaConfig::builder(KEY)))
         .await
         .expect("starts");
@@ -1587,7 +1588,7 @@ async fn an_unreadable_secret_is_an_internal_error_that_counts_no_failure() {
             .await
             .expect_err("unreadable");
         match error {
-            AuthError::Internal { key, .. } => assert_eq!(key, "rsauth.mfa.secret-unreadable"),
+            AuthError::Internal { key, .. } => assert_eq!(key, "rsauth.mfa.secret-key-unknown"),
             other => panic!("expected an internal error, got {other:?}"),
         }
     }
@@ -1652,7 +1653,8 @@ async fn every_sensitive_operation_needs_a_recent_step_up() {
             .map(drop),
         "address change",
     );
-    let input = || crate::services::NewVault::new("kid", "verifier", "seal", Vec::new());
+    let input =
+        || crate::services::NewVault::new("rsauth/v1", "kid", "verifier", "seal", Vec::new());
     step_up(
         vault.create(&fresh, input()).await.map(drop),
         "vault create",

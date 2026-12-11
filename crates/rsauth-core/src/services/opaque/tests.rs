@@ -18,12 +18,12 @@ use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, client_a
 use crate::services::{AdminService, AuthService, Invitee, MfaService, UserChanges};
 use crate::testing::{FakeOpaque, Fakes};
 use crate::totp;
-use crate::values::{Assurance, TokenHash, base64};
+use crate::values::{Assurance, TokenHash};
 
 const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 fn setup() -> String {
-    base64::encode(&[5; 128])
+    crate::testing::Fakes::setup(5)
 }
 
 fn config() -> AuthConfigBuilder {

@@ -126,8 +126,8 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `AUTH_METHODS` | `password` | Enabled sign-in methods, comma-separated: `password`, `microsoft`, `oidc` (for example `password,oidc`). A method that is off has no routes and its tokens are refused unread |
-| `AUTH_OPAQUE_SETUP` | required while `password` is enabled | The OPAQUE server setup, base64url (step 16); password sign-in is OPAQUE only |
-| `AUTH_OPAQUE_SETUP_PREVIOUS` | unset | The setup `AUTH_OPAQUE_SETUP` replaced, while records still move off it ([Rotate the Setup](#rotate-the-setup)); refused at startup when unreadable, equal to the current setup, or set while password sign-in is off |
+| `AUTH_OPAQUE_SETUP` | required while `password` is enabled | The OPAQUE server setup, `opaque-v1:` and base64url (step 16); password sign-in is OPAQUE only |
+| `AUTH_OPAQUE_SETUP_PREVIOUS` | unset | The setup `AUTH_OPAQUE_SETUP` replaced, while records still move off it ([Rotate the Setup](#rotate-the-setup)); refused at startup when unreadable, of another suite, equal to the current setup, or set while password sign-in is off |
 | `AUTH_OPAQUE_ENROLL_HOURS` | `72` | How long an enrollment link from an administrator stays valid, 1 to 720 hours (step 16; read only while `password` is enabled) |
 | `AUTH_REGISTRATION` | `off` | Password sign-ups after the first (administrator) account: `off`, `pending` (the account waits for an administrator's approval), or `open` |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
@@ -1153,7 +1153,7 @@ use rsauth::vault::{Header, RecoveryKey, Secret, SlotKind, unlock};
 
 #[derive(serde::Deserialize)]
 struct Envelope {
-    data: Header, // GET /auth/vault answers { "data": { kid, epoch, verifier, seal, slots, ... } }
+    data: Header, // GET /auth/vault answers { "data": { scheme, kid, epoch, verifier, seal, slots, ... } }
 }
 let header = serde_json::from_str::<Envelope>(&response_text)?.data;
 
@@ -1210,13 +1210,13 @@ Then the application re-encrypts its records under `fresh` and drops the old key
 ```rust
 use rsauth::vault::encoding::encode;
 
-let (nonce, sealed) = keys.seal_record(&mut random, "my-app/record/v1", "widgets", &widget_id, widget_json.as_bytes())?;
-// Store encode(&nonce), encode(&sealed), and the key id (keys.kid().to_string()) in the widgets row.
+let sealed = keys.seal_record(&mut random, "my-app/record/v1", "widgets", &widget_id, widget_json.as_bytes())?;
+// Store encode(&sealed) and the key id (keys.kid().to_string()) in the widgets row.
 
-let plain = keys.open_record("my-app/record/v1", "widgets", &widget_id, &nonce, &sealed)?; // VaultError::Damaged if anything differs
+let plain = keys.open_record("my-app/record/v1", "widgets", &widget_id, &sealed)?; // VaultError::Damaged if anything differs
 ```
 
-`Keys::encrypt` and `Keys::decrypt` take the fields themselves; put everything that names the data in them, at least its kind and id.
+The sealed value starts with its algorithm id (one byte, `rsauth::vault::RECORD_ALGORITHM`, XChaCha20-Poly1305), then the 24-byte nonce and the ciphertext: store it whole. Opening refuses another algorithm id (`VaultError::UnknownAlgorithm`), so a later algorithm can run beside this one ([ADR-018](./adr/018-crypto-baseline.md)). `Keys::encrypt` and `Keys::decrypt` take the fields themselves; put everything that names the data in them, at least its kind and id.
 
 On the application's server, ask RsAuth which key is current and refuse everything else while a vault exists:
 
@@ -1497,7 +1497,7 @@ Every failure answers `PASSKEY_REJECTED` (never `MFA_LOCKED`) and counts against
 1. Move the current value to `AUTH_MFA_KEY_PREVIOUS` and set a new `AUTH_MFA_KEY`, on every instance. New secrets and recovery codes use the new key; the previous one still opens secrets and verifies recovery codes.
 2. Each authenticator secret is sealed again under the new key the next time it accepts a code. Keep the previous key until every secret has been: this query counts the authenticators that still need it (replace the time with the moment of the rotation): `SELECT count(*) FROM auth.totp_factors WHERE confirmed_at IS NOT NULL AND last_step < floor(extract(epoch FROM TIMESTAMPTZ '2026-12-01 00:00:00Z') / 30)`. Unconfirmed secrets expire within a day.
 3. Recovery codes are not hashed again on use: codes generated before the rotation (`SELECT count(*) FROM auth.recovery_codes WHERE used_at IS NULL AND created_at < '2026-12-01 00:00:00Z'`) stop working once the previous key is gone. Ask those people to generate new ones first.
-4. Then remove `AUTH_MFA_KEY_PREVIOUS`. If it was removed too early, the affected people's codes answer `500` and the server logs `rsauth.mfa.secret-unreadable` with their `user_id`; such a request does not count as a wrong code. Put the previous key back and they sign in again at once.
+4. Then remove `AUTH_MFA_KEY_PREVIOUS`. If it was removed too early, the affected people's codes answer `500` and the server logs `rsauth.mfa.secret-key-unknown` with their `user_id` (each stored secret names the key that sealed it); such a request does not count as a wrong code. Put the previous key back and they sign in again at once.
 
 ### Web Clients
 
@@ -1516,12 +1516,12 @@ Password sign-in is OPAQUE only (RFC 9807, [ADR-011](./adr/011-opaque-password-a
 The facade's `opaque` feature is on by default. Password sign-in (the default `AUTH_METHODS`) needs one more variable:
 
 ```sh
-AUTH_OPAQUE_SETUP=...         # cargo run -p rsauth --example opaque-setup
+AUTH_OPAQUE_SETUP=opaque-v1:...  # cargo run -p rsauth --example opaque-setup
 ```
 
 Without it, a server with password sign-in on does not start (`build()` fails with `rsauth.opaque.setup-missing`). Administrators invite and enroll instead of choosing passwords (see below); unlock clears a lockout.
 
-`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it outright makes every OPAQUE password fail; to replace it, see [Rotate the Setup](#rotate-the-setup). The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
+`AUTH_OPAQUE_SETUP` holds the OPRF seed, the server's private key, and the public key of fake records (128 bytes, base64url), after the name of the suite it is for and a colon: `opaque-v1:...`. A value without the suite is refused, and one of another suite stops the server at startup (`rsauth.opaque.suite-mismatch`), so a later suite never reads this one's setup. Generate it once with the example above or `rsauth::opaque::generate_setup()` (both write the prefix), or with `npx @serenity-kit/opaque create-server-setup` and `opaque-v1:` in front, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it outright makes every OPAQUE password fail; to replace it, see [Rotate the Setup](#rotate-the-setup). The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
 
 ### Browsers
 
@@ -1631,7 +1631,7 @@ The core has no rate limit on `register_start` and `enroll_start` (they prove no
 One previous setup can stay readable while records move to a new one ([ADR-017](./adr/017-opaque-setup-rotation.md)). Each record keeps the public key of the setup it was made under: a record under the current setup gets the current setup's answer, one under `AUTH_OPAQUE_SETUP_PREVIOUS` gets the previous setup's answer, and an unknown username or a record under any other setup gets the fake record of the current setup. The answers look alike either way.
 
 1. Generate a new setup (`cargo run -p rsauth --example opaque-setup`).
-2. On every instance at once, move the current value of `AUTH_OPAQUE_SETUP` to `AUTH_OPAQUE_SETUP_PREVIOUS` and set the new one as `AUTH_OPAQUE_SETUP`. The server refuses to start while the previous setup is unreadable, equals the current one, or is set while password sign-in is off.
+2. On every instance at once, move the current value of `AUTH_OPAQUE_SETUP` to `AUTH_OPAQUE_SETUP_PREVIOUS` and set the new one as `AUTH_OPAQUE_SETUP`. The server refuses to start while the previous setup is unreadable, names another suite, equals the current one, or is set while password sign-in is off.
 3. Watch `GET authRoutes.opaqueRecords` (`auth.admin().opaque_records(&actor)`, administrators, a recent step-up while `AUTH_MFA` is on): `{ current, previous }` counts the records under each setup (`previous` is absent without a previous setup). `previous` falls as people sign in.
 4. Remove `AUTH_OPAQUE_SETUP_PREVIOUS` once `previous` reaches `0`, or when the remaining accounts may recover their passwords. Their records then get the fake answer (logged as `rsauth.opaque.setup-changed`) and need a recovery by email or an administrator's enrollment.
 

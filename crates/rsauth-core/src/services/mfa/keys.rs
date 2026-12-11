@@ -18,7 +18,7 @@ use crate::entities::{
 use crate::error::{AuthError, AuthResult};
 use crate::services::inputs::{MfaProof, SignedIn};
 use crate::services::mfa::{Binding, Check, Keys, MfaService, reject};
-use crate::values::{AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId};
+use crate::values::{AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId, same};
 
 /// How long a ceremony stays open; also the `timeout` the browser gets.
 const CEREMONY: TimeDelta = TimeDelta::minutes(5);
@@ -592,7 +592,7 @@ impl MfaService {
 /// too, a sign of a cloned authenticator; a key that never counts stays at 0 and passes).
 fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified, sign_in: bool) -> bool {
     let handle_ok = match &assertion.user_handle {
-        Some(handle) => *handle == key.user_handle,
+        Some(handle) => same(handle, &key.user_handle),
         None => !sign_in,
     };
     if !handle_ok || verified.backup_eligible != key.backup_eligible {

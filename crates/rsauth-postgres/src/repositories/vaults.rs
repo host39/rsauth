@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
     AuthError, AuthResult, CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, RpId, Salt,
-    Scheme, Seal, SlotId, SlotKind, UserId, Vault, VaultRepository, VaultStatus, Verifier, Wrap,
+    Scheme, Seal, SlotId, SlotKind, UserId, Vault, VaultRepository, VaultScheme, VaultStatus,
+    Verifier, Wrap,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -31,6 +32,7 @@ impl SqlxVaultRepository {
 #[derive(sqlx::FromRow)]
 struct VaultRow {
     user_id: Uuid,
+    scheme: String,
     kid: String,
     epoch: i64,
     verifier: String,
@@ -121,6 +123,7 @@ fn vault(row: VaultRow, slots: Vec<SlotRow>) -> AuthResult<Vault> {
         .collect::<AuthResult<Vec<_>>>()?;
     Ok(Vault::new(
         UserId::from(row.user_id),
+        VaultScheme::parse(&row.scheme, "scheme").map_err(decode)?,
         Kid::parse(&row.kid, "kid").map_err(decode)?,
         Verifier::parse(&row.verifier, "verifier").map_err(decode)?,
         Seal::parse(&row.seal, "seal").map_err(decode)?,
@@ -182,7 +185,7 @@ impl VaultRepository for SqlxVaultRepository {
             .await
             .map_err(internal(key))?;
         let row: Option<VaultRow> = sqlx::query_as(
-            "SELECT user_id, kid, epoch, verifier, seal, created_at, updated_at \
+            "SELECT user_id, scheme, kid, epoch, verifier, seal, created_at, updated_at \
              FROM auth.vaults WHERE user_id = $1",
         )
         .bind(user.as_uuid())
@@ -225,8 +228,9 @@ impl VaultRepository for SqlxVaultRepository {
         let key = "rsauth.vaults.insert.failed";
         let mut tx = self.pool.begin().await.map_err(internal(key))?;
         let inserted = sqlx::query(
-            "INSERT INTO auth.vaults (created_at, updated_at, epoch, user_id, kid, verifier, seal) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (user_id) DO NOTHING",
+            "INSERT INTO auth.vaults \
+             (created_at, updated_at, epoch, user_id, kid, verifier, seal, scheme) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id) DO NOTHING",
         )
         .bind(vault.created_at)
         .bind(vault.updated_at)
@@ -235,6 +239,7 @@ impl VaultRepository for SqlxVaultRepository {
         .bind(vault.kid.as_str())
         .bind(vault.verifier.as_str())
         .bind(vault.seal.as_str())
+        .bind(vault.scheme.as_str())
         .execute(&mut *tx)
         .await
         .map_err(internal(key))?
@@ -254,7 +259,7 @@ impl VaultRepository for SqlxVaultRepository {
         // and the later one sees the moved epoch.
         let updated = sqlx::query(
             "UPDATE auth.vaults SET kid = $3, epoch = $4, verifier = $5, seal = $6, \
-             updated_at = $7 WHERE user_id = $1 AND epoch = $2 AND created_at = $8",
+             updated_at = $7, scheme = $9 WHERE user_id = $1 AND epoch = $2 AND created_at = $8",
         )
         .bind(vault.user_id.as_uuid())
         .bind(epoch)
@@ -264,6 +269,7 @@ impl VaultRepository for SqlxVaultRepository {
         .bind(vault.seal.as_str())
         .bind(vault.updated_at)
         .bind(vault.created_at)
+        .bind(vault.scheme.as_str())
         .execute(&mut *tx)
         .await
         .map_err(internal(key))?

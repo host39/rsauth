@@ -5,6 +5,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::encoding::{decode_exact, encode};
@@ -16,9 +17,17 @@ pub const NONCE_BYTES: usize = 24;
 pub const TAG_BYTES: usize = 16;
 pub const KID_BYTES: usize = 16;
 
-/// A 256-bit key, wiped from memory when dropped.
-#[derive(Clone, Eq, PartialEq, Zeroize, ZeroizeOnDrop)]
+/// A 256-bit key, wiped from memory when dropped. Equality runs in constant time.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DataKey([u8; KEY_BYTES]);
+
+impl PartialEq for DataKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for DataKey {}
 
 impl DataKey {
     pub fn new(bytes: [u8; KEY_BYTES]) -> Self {
