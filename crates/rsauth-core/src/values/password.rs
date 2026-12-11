@@ -19,6 +19,13 @@ impl Password {
 
     /// A new password that must meet the policy.
     pub fn new(value: String) -> AuthResult<Self> {
+        Self::check(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Applies the policy without copying the password, so a caller that holds it in zeroized
+    /// memory keeps it there.
+    pub fn check(value: &str) -> AuthResult<()> {
         if value.len() < Self::MIN_BYTES {
             return Err(AuthError::validation(
                 "password",
@@ -31,7 +38,7 @@ impl Password {
                 "Password must be at most 256 bytes long.",
             ));
         }
-        Ok(Self(value))
+        Ok(())
     }
 
     /// The plaintext, for the OPAQUE client only.

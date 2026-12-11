@@ -52,7 +52,7 @@ impl Registration {
     /// Starts a registration of `password`, which must meet the password policy; returns the
     /// client state and the registration request.
     pub fn start(password: &str) -> Result<(Self, Vec<u8>), ClientError> {
-        Password::new(password.to_owned()).map_err(ClientError::Password)?;
+        Password::check(password).map_err(ClientError::Password)?;
         let result = ClientRegistration::<Suite>::start(&mut OsRng, password.as_bytes())
             .map_err(|_| ClientError::Failed)?;
         let request = result.message.serialize().to_vec();
