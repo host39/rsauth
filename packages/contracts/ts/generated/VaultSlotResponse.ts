@@ -7,9 +7,20 @@ import type { VaultSlotKind } from "./VaultSlotKind";
  */
 export type VaultSlotResponse = { id: string, kind: VaultSlotKind, scheme: string, label: string, wrap: string, kdf?: VaultKdf, prfSalt?: string, credentialId?: string, 
 /**
- * The relying party id of a security key slot's credential, when the client sent one.
+ * The relying party id of a security key slot's credential.
  */
 rpId?: string, 
+/**
+ * The HKDF salt of a password slot.
+ */
+salt?: string, 
+/**
+ * A password slot that no longer opens with the account's password: the password changed or
+ * was reset since the slot was wrapped, the account has none, or password sign-in is off
+ * (ADR-016). Unlock with another slot and replace it. Always `false` for other kinds. Worked
+ * out by the server and not sealed: a hint, while the wrap failing to open is the proof.
+ */
+stale: boolean, 
 /**
  * When a client last reported unlocking with this slot.
  */

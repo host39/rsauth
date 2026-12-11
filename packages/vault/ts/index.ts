@@ -1,7 +1,8 @@
 // Typed entry point to the RsAuth key vault's client side (ADR-007), compiled to WebAssembly from
 // `crates/rsauth-vault`. Call `loadVault()` once before any other function; every function after
 // that is synchronous. Deriving a key from a passphrase (Argon2id, about a second) blocks the
-// thread, so call `passphraseSlot` and `open` with a passphrase off the input handler.
+// thread, so call `passphraseSlot` and `open` with a passphrase off the input handler. Password
+// slots (ADR-016) take the OPAQUE export key of the sign-in instead: no stretching here.
 //
 // Keys travel as `Keys` text (`kid.key`, base64url): keep it in the platform's secret store and
 // never log it. Failures throw an `Error` whose `name` is a `VaultErrorName`.
@@ -26,9 +27,10 @@ export type VaultErrorName =
   | "UnknownScheme"
   | "MissingSlot"
   | "Damaged"
-  | "NoPrf";
+  | "NoPrf"
+  | "StalePassword";
 
-export type SlotKind = "passphrase" | "recovery_key" | "security_key";
+export type SlotKind = "passphrase" | "recovery_key" | "security_key" | "password";
 
 export type KdfParams = { alg: string; m: number; t: number; p: number; salt: string };
 
@@ -44,6 +46,14 @@ export type Slot = {
   credentialId?: string;
   /** Security key slots: the relying party id of the credential (ADR-012). Sealed. */
   rpId?: string;
+  /** Password slots: the HKDF salt of the key derived from the export key (ADR-016). Sealed. */
+  salt?: string;
+  /**
+   * Server answers only: a password slot that no longer opens with the account's password (it was
+   * changed or reset since the wrap). Not sealed and never sent back; `open` throwing
+   * `StalePassword` is what counts. Unlock with another slot, then replace it.
+   */
+  stale?: boolean;
 };
 
 /** `GET /auth/vault` (`data`). */
@@ -92,7 +102,9 @@ export type Disable = { epoch: number; proof: string };
 export type Secret =
   | { kind: "passphrase"; passphrase: string }
   | { kind: "recovery_key"; recovery: string }
-  | { kind: "security_key"; output: Uint8Array };
+  | { kind: "security_key"; output: Uint8Array }
+  /** The 64-byte OPAQUE export key of the sign-in, registration, change, or enrollment. */
+  | { kind: "password"; exportKey: Uint8Array };
 
 /** What a change does to the slots. */
 export type Edit = { insert?: Slot[]; replace?: Slot[]; remove?: string[] };
@@ -232,6 +244,8 @@ function toSecret(secret: Secret): unknown {
       return { ...secret, passphrase: normal(secret.passphrase) };
     case "security_key":
       return { ...secret, output: Array.from(secret.output) };
+    case "password":
+      return { ...secret, exportKey: Array.from(secret.exportKey) };
     default:
       return secret;
   }
@@ -289,6 +303,23 @@ export function securityKeySlot(
     throw failure("Invalid", "rpId is required: the relying party id of the credential.");
   }
   return wasm.securityKeySlot(keys, id, label, credentialId, prfSalt, output, rpId);
+}
+
+/**
+ * A password slot (ADR-016): the data key wrapped under a key derived from `exportKey`, the 64-byte
+ * OPAQUE export key of the registration, password change, enrollment, or sign-in that just
+ * finished (`exportKey` of `@serenity-kit/opaque`'s `finishRegistration` and `finishLogin`). After a
+ * password change, make it with the old slot's `id` and `label` and send it as a replacement at
+ * once: the old slot opens only with the old password's export key. A vault never holds a
+ * password slot alone.
+ */
+export function passwordSlot(keys: Keys, id: string, label: string, exportKey: Uint8Array): Slot {
+  return wasm.passwordSlot(keys, id, label, exportKey);
+}
+
+/** The vault's password slot, if it has one. */
+export function findPasswordSlot(header: Header): Slot | undefined {
+  return header.slots.find((slot) => slot.kind === "password");
 }
 
 /** Bytes as base64url without padding. */
@@ -512,7 +543,8 @@ export function createVault(keys: Keys, slots: Slot[], epoch: number): NewVault 
 /**
  * The keys from slot `id`, after the header's seal checked and its epoch is not below `seen`,
  * the highest epoch the application stored for the account (`Rollback`). Pass `null` only when
- * the device has never read this account's vault. Store `header.epoch` after.
+ * the device has never read this account's vault. Store `header.epoch` after. A password slot
+ * made with an earlier password throws `StalePassword`.
  */
 export function open(header: Header, id: string, secret: Secret, seen: number | null): Keys {
   return wasm.open(header, id, toSecret(secret), seen ?? undefined);

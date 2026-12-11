@@ -34,6 +34,7 @@ fn thrown(error: VaultError) -> JsValue {
         VaultError::MissingSlot => "MissingSlot",
         VaultError::Damaged => "Damaged",
         VaultError::NoPrf => "NoPrf",
+        VaultError::StalePassword => "StalePassword",
         _ => "Invalid",
     };
     let error = Error::new(&error.to_string());
@@ -133,6 +134,22 @@ pub fn security_key_slot(
     let target = Target::new(credential_id, prf_salt).map_err(thrown)?;
     let slot = keys(keys_text)?
         .security_key(&mut system, id, label, &target, output, rp_id)
+        .map_err(thrown)?;
+    write(&slot)
+}
+
+/// A password slot (ADR-016) wrapped under the key derived from `export_key`, the 64-byte OPAQUE
+/// export key of the registration, password change, enrollment, or sign-in that just finished.
+#[wasm_bindgen(js_name = passwordSlot)]
+pub fn password_slot(
+    keys_text: &str,
+    id: &str,
+    label: &str,
+    export_key: &[u8],
+) -> Result<JsValue, JsValue> {
+    let export_key = Zeroizing::new(export_key.to_vec());
+    let slot = keys(keys_text)?
+        .password(&mut system, id, label, &export_key)
         .map_err(thrown)?;
     write(&slot)
 }
@@ -300,14 +317,25 @@ pub fn create_vault(keys_text: &str, slots: JsValue, epoch: f64) -> Result<JsVal
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Unlock {
-    Passphrase { passphrase: Zeroizing<String> },
-    RecoveryKey { recovery: Zeroizing<String> },
-    SecurityKey { output: Zeroizing<Vec<u8>> },
+    Passphrase {
+        passphrase: Zeroizing<String>,
+    },
+    RecoveryKey {
+        recovery: Zeroizing<String>,
+    },
+    SecurityKey {
+        output: Zeroizing<Vec<u8>>,
+    },
+    Password {
+        #[serde(rename = "exportKey")]
+        export_key: Zeroizing<Vec<u8>>,
+    },
 }
 
 /// The keys from slot `id` of `header`, after its seal checked and its epoch is not below
-/// `seen` (`null` only on a first read). Throws `WrongSecret`, `Seal`, `Rollback`,
-/// `RecoveryTypo`, `MissingSlot`, or `UnknownScheme`.
+/// `seen` (`null` only on a first read). Throws `WrongSecret`, `StalePassword` (a password slot
+/// made with an earlier password), `Seal`, `Rollback`, `RecoveryTypo`, `MissingSlot`, or
+/// `UnknownScheme`.
 #[wasm_bindgen]
 pub fn open(
     header: JsValue,
@@ -327,6 +355,7 @@ pub fn open(
             unlock(&header, id, &Secret::RecoveryKey(&recovery), seen)
         }
         Unlock::SecurityKey { output } => unlock(&header, id, &Secret::SecurityKey(output), seen),
+        Unlock::Password { export_key } => unlock(&header, id, &Secret::Password(export_key), seen),
     };
     Ok(opened.map_err(thrown)?.export().to_string())
 }
@@ -354,6 +383,7 @@ pub fn confirm_slot(keys_text: &str, slot: JsValue, secret: JsValue) -> Result<(
             keys.confirm(&slot, &Secret::RecoveryKey(&recovery))
         }
         Unlock::SecurityKey { output } => keys.confirm(&slot, &Secret::SecurityKey(output)),
+        Unlock::Password { export_key } => keys.confirm(&slot, &Secret::Password(export_key)),
     }
     .map_err(thrown)
 }

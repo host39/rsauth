@@ -38,7 +38,8 @@ The forces:
 - **No core rate limit on registration starts.** `register_start` and `enroll_start` count no failures (they prove nothing). The axum routes run the shared `RateLimiter` in front of them, as in front of every public route; applications that call the service without axum must run `auth.limiter().check` (or their own limit) first.
 - **Functions first.** `OpaqueService` holds every operation on plain bytes; the contracts decode the base64url messages and build the answers; the axum routes `/auth/opaque/{login,register,password,enroll}/{start,finish}`, `POST /admin/users/invite`, and `POST /admin/users/{id}/enroll` only translate.
 - **Key rotation is a later step.** Replacing `AUTH_OPAQUE_SETUP` invalidates every record (they then get the fake answer, logged as `rsauth.opaque.setup-changed`). The records' server key prepares a rotation in which the previous setup answers old records and a client re-registers after its next sign-in; it is not built yet.
-- **Out of scope here:** a vault slot kind from OPAQUE's export key (the client gets the export key; storing slots from it is a later vault change), OPAQUE-backed encryption passphrases, mobile clients, and the hybrid post-quantum aPAKE.
+- **The export key stays on the client.** The Rust client returns it from the registration finish and the login finish in a buffer wiped on drop, and wipes opaque-ke's own copy. [ADR-016](./016-vault-password-slots.md) makes it a vault slot (`password`): after a password change the client rewraps that slot with the new export key in a vault `PATCH`, and after an enrollment the slot is stale. The vault binds the slot to the record's credential identifier (`OpaqueRepository::identifier`), read only while both password sign-in and the vault are on.
+- **Out of scope here:** OPAQUE-backed encryption passphrases, mobile clients, and the hybrid post-quantum aPAKE.
 
 ## Consequences
 

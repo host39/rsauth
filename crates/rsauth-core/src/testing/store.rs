@@ -467,6 +467,20 @@ impl OpaqueRepository for MemoryStore {
             .map(|user| (user.clone(), state.records.get(&user.id).cloned())))
     }
 
+    async fn identifier(
+        &self,
+        user: UserId,
+        suite: &str,
+        server_key: &str,
+    ) -> AuthResult<Option<Vec<u8>>> {
+        Ok(self
+            .open()?
+            .records
+            .get(&user)
+            .filter(|record| record.suite == suite && record.server_key == server_key)
+            .map(|record| record.identifier.clone()))
+    }
+
     async fn sign_up(
         &self,
         user: NewUser,

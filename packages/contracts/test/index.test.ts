@@ -379,7 +379,14 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
   };
   assert.equal(vaultSlotRequestSchema.safeParse(slot).success, true);
   assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, recoveryKey: "x" }).success, false);
-  assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, kind: "password" }).success, false);
+  assert.equal(vaultSlotRequestSchema.safeParse({ ...slot, kind: "prf" }).success, false);
+  // Password slots carry the HKDF salt of the export key, and only they do (ADR-016).
+  const password = { ...slot, kind: "password", salt: "AAAAAAAAAAAAAAAAAAAAAA" };
+  assert.equal(vaultSlotRequestSchema.safeParse(password).success, true);
+  const unsalted = vaultSlotRequestSchema.safeParse({ ...password, salt: undefined });
+  assert.deepEqual(unsalted.error?.issues[0]?.path, ["salt"]);
+  const salted = vaultSlotRequestSchema.safeParse({ ...slot, salt: "AAAA" });
+  assert.deepEqual(salted.error?.issues[0]?.path, ["salt"]);
   const key = {
     ...slot,
     kind: "security_key",
@@ -388,6 +395,10 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
     rpId: "vault.example.com",
   };
   assert.equal(vaultSlotRequestSchema.safeParse(key).success, true);
+  const { rpId: _, ...unbound } = key;
+  const refused = vaultSlotRequestSchema.safeParse(unbound);
+  assert.equal(refused.success, false, "rpId is required on security key slots");
+  assert.deepEqual(refused.error?.issues[0]?.path, ["rpId"]);
   for (const rpId of ["localhost", "example.com"]) {
     assert.equal(vaultSlotRequestSchema.safeParse({ ...key, rpId }).success, true, rpId);
   }
@@ -412,12 +423,15 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
       epoch: 2,
       verifier: "BBBB",
       seal: "CCCC",
-      slots: [{ ...slot, label: "", createdAt: at, updatedAt: at }],
+      slots: [
+        { ...slot, label: "", stale: false, createdAt: at, updatedAt: at },
+        { ...password, label: "", stale: true, createdAt: at, updatedAt: at },
+      ],
       createdAt: at,
       updatedAt: at,
     },
   };
-  assert.equal(vaultBodySchema.safeParse(body).success, true);
+  assert.equal(vaultBodySchema.parse(body).data.slots[1]?.stale, true);
 });
 
 test("two-factor sign-in answers a challenge and skips unknown factor kinds", () => {

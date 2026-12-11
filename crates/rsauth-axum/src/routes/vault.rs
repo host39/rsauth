@@ -22,6 +22,7 @@ fn kind_name(kind: VaultSlotKind) -> &'static str {
         VaultSlotKind::Passphrase => SlotKind::Passphrase.as_str(),
         VaultSlotKind::RecoveryKey => SlotKind::RecoveryKey.as_str(),
         VaultSlotKind::SecurityKey => SlotKind::SecurityKey.as_str(),
+        VaultSlotKind::Password => SlotKind::Password.as_str(),
         // A kind the contract adds before the core knows it: the service refuses it as invalid.
         _ => "unknown",
     }
@@ -34,6 +35,7 @@ fn to_kind(kind: SlotKind) -> Result<VaultSlotKind, AuthError> {
         SlotKind::Passphrase => Ok(VaultSlotKind::Passphrase),
         SlotKind::RecoveryKey => Ok(VaultSlotKind::RecoveryKey),
         SlotKind::SecurityKey => Ok(VaultSlotKind::SecurityKey),
+        SlotKind::Password => Ok(VaultSlotKind::Password),
         other => Err(AuthError::internal(
             "rsauth.vault.kind-unknown",
             format!("no contract kind for {other}"),
@@ -56,6 +58,7 @@ fn to_input(slot: VaultSlotRequest) -> SlotInput {
     input.prf_salt = slot.prf_salt;
     input.credential_id = slot.credential_id;
     input.rp_id = slot.rp_id;
+    input.salt = slot.salt;
     input
 }
 
@@ -76,6 +79,8 @@ fn to_slot(slot: &KeySlot) -> Result<VaultSlotResponse, AuthError> {
         prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
         credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
         rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
+        salt: slot.salt.as_ref().map(|salt| salt.as_str().to_owned()),
+        stale: slot.stale,
         last_used_at: slot.last_used_at,
         created_at: slot.created_at,
         updated_at: slot.updated_at,
@@ -96,7 +101,8 @@ fn to_vault(vault: &Vault) -> Result<DetailsResponse<VaultResponse>, AuthError> 
     })
 }
 
-/// The caller's vault: header and slots, all opaque to the server.
+/// The caller's vault: header and slots, all opaque to the server. A password slot carries
+/// `stale` when it no longer opens with the account's password (ADR-016).
 #[utoipa::path(
     get,
     path = "/auth/vault",
@@ -183,7 +189,7 @@ pub(crate) async fn create(
     request_body = ChangeVaultRequest,
     responses(
         (status = 200, description = "The changed vault", body = DetailsResponse<VaultResponse>),
-        (status = 400, description = "A bad value, an empty change, or a slot set over its limits (`VALIDATION_ERROR`)", body = ErrorResponse),
+        (status = 400, description = "A bad value, an empty change, a slot set over its limits, or a password slot that would be alone or that password sign-in cannot back (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
         (status = 403, description = "The proof does not match (`PROOF_INVALID`)", body = ErrorResponse),
         (status = 404, description = "No vault (`VAULT_MISSING`) or no such slot (`ENTITY_NOT_FOUND`)", body = ErrorResponse),

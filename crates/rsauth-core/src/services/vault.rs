@@ -4,6 +4,11 @@
 //!
 //! Built by `AuthService::new` only while the vault is on (`AUTH_VAULT`). While it is off,
 //! nothing in this module runs: no route reaches it and its ports are never called.
+//!
+//! Password slots (ADR-016) wrap the data key under a key derived from OPAQUE's export key. They
+//! exist only while password sign-in is enabled too: only then does the service hold the OPAQUE
+//! record storage, which it reads to bind each new password wrap to the account's current
+//! record and to tell which password slots are stale.
 
 #[cfg(test)]
 mod tests;
@@ -16,11 +21,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::config::AuthConfig;
 use crate::entities::{KeySlot, MAX_SLOTS, Principal, Vault, VaultStatus};
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{Clock, Digest, Ports, VaultRepository};
+use crate::ports::{Clock, Digest, OpaqueRepository, Ports, VaultRepository};
 use crate::services::stepup::StepUp;
 use crate::values::{
-    CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Scheme, Seal, SlotId,
-    SlotKind, UserId, Verifier, Wrap,
+    AuthMethod, CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Salt,
+    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap, base64,
 };
 
 /// Argon2id parameters of a passphrase slot, as the client sends them.
@@ -56,7 +61,7 @@ impl KdfInput {
 pub struct SlotInput {
     /// A UUID the client picks, lowercase and hyphenated.
     pub id: String,
-    /// `passphrase`, `recovery_key`, or `security_key`.
+    /// `passphrase`, `recovery_key`, `security_key`, or `password`.
     pub kind: String,
     pub scheme: String,
     pub label: String,
@@ -71,6 +76,9 @@ pub struct SlotInput {
     /// The relying party id of a security key slot's credential (ADR-012): required for security
     /// key slots, refused for the others.
     pub rp_id: Option<String>,
+    /// The HKDF salt of a password slot (ADR-016); required for password slots, refused for the
+    /// others.
+    pub salt: Option<String>,
 }
 
 impl SlotInput {
@@ -91,6 +99,7 @@ impl SlotInput {
             prf_salt: None,
             credential_id: None,
             rp_id: None,
+            salt: None,
         }
     }
 
@@ -118,9 +127,16 @@ impl SlotInput {
         self
     }
 
+    /// The HKDF salt of a password slot.
+    #[must_use]
+    pub fn password(mut self, salt: impl Into<String>) -> Self {
+        self.salt = Some(salt.into());
+        self
+    }
+
     /// Checks every field (`field` prefixes the names in errors, for example `slots[0]`) and
-    /// the fields its kind requires and refuses.
-    fn parse(&self, field: &str, at: DateTime<Utc>) -> AuthResult<KeySlot> {
+    /// the fields its kind requires and refuses. A password slot is bound to `record`.
+    fn parse(&self, field: &str, at: DateTime<Utc>, record: &Record) -> AuthResult<KeySlot> {
         let name = |part: &str| format!("{field}.{part}");
         let kind = SlotKind::parse(&self.kind, &name("kind"))?;
         let mut slot = KeySlot::new(
@@ -209,8 +225,57 @@ impl SlotInput {
             }
             (None, false) => {}
         }
+        match (&self.salt, kind == SlotKind::Password) {
+            (Some(salt), true) => {
+                let salt = Salt::parse(salt, &name("salt"))?;
+                let bound = match record {
+                    Record::Off => {
+                        return Err(AuthError::validation(
+                            name("kind"),
+                            "Password slots need password sign-in.",
+                        ));
+                    }
+                    Record::Missing => {
+                        return Err(AuthError::validation(
+                            name("kind"),
+                            "The account has no password to make a password slot from.",
+                        ));
+                    }
+                    Record::Bound(digest) => digest.to_vec(),
+                };
+                slot = slot.password(salt, bound);
+            }
+            (None, true) => {
+                return Err(AuthError::validation(
+                    name("salt"),
+                    "A password slot needs a salt.",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(AuthError::validation(
+                    name("salt"),
+                    "Only password slots have a salt.",
+                ));
+            }
+            (None, false) => {}
+        }
         Ok(slot)
     }
+
+    fn is_password(&self) -> bool {
+        self.kind == SlotKind::Password.as_str()
+    }
+}
+
+/// What a new password wrap is bound to.
+#[derive(Clone, Debug)]
+enum Record {
+    /// Password sign-in is off: password slots are refused.
+    Off,
+    /// The account has no OPAQUE record.
+    Missing,
+    /// SHA-256 of the credential identifier of the account's OPAQUE record.
+    Bound([u8; 32]),
 }
 
 /// A new vault: key id, verifier, the seal for its start epoch, and at least one slot.
@@ -340,9 +405,48 @@ impl std::fmt::Debug for Rotation {
     }
 }
 
+/// The OPAQUE records password slots are bound to (ADR-016), and what a record this server's
+/// sign-in accepts carries: the suite and the server key of `AUTH_OPAQUE_SETUP`. A record of
+/// another suite or setup counts as missing, as it does for sign-in.
+struct Passwords {
+    records: Arc<dyn OpaqueRepository>,
+    suite: &'static str,
+    server_key: String,
+}
+
+impl Passwords {
+    /// Reads the OPAQUE ports and the setup only while password sign-in is enabled.
+    fn new(ports: &Ports, config: &AuthConfig) -> AuthResult<Option<Self>> {
+        if !config.enabled(AuthMethod::Password) {
+            return Ok(None);
+        }
+        let (Some(records), Some(server), Some(setup)) = (
+            ports.opaque_records.clone(),
+            ports.opaque.as_ref(),
+            config.opaque_setup(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            records,
+            suite: server.suite(),
+            server_key: base64::encode(&server.public_key(setup.bytes())?),
+        }))
+    }
+
+    /// The account's credential identifier, `None` without a usable record.
+    async fn identifier(&self, user: UserId) -> AuthResult<Option<Vec<u8>>> {
+        self.records
+            .identifier(user, self.suite, &self.server_key)
+            .await
+    }
+}
+
 pub struct VaultService {
     vaults: Arc<dyn VaultRepository>,
     digest: Arc<dyn Digest>,
+    /// The OPAQUE records, only while password sign-in is enabled (password slots, ADR-016).
+    passwords: Option<Passwords>,
     clock: Arc<dyn Clock>,
     /// How recent the sign-in of a caller who creates a vault must be.
     recent: TimeDelta,
@@ -351,7 +455,8 @@ pub struct VaultService {
 }
 
 impl VaultService {
-    /// Needs [`Ports::vaults`] and [`Ports::digest`].
+    /// Needs [`Ports::vaults`] and [`Ports::digest`]; takes [`Ports::opaque_records`] and
+    /// [`Ports::opaque`] only while password sign-in is enabled.
     pub(crate) fn new(ports: &Ports, config: &AuthConfig) -> AuthResult<Self> {
         let (Some(vaults), Some(digest)) = (ports.vaults.clone(), ports.digest.clone()) else {
             return Err(AuthError::internal(
@@ -362,6 +467,7 @@ impl VaultService {
         Ok(Self {
             vaults,
             digest,
+            passwords: Passwords::new(ports, config)?,
             clock: ports.clock.clone(),
             recent: config.recent_sign_in(),
             step: StepUp::new(ports, config),
@@ -375,13 +481,16 @@ impl VaultService {
         self.vaults.status(user).await
     }
 
-    /// The caller's vault. `VaultMissing` when there is none.
+    /// The caller's vault, with each password slot marked stale when it no longer opens with
+    /// the account's password ([`KeySlot::stale`]). `VaultMissing` when there is none.
     pub async fn get(&self, principal: &Principal) -> AuthResult<Vault> {
         approved(principal)?;
-        self.vaults
+        let vault = self
+            .vaults
             .find(principal.user_id)
             .await?
-            .ok_or(AuthError::VaultMissing)
+            .ok_or(AuthError::VaultMissing)?;
+        self.mark(vault).await
     }
 
     /// The epoch a new vault of the caller starts at: one above the current vault's epoch, or
@@ -406,7 +515,8 @@ impl VaultService {
             return Err(AuthError::ReauthRequired);
         }
         self.step.check(principal).await?;
-        let mut vault = build(principal.user_id, &input, "", now)?;
+        let record = self.record(principal.user_id, &input.slots).await?;
+        let mut vault = build(principal.user_id, &input, "", now, &record)?;
         if let Some(epoch) = input.epoch {
             if epoch < 1 {
                 return Err(AuthError::validation("epoch", "Must be at least 1."));
@@ -424,13 +534,15 @@ impl VaultService {
             slots = vault.slots.len(),
             "rsauth.vault.created"
         );
-        Ok(vault)
+        self.mark(vault).await
     }
 
     /// Applies one atomic change of the caller's slots. `VaultMissing`; `ProofInvalid` without
     /// the data key's proof; `VaultConflict` when `epoch` is not the stored one; `NotFound`
     /// (`Slot`) for an id to replace or remove that does not exist; `LastSlot` when no slot
-    /// would remain; `Validation` for bad values or a slot set over its limits.
+    /// would remain; `Validation` for bad values, a slot set over its limits, or a password slot
+    /// that would be the only one. A password slot with a new wrap is bound to the account's
+    /// current OPAQUE record; one that keeps its wrap keeps its binding.
     pub async fn change(&self, principal: &Principal, change: VaultChange) -> AuthResult<Vault> {
         approved(principal)?;
         self.step.check(principal).await?;
@@ -439,7 +551,9 @@ impl VaultService {
             .await?;
         let now = self.clock.now();
         let seal = Seal::parse(&change.seal, "seal")?;
-        let slots = apply(&current.slots, &change, now)?;
+        let inputs: Vec<SlotInput> = change.add.iter().chain(&change.replace).cloned().collect();
+        let record = self.record(principal.user_id, &inputs).await?;
+        let slots = apply(&current.slots, &change, now, &record)?;
         let mut vault = current.clone();
         vault.epoch = next(current.epoch)?;
         vault.seal = seal;
@@ -453,7 +567,7 @@ impl VaultService {
             removed = change.remove.len(),
             "rsauth.vault.changed"
         );
-        Ok(vault)
+        self.mark(vault).await
     }
 
     /// Replaces the data key: a new key id, verifier, and slot set, proven with the old key.
@@ -465,7 +579,10 @@ impl VaultService {
             .unlocked(principal, &rotation.proof, rotation.epoch)
             .await?;
         let now = self.clock.now();
-        let built = build(principal.user_id, &rotation.vault, "vault.", now)?;
+        let record = self
+            .record(principal.user_id, &rotation.vault.slots)
+            .await?;
+        let built = build(principal.user_id, &rotation.vault, "vault.", now, &record)?;
         if built.kid == current.kid {
             return Err(AuthError::validation(
                 "vault.kid",
@@ -475,7 +592,7 @@ impl VaultService {
         let vault = built.stamped(next(current.epoch)?, current.created_at, now);
         self.save(&vault, current.epoch).await?;
         tracing::info!(user_id = %principal.user_id, "rsauth.vault.rotated");
-        Ok(vault)
+        self.mark(vault).await
     }
 
     /// Deletes the caller's vault, proven with the data key. Errors as for
@@ -509,6 +626,47 @@ impl VaultService {
         } else {
             Err(AuthError::not_found("Slot"))
         }
+    }
+
+    /// What the password slots among `inputs` are bound to. Reads the OPAQUE record only when
+    /// one of them is a password slot and password sign-in is enabled.
+    async fn record(&self, user: UserId, inputs: &[SlotInput]) -> AuthResult<Record> {
+        if !inputs.iter().any(SlotInput::is_password) {
+            return Ok(Record::Off);
+        }
+        let Some(passwords) = &self.passwords else {
+            return Ok(Record::Off);
+        };
+        Ok(match passwords.identifier(user).await? {
+            Some(identifier) => Record::Bound(self.digest.sha256(&identifier)),
+            None => Record::Missing,
+        })
+    }
+
+    /// `vault` with [`KeySlot::stale`] worked out for its password slots: stale unless the
+    /// slot's wrap was made against the account's current OPAQUE record. Reads the record only
+    /// when the vault has a password slot and password sign-in is enabled; while it is off,
+    /// every password slot is stale.
+    async fn mark(&self, mut vault: Vault) -> AuthResult<Vault> {
+        if !vault
+            .slots
+            .iter()
+            .any(|slot| slot.kind == SlotKind::Password)
+        {
+            return Ok(vault);
+        }
+        let current = match &self.passwords {
+            Some(passwords) => passwords
+                .identifier(vault.user_id)
+                .await?
+                .map(|identifier| self.digest.sha256(&identifier).to_vec()),
+            None => None,
+        };
+        for slot in &mut vault.slots {
+            slot.stale = slot.kind == SlotKind::Password
+                && (current.is_none() || slot.password_record != current);
+        }
+        Ok(vault)
     }
 
     /// The caller's vault after checking the proof, then the epoch.
@@ -571,8 +729,15 @@ fn same(left: &[u8], right: &[u8]) -> bool {
     std::hint::black_box(difference) == 0
 }
 
-/// A new vault from client input; `prefix` goes before every field name (`vault.`).
-fn build(user: UserId, input: &NewVault, prefix: &str, at: DateTime<Utc>) -> AuthResult<Vault> {
+/// A new vault from client input; `prefix` goes before every field name (`vault.`). Password
+/// slots are bound to `record`.
+fn build(
+    user: UserId,
+    input: &NewVault,
+    prefix: &str,
+    at: DateTime<Utc>,
+    record: &Record,
+) -> AuthResult<Vault> {
     let kid = Kid::parse(&input.kid, &format!("{prefix}kid"))?;
     let verifier = Verifier::parse(&input.verifier, &format!("{prefix}verifier"))?;
     let seal = Seal::parse(&input.seal, &format!("{prefix}seal"))?;
@@ -586,15 +751,21 @@ fn build(user: UserId, input: &NewVault, prefix: &str, at: DateTime<Utc>) -> Aut
         .slots
         .iter()
         .enumerate()
-        .map(|(index, slot)| slot.parse(&format!("{prefix}slots[{index}]"), at))
+        .map(|(index, slot)| slot.parse(&format!("{prefix}slots[{index}]"), at, record))
         .collect::<AuthResult<Vec<_>>>()?;
     check(&slots, &format!("{prefix}slots"))?;
     Ok(Vault::new(user, kid, verifier, seal, slots, at))
 }
 
 /// The slots after `change`: removals, then replacements (same id and kind; timestamps and
-/// last use kept), then additions.
-fn apply(current: &[KeySlot], change: &VaultChange, at: DateTime<Utc>) -> AuthResult<Vec<KeySlot>> {
+/// last use kept, and a password slot's binding while its wrap stays), then additions. New
+/// password wraps are bound to `record`.
+fn apply(
+    current: &[KeySlot],
+    change: &VaultChange,
+    at: DateTime<Utc>,
+    record: &Record,
+) -> AuthResult<Vec<KeySlot>> {
     if change.add.is_empty() && change.replace.is_empty() && change.remove.is_empty() {
         return Err(AuthError::validation("change", "The change is empty."));
     }
@@ -612,7 +783,7 @@ fn apply(current: &[KeySlot], change: &VaultChange, at: DateTime<Utc>) -> AuthRe
     }
     for (index, input) in change.replace.iter().enumerate() {
         let field = format!("replace[{index}]");
-        let slot = input.parse(&field, at)?;
+        let mut slot = input.parse(&field, at, record)?;
         once(&mut named, slot.id, &format!("{field}.id"))?;
         let stored = slots
             .iter_mut()
@@ -624,11 +795,15 @@ fn apply(current: &[KeySlot], change: &VaultChange, at: DateTime<Utc>) -> AuthRe
                 "A slot keeps its kind.",
             ));
         }
+        // A relabel keeps the wrap, which was made against the password the slot is bound to.
+        if slot.wrap == stored.wrap {
+            slot.password_record = stored.password_record.clone();
+        }
         *stored = slot.stamped(stored.last_used_at, stored.created_at, at);
     }
     for (index, input) in change.add.iter().enumerate() {
         let field = format!("add[{index}]");
-        let slot = input.parse(&field, at)?;
+        let slot = input.parse(&field, at, record)?;
         once(&mut named, slot.id, &format!("{field}.id"))?;
         if slots.iter().any(|stored| stored.id == slot.id) {
             return Err(AuthError::validation(
@@ -659,7 +834,7 @@ fn once(named: &mut BTreeSet<SlotId>, id: SlotId, field: &str) -> AuthResult<()>
 }
 
 /// The rules of a whole slot set: at most [`MAX_SLOTS`], each kind within its limit, unique ids,
-/// and one slot per security key credential.
+/// one slot per security key credential, and never a password slot alone.
 fn check(slots: &[KeySlot], field: &str) -> AuthResult<()> {
     if slots.len() > MAX_SLOTS {
         return Err(AuthError::validation(
@@ -689,6 +864,14 @@ fn check(slots: &[KeySlot], field: &str) -> AuthResult<()> {
         return Err(AuthError::validation(
             field,
             "Each security key may have only one slot.",
+        ));
+    }
+    // A password reset (an enrollment) makes the password slot stale for good, so a vault
+    // holding nothing else would lose its data key with it (ADR-016).
+    if slots.iter().all(|slot| slot.kind == SlotKind::Password) {
+        return Err(AuthError::validation(
+            field,
+            "A password slot cannot be the only slot: add a recovery key or another slot.",
         ));
     }
     Ok(())

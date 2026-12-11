@@ -47,6 +47,14 @@ pub enum VaultError {
     #[error("The encrypted data is damaged or belongs to another key.")]
     Damaged,
 
+    /// A password slot does not open with the export key of the account's password: the
+    /// password was changed or reset since the slot was wrapped (ADR-016). Unlock with another
+    /// slot, then replace the password slot with one made from the current export key.
+    #[error(
+        "The password slot was made with an earlier password. Unlock with another key, then update the password slot."
+    )]
+    StalePassword,
+
     /// The browser or authenticator returned no WebAuthn PRF result (ADR-012): it cannot make a
     /// security key slot, or did not evaluate the slot's salt.
     #[error(

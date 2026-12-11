@@ -222,6 +222,16 @@ fn request_options_map_each_credential_to_its_salt() {
     );
 }
 
+/// A security key slot without its relying party id, which no client makes and no server takes.
+fn unbound(keys: &Keys, id: &str) -> Slot {
+    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
+    let mut slot = keys
+        .security_key(&mut stream(1), id, "Old key", &target, &[0; 32], RP)
+        .expect("slot");
+    slot.rp_id = None;
+    slot
+}
+
 #[test]
 fn new_slots_need_a_relying_party() {
     let keys = keys();
@@ -255,12 +265,9 @@ fn slots_serve_only_their_relying_party() {
         .security_key(&mut stream(1), BLUE_ID, "Key", &target, &[0; 32], RP)
         .expect("slot");
     assert!(bound.serves(RP) && !bound.serves("example.org"));
-    let mut unbound = bound.clone();
-    unbound.rp_id = None;
-    assert!(
-        !unbound.serves(RP),
-        "a slot without a relying party serves none"
-    );
+    let unbound = unbound(&keys, BLUE_ID);
+    assert!(!unbound.serves(RP) && !unbound.serves("example.org"));
+    assert!(keys.create(vec![unbound], 1).is_err(), "rpId is required");
     let recovery = keys
         .recovery(&mut stream(1), RECOVERY_ID, "", &RecoveryKey::new([5; 32]))
         .expect("slot");
@@ -452,6 +459,27 @@ fn the_seal_covers_the_relying_party() {
     let mut dropped = vault.header.clone();
     dropped.slots[position].rp_id = None;
     assert_eq!(vault.keys.check(&dropped), Err(VaultError::Seal));
+    // A relying party id moved into the password salt field is refused, though the bytes are the
+    // same: the parts are framed under their own labels, and the kind refuses a salt.
+    let mut moved = vault.header.clone();
+    let slot = &mut moved.slots[position];
+    slot.salt = Some(encode(RP.as_bytes()));
+    slot.rp_id = None;
+    assert_ne!(
+        slot.sealed_fields().expect("frames"),
+        vault.header.slots[position]
+            .sealed_fields()
+            .expect("frames"),
+        "another frame"
+    );
+    assert_eq!(vault.keys.check(&moved), Err(VaultError::Seal));
+    let output = output(&[1; 48], &[11; 32]);
+    assert_eq!(
+        crate::unlock(&moved, BLUE_ID, &Secret::SecurityKey(&output), Some(1)).map(|_| ()),
+        Err(VaultError::Seal)
+    );
+    assert!(!moved.slots[position].serves(RP));
+    assert!(!moved.slots[position].serves("example.org"));
     let keys = keys();
     // The JSON field is rpId, and the server rules hold on every set.
     let json = serde_json::to_value(&vault.header).expect("json");

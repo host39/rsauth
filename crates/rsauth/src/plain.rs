@@ -640,6 +640,10 @@ async fn the_client_library_and_the_service_agree() {
             (Some(salt), Some(id)) => input.security_key(salt.clone(), id.clone()),
             _ => input,
         };
+        let input = match &slot.salt {
+            Some(salt) => input.password(salt.clone()),
+            None => input,
+        };
         match &slot.rp_id {
             Some(rp_id) => input.rp_id(rp_id.clone()),
             None => input,
@@ -667,6 +671,8 @@ async fn the_client_library_and_the_service_agree() {
                     prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
                     credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
                     rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
+                    salt: slot.salt.as_ref().map(|salt| salt.as_str().to_owned()),
+                    stale: slot.stale,
                 })
                 .collect(),
         }

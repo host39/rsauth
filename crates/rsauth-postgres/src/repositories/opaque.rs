@@ -239,6 +239,24 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         row.map(AccountRow::decode).transpose()
     }
 
+    async fn identifier(
+        &self,
+        user: UserId,
+        suite: &str,
+        server_key: &str,
+    ) -> AuthResult<Option<Vec<u8>>> {
+        sqlx::query_scalar(concat!(
+            "SELECT identifier FROM auth.opaque_credentials ",
+            "WHERE user_id = $1 AND suite = $2 AND server_key = $3"
+        ))
+        .bind(user.as_uuid())
+        .bind(suite)
+        .bind(server_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal("rsauth.opaque-credentials.identifier.failed"))
+    }
+
     async fn sign_up(
         &self,
         user: NewUser,

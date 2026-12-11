@@ -10,6 +10,7 @@ use crate::error::VaultError;
 use crate::frame::frame;
 use crate::kdf::KdfParams;
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
+use crate::password;
 use crate::recovery::RecoveryKey;
 use crate::{Random, random};
 
@@ -25,6 +26,10 @@ pub const PRF_OUTPUT_BYTES: usize = 32;
 pub const RP_ID_CHARS: usize = 253;
 
 const WRAP: &str = "rsauth/vault/wrap/v1";
+/// The label of a slot's relying party id in its seal frame.
+const RP_ID_PART: &str = "rsauth/vault/slot/rp_id/v1";
+/// The label of a password slot's salt in its seal frame.
+const SALT_PART: &str = "rsauth/vault/slot/salt/v1";
 
 /// A slot's way to unlock the vault.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -34,6 +39,8 @@ pub enum SlotKind {
     Passphrase,
     RecoveryKey,
     SecurityKey,
+    /// The export key of the account's OPAQUE password (ADR-016).
+    Password,
 }
 
 impl SlotKind {
@@ -42,6 +49,7 @@ impl SlotKind {
             Self::Passphrase => "passphrase",
             Self::RecoveryKey => "recovery_key",
             Self::SecurityKey => "security_key",
+            Self::Password => "password",
         }
     }
 }
@@ -66,10 +74,20 @@ pub struct Slot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// The relying party id the security key's credential is bound to (ADR-012), set by
-    /// [`crate::Keys::security_key`]: required on security key slots, absent on the others.
-    /// Sealed.
+    /// [`crate::Keys::security_key`]. Required on security key slots, refused on the others, and
+    /// sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
+    /// The HKDF salt of a password slot (ADR-016), base64url. Sealed, and part of the wrap's
+    /// associated data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+    /// The server's hint that a password slot no longer opens with the account's password (it
+    /// changed or was reset since the wrap). Read from `GET /auth/vault`, never sent, and not
+    /// sealed: a server can lie about it, so the unwrap is what counts
+    /// ([`VaultError::StalePassword`]).
+    #[serde(default, skip_serializing)]
+    pub stale: bool,
 }
 
 /// What unlocks a slot.
@@ -80,6 +98,9 @@ pub enum Secret<'a> {
     /// The WebAuthn PRF output (32 bytes) of the slot's credential, evaluated on its
     /// `prf_salt` ([`crate::prf`] reads it from the browser's credential).
     SecurityKey(&'a [u8]),
+    /// The OPAQUE export key (64 bytes) of the sign-in, registration, password change, or
+    /// enrollment that just finished ([`crate::password`]).
+    Password(&'a [u8]),
 }
 
 /// A new slot id: a random (version 4) UUID, lowercase and hyphenated.
@@ -165,6 +186,37 @@ impl Slot {
             && self.rp_id.as_deref() == Some(rp_id)
     }
 
+    /// Checks that the slot has exactly the optional fields its kind has, as the server stores
+    /// them: `kdf` on a passphrase slot; `prfSalt`, `credentialId`, and a well-formed `rpId` on
+    /// a security key slot; a well-formed `salt` on a password slot; none on a recovery key slot.
+    pub(crate) fn check(&self) -> Result<(), VaultError> {
+        let passphrase = self.kind == SlotKind::Passphrase;
+        let key = self.kind == SlotKind::SecurityKey;
+        let password = self.kind == SlotKind::Password;
+        for (present, wanted, field) in [
+            (self.kdf.is_some(), passphrase, "kdf"),
+            (self.prf_salt.is_some(), key, "prfSalt"),
+            (self.credential_id.is_some(), key, "credentialId"),
+            (self.rp_id.is_some(), key, "rpId"),
+            (self.salt.is_some(), password, "salt"),
+        ] {
+            if present != wanted {
+                let verb = if wanted { "needs" } else { "has no" };
+                return Err(VaultError::invalid(format!(
+                    "a {} slot {verb} {field}",
+                    self.kind.as_str()
+                )));
+            }
+        }
+        if let Some(rp_id) = &self.rp_id {
+            check_rp_id(rp_id)?;
+        }
+        if password {
+            self.salt_bytes()?;
+        }
+        Ok(())
+    }
+
     /// The decoded credential id of a security key slot.
     pub fn credential(&self) -> Result<Vec<u8>, VaultError> {
         self.credential_bytes()
@@ -204,6 +256,9 @@ impl Slot {
                     "rsauth/vault/kek/security_key/v1",
                 ))
             }
+            (SlotKind::Password, Secret::Password(export_key)) => {
+                password::kek(export_key, &self.salt_bytes()?)
+            }
             _ => Err(VaultError::WrongSecret),
         }
     }
@@ -217,6 +272,20 @@ impl Slot {
         )?;
         if !(16..=64).contains(&salt.len()) {
             return Err(VaultError::invalid("prfSalt must be 16 to 64 bytes"));
+        }
+        Ok(salt)
+    }
+
+    /// The decoded HKDF salt of a password slot.
+    pub(crate) fn salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let salt = decode(
+            self.salt
+                .as_deref()
+                .ok_or_else(|| VaultError::invalid("a password slot needs salt"))?,
+            "salt",
+        )?;
+        if !password::SALT_RANGE.contains(&salt.len()) {
+            return Err(VaultError::invalid("salt must be 16 to 64 bytes"));
         }
         Ok(salt)
     }
@@ -254,6 +323,7 @@ impl Slot {
                 fields.push(self.credential_bytes()?);
                 fields.push(self.prf_salt_bytes()?);
             }
+            SlotKind::Password => fields.push(self.salt_bytes()?),
             SlotKind::RecoveryKey => {}
         }
         let parts: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
@@ -279,7 +349,9 @@ impl Slot {
     }
 
     /// Opens a `rsauth/v1` wrap with `secret`. A wrong secret, or a wrap changed or moved to
-    /// another slot or key, is [`VaultError::WrongSecret`].
+    /// another slot or key, is [`VaultError::WrongSecret`]; for a password slot it is
+    /// [`VaultError::StalePassword`], since the export key of a finished OPAQUE exchange is
+    /// right by construction and only another registration of the password gives another one.
     pub fn open(&self, kid: &Kid, secret: &Secret<'_>) -> Result<DataKey, VaultError> {
         if self.scheme != SCHEME {
             return Err(VaultError::UnknownScheme(self.scheme.clone()));
@@ -287,13 +359,12 @@ impl Slot {
         let (nonce, sealed) = self.parts()?;
         let kek = DataKey::new(*self.kek(secret)?);
         let aad = self.aad(kid)?;
-        let plain = kek
-            .open(&nonce, &sealed, &aad)
-            .map_err(|_| VaultError::WrongSecret)?;
-        let bytes: [u8; KEY_BYTES] = plain
-            .as_slice()
-            .try_into()
-            .map_err(|_| VaultError::WrongSecret)?;
+        let wrong = || match self.kind {
+            SlotKind::Password => VaultError::StalePassword,
+            _ => VaultError::WrongSecret,
+        };
+        let plain = kek.open(&nonce, &sealed, &aad).map_err(|_| wrong())?;
+        let bytes: [u8; KEY_BYTES] = plain.as_slice().try_into().map_err(|_| wrong())?;
         Ok(DataKey::new(bytes))
     }
 
@@ -330,6 +401,16 @@ impl Slot {
             .as_deref()
             .map(|id| decode(id, "credentialId"))
             .transpose()?;
+        let rp_id = self
+            .rp_id
+            .as_deref()
+            .map(|rp_id| frame(RP_ID_PART, &[rp_id.as_bytes()]));
+        let salt = self
+            .salt
+            .as_deref()
+            .map(|salt| decode(salt, "salt"))
+            .transpose()?
+            .map(|salt| frame(SALT_PART, &[&salt]));
         let kdf = optional(kdf.as_deref());
         let prf = optional(prf.as_deref());
         let credential = optional(credential.as_deref());
@@ -343,11 +424,12 @@ impl Slot {
             &credential,
             self.wrap.as_bytes(),
         ];
-        // Appended only when present, so the seals of slots without one stay as they were; a
-        // server that drops or changes it still breaks the seal.
-        if let Some(rp_id) = &self.rp_id {
-            parts.push(rp_id.as_bytes());
-        }
+        // The optional parts of a kind, each framed under its own label so that one can never pass
+        // for the other (a relying party id moved into `salt` changes the frame): the relying
+        // party id of a security key slot (ADR-012) and the raw salt of a password slot
+        // (ADR-016). An absent one adds nothing.
+        parts.extend(rp_id.as_deref());
+        parts.extend(salt.as_deref());
         Ok(frame("rsauth/vault/slot/v1", &parts))
     }
 }

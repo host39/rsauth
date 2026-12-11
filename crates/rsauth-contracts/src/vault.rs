@@ -26,6 +26,9 @@ pub enum VaultSlotKind {
     RecoveryKey,
     /// The PRF output of a security key or passkey (at most ten).
     SecurityKey,
+    /// The export key of the account's OPAQUE password (at most one, never the only slot;
+    /// ADR-016). Only while password sign-in is enabled.
+    Password,
 }
 
 /// Argon2id parameters of a passphrase slot.
@@ -73,10 +76,14 @@ pub struct VaultSlotRequest {
     /// Security key slots only: the WebAuthn credential id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
-    /// Security key slots only, optional: the relying party id the credential is bound to
-    /// (ADR-012), a lowercase domain or `localhost`. Sealed by the client.
+    /// Security key slots only, and required there: the relying party id the credential is bound
+    /// to (ADR-012), a lowercase domain or `localhost`. Sealed by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
+    /// Password slots only: the HKDF salt of the key derived from the OPAQUE export key, 16 to
+    /// 64 bytes (ADR-016).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
 }
 
 /// A stored slot.
@@ -96,9 +103,18 @@ pub struct VaultSlotResponse {
     pub prf_salt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
-    /// The relying party id of a security key slot's credential, when the client sent one.
+    /// The relying party id of a security key slot's credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
+    /// The HKDF salt of a password slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+    /// A password slot that no longer opens with the account's password: the password changed or
+    /// was reset since the slot was wrapped, the account has none, or password sign-in is off
+    /// (ADR-016). Unlock with another slot and replace it. Always `false` for other kinds. Worked
+    /// out by the server and not sealed: a hint, while the wrap failing to open is the proof.
+    #[serde(default)]
+    pub stale: bool,
     /// When a client last reported unlocking with this slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,

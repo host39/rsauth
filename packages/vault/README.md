@@ -105,7 +105,7 @@ const assertion = await navigator.credentials.get({
 const { keys: unlocked, slot: used } = openWithSecurityKey(header, assertion, seenEpoch);
 ```
 
-`readCreated`, `readAsserted`, `openWithSecurityKey`, and `splitCredential` take what `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed; `null` throws `NoPrf`) and read the PRF output through `getClientExtensionResults()`; they also take the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator. `securityKeySlot` requires the relying party id: every new slot is bound to it, and slots without one, from clients before ADR-012, stay readable.
+`readCreated`, `readAsserted`, `openWithSecurityKey`, and `splitCredential` take what `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed; `null` throws `NoPrf`) and read the PRF output through `getClientExtensionResults()`; they also take the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator. `securityKeySlot` requires the relying party id: every security key slot is bound to it, and `check` and `open` refuse a header holding one without it (`Seal`).
 
 ### One Touch for Sign-In and Unlock
 
@@ -132,9 +132,35 @@ if (count > 0) {
 
 `extendRequestOptions` removes any `extensions.prf` the server put in its options, whatever `count` is, so a key only ever evaluates the vault's own salts. `extendCreationOptions(options, salt)` does the same for the second factor's registration (it replaces the whole `prf` object), so one ceremony makes both the factor and a slot's credential: `const { body, prf } = splitCredential(made)`, post `body` to `/auth/mfa/webauthn/register/finish`, and make the slot from `readCreated(prf)` as above (confirmed with a fresh assertion before it is saved). Never post `credential.toJSON()` itself: the PRF output is the slot's secret, and the server answers `VALIDATION_ERROR` to a body that carries it, so a leak shows in development.
 
+## The Sign-In Password
+
+With OPAQUE password sign-in, the password a person signs in with can unlock the vault ([ADR-016](../../docs/adr/016-vault-password-slots.md)). `@serenity-kit/opaque` returns a 64-byte `exportKey` from `finishLogin` and `finishRegistration` that the server never sees; a `password` slot wraps the data key under `HKDF-SHA256(exportKey, salt, "rsauth/vault/kek/password/v1")`, with a random salt per slot.
+
+```ts
+import { change, findPasswordSlot, isVaultError, newSlotId, open, passwordSlot } from "@rsauth/vault";
+
+// Add, after a sign-in (the vault must keep another slot: a password slot is never the only one).
+const { change: body } = change(keys, header, {
+  insert: [passwordSlot(keys, newSlotId(), "Password", login.exportKey)],
+}, seenEpoch);
+
+// Unlock, after each sign-in.
+const slot = findPasswordSlot(header);
+if (slot && !slot.stale) {
+  const unlocked = open(header, slot.id, { kind: "password", exportKey: login.exportKey }, seenEpoch);
+}
+
+// Right after a password change: rewrap under the same id with the new export key.
+const { change: rewrap } = change(keys, header, {
+  replace: [passwordSlot(keys, slot.id, slot.label, changed.exportKey)],
+}, seenEpoch);
+```
+
+A password change, a reset by an administrator, or a recovery by email registers the password again and gives another export key. The server then marks the slot `stale: true` (a hint it does not seal), and `open` throws `StalePassword` (`isVaultError(error, "StalePassword")`): unlock with another slot and replace the password slot.
+
 ## Secrets in JavaScript
 
-The data key reaches JavaScript as the `kid.key` text of `generateKeys` and `open`, and passphrases and recovery keys arrive as strings. JavaScript strings cannot be wiped, so they stay in memory until the garbage collector reuses it. The WebAssembly side wipes its own copies (keys, key-encryption keys, Argon2id output) when it is done with them. Keep the key text in one place (the platform's secret store or a worker), drop references to it when the vault locks, and never log or post it.
+The data key reaches JavaScript as the `kid.key` text of `generateKeys` and `open`, passphrases and recovery keys arrive as strings, and OPAQUE export keys as `Uint8Array`s that the application should `fill(0)` when it is done with them. JavaScript strings cannot be wiped, so they stay in memory until the garbage collector reuses it. The WebAssembly side wipes its own copies (keys, key-encryption keys, Argon2id output) when it is done with them. Keep the key text in one place (the platform's secret store or a worker), drop references to it when the vault locks, and never log or post it.
 
 ## Test
 
