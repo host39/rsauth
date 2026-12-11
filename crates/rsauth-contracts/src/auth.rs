@@ -1,6 +1,6 @@
-//! DTOs for the `/auth/*` routes: setup status, register, login, profile, password, sessions,
-//! the Microsoft setup route, and OpenID Connect sign-in and setup. Email sign-in has its own
-//! module (`email`).
+//! DTOs for the `/auth/*` routes: setup status, profile, sessions, the Microsoft setup route,
+//! and OpenID Connect sign-in and setup. Password sign-in (`opaque`) and email sign-in (`email`)
+//! have their own modules.
 //!
 //! Types that carry a password or a token print `***` in `Debug`, so they cannot leak into logs.
 
@@ -11,7 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::opaque::{PasswordProtocol, known_protocol};
 use crate::user::UserResponse;
 
 /// What `Debug` prints instead of a secret.
@@ -25,7 +24,7 @@ const REDACTED: &str = "***";
 #[schema(as = rsauth::SignInMethod)]
 #[non_exhaustive]
 pub enum SignInMethod {
-    /// Username and password (`POST /auth/login`), then a session token.
+    /// Username and password over OPAQUE (`/auth/opaque/*`), then a session token.
     Password,
     /// A Microsoft Entra ID access token on every request.
     Microsoft,
@@ -69,7 +68,8 @@ impl SignInMethod {
 #[schema(as = rsauth::SetupStatusResponse)]
 pub struct SetupStatusResponse {
     /// No active administrator exists yet: the first one needs the setup token (with
-    /// `POST /auth/register`, `POST /auth/microsoft/setup`, or `POST /auth/oidc/setup`).
+    /// `POST /auth/opaque/register/finish`, `POST /auth/microsoft/setup`, or
+    /// `POST /auth/oidc/setup`).
     pub needs_setup: bool,
     /// Who may sign up with a password once the first account exists: nobody (`off`), anyone
     /// as an account that waits for an administrator's approval (`pending`), or anyone (`open`).
@@ -81,15 +81,6 @@ pub struct SetupStatusResponse {
     /// The OpenID Connect provider to sign in with, while `oidc` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcProviderResponse>,
-    /// How passwords are proven while `password` is enabled: `classic` (`POST /auth/login`),
-    /// `opaque` (`/auth/opaque/*`), or `both`. Missing from older servers (which are classic)
-    /// and while password sign-in is off; a value this release does not know reads as missing.
-    #[serde(
-        default,
-        deserialize_with = "known_protocol",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub password_protocol: Option<PasswordProtocol>,
     /// Password recovery by email is on (`POST /auth/password/forgot` and
     /// `POST /auth/password/reset`), so a sign-in screen offers "Forgot password".
     pub password_recovery: bool,
@@ -207,55 +198,6 @@ impl fmt::Debug for MicrosoftSetupRequest {
     }
 }
 
-/// `POST /auth/register`.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::RegisterRequest)]
-pub struct RegisterRequest {
-    /// 3 to 32 letters, digits, or underscores.
-    pub username: String,
-    /// 12 to 256 bytes.
-    pub password: String,
-    /// 1 to 80 characters.
-    pub display_name: String,
-    /// Required while no account exists (the first account becomes the administrator).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_token: Option<String>,
-}
-
-impl fmt::Debug for RegisterRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RegisterRequest")
-            .field("username", &self.username)
-            .field("password", &REDACTED)
-            .field("display_name", &self.display_name)
-            .field("setup_token", &self.setup_token.as_ref().map(|_| REDACTED))
-            .finish()
-    }
-}
-
-/// `POST /auth/login`.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::LoginRequest)]
-pub struct LoginRequest {
-    pub username: String,
-    pub password: String,
-}
-
-impl fmt::Debug for LoginRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LoginRequest")
-            .field("username", &self.username)
-            .field("password", &REDACTED)
-            .finish()
-    }
-}
-
 /// A new session after registration or sign-in.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -268,13 +210,6 @@ pub struct SignInResponse {
     /// up to the absolute session lifetime.
     pub expires_at: DateTime<Utc>,
     pub user: UserResponse,
-    /// `true` on a classic sign-in (`POST /auth/login`) while the server runs both password
-    /// protocols (`AUTH_PASSWORD_PROTOCOL=both`): the account has no OPAQUE password yet, so the
-    /// client may offer the move (`POST /auth/opaque/upgrade/start`) and should remember that
-    /// this account still uses the classic protocol. Absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub password_upgrade: Option<bool>,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -284,7 +219,6 @@ impl fmt::Debug for SignInResponse {
             .field("token", &REDACTED)
             .field("expires_at", &self.expires_at)
             .field("user", &self.user)
-            .field("password_upgrade", &self.password_upgrade)
             .finish()
     }
 }
@@ -297,29 +231,6 @@ impl fmt::Debug for SignInResponse {
 pub struct UpdateProfileRequest {
     /// 1 to 80 characters.
     pub display_name: String,
-}
-
-/// `POST /auth/password`. Signs out every other session of the caller.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::ChangePasswordRequest)]
-pub struct ChangePasswordRequest {
-    /// The current password. A wrong one fails as a validation error on `current` and counts
-    /// toward the account lockout.
-    pub current: String,
-    /// The new password, 12 to 256 bytes.
-    pub new: String,
-}
-
-impl fmt::Debug for ChangePasswordRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ChangePasswordRequest")
-            .field("current", &REDACTED)
-            .field("new", &REDACTED)
-            .finish()
-    }
 }
 
 /// One signed-in device of the caller (`GET /auth/sessions`).
@@ -352,41 +263,7 @@ mod tests {
     use crate::user::UserRole;
 
     #[test]
-    fn registration_reads_camel_case_and_an_optional_setup_token() {
-        let request: RegisterRequest = serde_json::from_value(serde_json::json!({
-            "username": "alice",
-            "password": "a long password",
-            "displayName": "Alice",
-        }))
-        .expect("valid body");
-        assert_eq!(request.display_name, "Alice");
-        assert_eq!(request.setup_token, None);
-        let request: RegisterRequest = serde_json::from_value(serde_json::json!({
-            "username": "alice",
-            "password": "a long password",
-            "displayName": "Alice",
-            "setupToken": "token",
-        }))
-        .expect("valid body");
-        assert_eq!(request.setup_token.as_deref(), Some("token"));
-    }
-
-    #[test]
-    fn debug_hides_passwords_and_tokens() {
-        let register = RegisterRequest {
-            username: "alice".to_owned(),
-            password: "secret-password".to_owned(),
-            display_name: "Alice".to_owned(),
-            setup_token: Some("secret-setup-token".to_owned()),
-        };
-        let login = LoginRequest {
-            username: "alice".to_owned(),
-            password: "secret-password".to_owned(),
-        };
-        let change = ChangePasswordRequest {
-            current: "secret-password".to_owned(),
-            new: "secret-new-password".to_owned(),
-        };
+    fn debug_hides_tokens() {
         let at = DateTime::UNIX_EPOCH;
         let signed = SignInResponse {
             token: "secret-token".to_owned(),
@@ -404,7 +281,6 @@ mod tests {
                 updated_at: at,
                 mfa: None,
             },
-            password_upgrade: None,
         };
         let setup = MicrosoftSetupRequest {
             setup_token: "secret-setup-token".to_owned(),
@@ -416,9 +292,7 @@ mod tests {
         let oidc_setup = OidcSetupRequest {
             setup_token: "secret-setup-token".to_owned(),
         };
-        let printed = format!(
-            "{register:?} {login:?} {change:?} {signed:?} {setup:?} {session:?} {oidc_setup:?}"
-        );
+        let printed = format!("{signed:?} {setup:?} {session:?} {oidc_setup:?}");
         assert!(!printed.contains("secret"), "{printed}");
         assert!(printed.contains("alice"));
     }
@@ -430,7 +304,6 @@ mod tests {
             registration: Signups::Off,
             methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
             oidc: None,
-            password_protocol: None,
             password_recovery: false,
         };
         assert_eq!(
@@ -452,16 +325,6 @@ mod tests {
         )
         .expect("reads");
         assert_eq!(newer.methods, [SignInMethod::Microsoft]);
-        let protocol: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"passwordProtocol":"opaque"}"#,
-        )
-        .expect("reads");
-        assert_eq!(protocol.password_protocol, Some(PasswordProtocol::Opaque));
-        let unknown: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"passwordProtocol":"quantum"}"#,
-        )
-        .expect("reads");
-        assert_eq!(unknown.password_protocol, None);
         for method in SignInMethod::ALL {
             assert_eq!(SignInMethod::parse(method.as_str()), Some(method));
         }
@@ -475,13 +338,8 @@ mod tests {
                 issuer: "https://auth.example.com".to_owned(),
                 client_id: "my-app".to_owned(),
             }),
-            password_protocol: Some(PasswordProtocol::Both),
             password_recovery: true,
         };
-        assert_eq!(
-            serde_json::to_value(&oidc).expect("serializes")["passwordProtocol"],
-            "both"
-        );
         assert_eq!(
             serde_json::to_value(&oidc).expect("serializes")["oidc"],
             serde_json::json!({

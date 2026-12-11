@@ -130,8 +130,8 @@ pub struct MfaService {
     config: MfaConfig,
     /// Security keys, while `AUTH_MFA_WEBAUTHN` is on.
     keys: Option<Keys>,
-    /// OPAQUE records, while the password protocol includes OPAQUE: a password challenge of an
-    /// account without a classic password is checked against its record.
+    /// OPAQUE records, while password sign-in is enabled: a password challenge is checked
+    /// against the account's record (a password changed since then voids it).
     records: Option<Arc<dyn OpaqueRepository>>,
 }
 
@@ -182,8 +182,7 @@ impl MfaService {
             config: settings.clone(),
             keys,
             records: config
-                .password_protocol()
-                .opaque()
+                .enabled(AuthMethod::Password)
                 .then(|| ports.opaque_records.clone())
                 .flatten(),
         })
@@ -733,24 +732,16 @@ impl MfaService {
             return Err(AuthError::forbidden("This account is disabled."));
         }
         if challenge.method == AuthMethod::Password {
-            let classic = self
-                .users
-                .find(&user.username)
-                .await?
-                .and_then(|(found, credential)| (found.id == user.id).then_some(credential))
-                .flatten()
-                .map(|credential| credential.changed_at);
-            // An account without a classic password signs in with OPAQUE (ADR-011): its
-            // record's change time counts instead.
-            let changed_at = match (classic, &self.records) {
-                (Some(at), _) => Some(at),
-                (None, Some(records)) => records
+            // The account's OPAQUE record (ADR-011): its change time tells whether the password
+            // changed since the challenge.
+            let changed_at = match &self.records {
+                Some(records) => records
                     .find(&user.username)
                     .await?
                     .and_then(|(found, record)| (found.id == user.id).then_some(record))
                     .flatten()
                     .map(|record| record.changed_at),
-                (None, None) => None,
+                None => None,
             };
             let changed = changed_at.is_none_or(|at| at > challenge.created_at);
             if changed {

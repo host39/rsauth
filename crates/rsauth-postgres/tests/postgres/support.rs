@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rsauth_core::{
-    Assurance, AuthMethod, DisplayName, NewPassword, NewUser, Role, Session, SessionId, TokenHash,
-    User, UserId, UserRepository, Username,
+    Assurance, AuthMethod, DisplayName, NewRecord, NewUser, OpaqueEnrollment, OpaqueRepository,
+    Role, Session, SessionId, TokenHash, User, UserId, Username,
 };
-use rsauth_postgres::SqlxUserRepository;
+use rsauth_postgres::SqlxOpaqueRepository;
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::task::JoinSet;
 
@@ -29,17 +29,37 @@ pub fn new_user(username: &str, role: Role) -> NewUser {
     }
 }
 
-pub fn credential(hash: &str) -> NewPassword {
-    NewPassword {
-        hash: hash.to_owned(),
-        changed_at: at(0),
+/// An OPAQUE registration record whose bytes are `seed`, stored `minutes` after [`at`]`(0)`.
+pub fn record(seed: u8, minutes: i64) -> NewRecord {
+    NewRecord {
+        suite: "opaque-v1".to_owned(),
+        server_key: "c2VydmVyLWtleQ".to_owned(),
+        identifier: vec![seed; 43],
+        record: vec![seed; 192],
+        at: at(minutes),
     }
 }
 
-/// Creates an account the way an administrator would.
-pub async fn create(users: &SqlxUserRepository, username: &str, role: Role) -> User {
-    users
-        .create(new_user(username, role), credential("stored-hash"))
+/// An enrollment of `user` whose token hash starts with the account's id, so every account's
+/// is unique.
+pub fn enrollment(user: UserId) -> OpaqueEnrollment {
+    let mut hash = [0; TokenHash::LEN];
+    hash[..16].copy_from_slice(user.as_uuid().as_bytes());
+    OpaqueEnrollment {
+        user_id: user,
+        token_hash: TokenHash::new(hash),
+        created_at: at(0),
+        expires_at: at(60 * 24),
+    }
+}
+
+/// Creates an account the way an administrator would: invited, with an enrollment and no
+/// password yet.
+pub async fn create(pool: &PgPool, username: &str, role: Role) -> User {
+    let user = new_user(username, role);
+    let offer = enrollment(user.id);
+    SqlxOpaqueRepository::new(pool.clone())
+        .invite(user, &offer)
         .await
         .expect("created")
 }

@@ -9,14 +9,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["postgres"]
+default = ["opaque", "postgres"]
 # Opt-in axum adapter: HTTP routes, guard layer, and extractors. Applications on another framework
 # (or none) leave it off and call the services directly.
 axum = ["contracts", "dep:rsauth-axum", "dep:utoipa-axum"]
 # The request and response DTOs (`rsauth::contracts`), with utoipa schemas.
 contracts = ["dep:rsauth-contracts"]
-# The Argon2id hasher and random session tokens (`rsauth::ports`), to combine with custom
-# storage.
+# Random session tokens, the keyed hasher, the digest, and the two-factor cipher
+# (`rsauth::ports`), to combine with custom storage.
 crypto = ["dep:rsauth-crypto"]
 # Microsoft sign-in's token verifier (`rsauth::microsoft`), with the HTTPS client that fetches
 # the tenant's signing keys (rustls on aws-lc-rs, hybrid post-quantum key exchange first; building
@@ -28,9 +28,9 @@ microsoft = ["dep:rsauth-microsoft"]
 # Whether it runs is decided at startup (`AUTH_METHODS`); without this feature it cannot be
 # enabled.
 oidc = ["dep:rsauth-oidc"]
-# OPAQUE password authentication (ADR-011): the server on opaque-ke (ristretto255, 3DH, SHA-512)
-# and a Rust client of the same suite (`rsauth::opaque`). Whether OPAQUE runs is decided at startup
-# (`AUTH_PASSWORD_PROTOCOL`); without this feature it cannot be turned on.
+# OPAQUE, the only password protocol (ADR-011): the server on opaque-ke (ristretto255, 3DH,
+# SHA-512) and a Rust client of the same suite (`rsauth::opaque`). On by default, since password
+# sign-in is the default method; without it `password` cannot be enabled.
 opaque = ["dep:rsauth-opaque"]
 # The embedded `auth` schema migrations and `schema_status` only, for a crate that runs the
 # migrate step: Postgres and sqlx, without HTTP, OpenAPI, or hashing crates.
@@ -92,8 +92,8 @@ utoipa = { workspace = true }
 [[example]]
 name = "upgrade"
 # `testing` for `RsAuthBuilder::microsoft_verifier` (the harness stands in for Microsoft), `vault`
-# for the client library that builds the sample key vault, `opaque` for the Rust client that moves
-# the sample account to OPAQUE.
+# for the client library that builds the sample key vault, `opaque` for the Rust client that
+# registers the sample accounts' passwords.
 required-features = ["opaque", "postgres", "testing", "vault"]
 
 [lints]

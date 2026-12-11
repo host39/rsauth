@@ -10,7 +10,8 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use rsauth_axum::{AuthState, router};
-use rsauth_core::testing::Fakes;
+use rsauth_core::testing::{FakeOpaque, Fakes};
+use rsauth_core::values::base64;
 use rsauth_core::{AdminService, AuthConfig, AuthConfigBuilder, AuthService, RateLimiter};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -29,9 +30,13 @@ pub struct App {
 }
 
 impl App {
-    /// The router on fresh fakes with `config` plus the test setup token.
+    /// The router on fresh fakes with `config` plus the test setup token and OPAQUE setup.
     pub async fn with(config: AuthConfigBuilder) -> Self {
-        let config = config.setup_token(SETUP).build().expect("valid config");
+        let config = config
+            .setup_token(SETUP)
+            .opaque_setup(Fakes::SETUP)
+            .build()
+            .expect("valid config");
         let fakes = Fakes::new();
         let limiter = RateLimiter::new(fakes.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(fakes.ports(), &config);
@@ -55,45 +60,145 @@ impl App {
         send(&self.router, call).await
     }
 
-    /// Registers the first account (`root`, an administrator) and returns its token.
-    pub async fn root(&self) -> String {
-        let reply = self
-            .send(post("/auth/register").json(json!({
-                "username": "root",
-                "password": PASSWORD,
-                "displayName": "Root",
-                "setupToken": SETUP,
+    /// Registers `username` with [`PASSWORD`] over OPAQUE (the fake protocol's messages) and
+    /// `setup`; the reply of the finish (or of the start when it fails).
+    pub async fn register(&self, username: &str, setup: Option<&str>) -> Reply {
+        let start = self
+            .send(post("/auth/opaque/register/start").json(json!({
+                "username": username,
+                "registrationRequest": encode(&FakeOpaque::request()),
             })))
             .await;
+        if start.status != StatusCode::OK {
+            return start;
+        }
+        self.send(post("/auth/opaque/register/finish").json(json!({
+            "registration": start.body["data"]["registration"],
+            "displayName": username,
+            "setupToken": setup,
+            "registrationRecord": encode(&FakeOpaque::upload(PASSWORD)),
+        })))
+        .await
+    }
+
+    /// Registers the first account (`root`, an administrator) and returns its token.
+    pub async fn root(&self) -> String {
+        let reply = self.register("root", Some(SETUP)).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         reply.token()
     }
 
-    /// Creates an account through the admin route and returns its id.
+    /// Invites an account through the admin route, enrolls [`PASSWORD`] for it, and returns its
+    /// id.
     pub async fn create(&self, admin: &str, username: &str, role: &str) -> String {
         let reply = self
-            .send(post("/admin/users").token(admin).json(json!({
+            .send(post("/admin/users/invite").token(admin).json(json!({
                 "username": username,
                 "displayName": username,
-                "temporaryPassword": PASSWORD,
                 "role": role,
             })))
             .await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-        reply.body["data"]["id"]
+        let enrolled = self
+            .enroll(&reply.body["data"]["enrollment"], PASSWORD)
+            .await;
+        assert_eq!(enrolled.status, StatusCode::NO_CONTENT, "{}", enrolled.body);
+        reply.body["data"]["user"]["id"]
             .as_str()
             .expect("user id")
             .to_owned()
     }
 
+    /// Sets `password` with an enrollment; the reply of the finish (or of the start when it
+    /// fails).
+    pub async fn enroll(&self, enrollment: &Value, password: &str) -> Reply {
+        let start = self
+            .send(post("/auth/opaque/enroll/start").json(json!({
+                "enrollment": enrollment,
+                "registrationRequest": encode(&FakeOpaque::request()),
+            })))
+            .await;
+        if start.status != StatusCode::OK {
+            return start;
+        }
+        self.send(post("/auth/opaque/enroll/finish").json(json!({
+            "registration": start.body["data"]["registration"],
+            "registrationRecord": encode(&FakeOpaque::upload(password)),
+        })))
+        .await
+    }
+
+    /// Signs in with `password` over OPAQUE from [`CLIENT`]; the reply of the finish (or of the
+    /// start when it fails).
+    pub async fn sign_in(&self, username: &str, password: &str) -> Reply {
+        self.sign_in_from(username, password, CLIENT).await
+    }
+
+    /// [`App::sign_in`] from the client address `peer`.
+    pub async fn sign_in_from(&self, username: &str, password: &str, peer: &str) -> Reply {
+        let start = self
+            .send(
+                post("/auth/opaque/login/start")
+                    .peer(Some(peer))
+                    .json(json!({
+                        "username": username,
+                        "credentialRequest": encode(&FakeOpaque::request()),
+                    })),
+            )
+            .await;
+        if start.status != StatusCode::OK {
+            return start;
+        }
+        self.send(
+            post("/auth/opaque/login/finish")
+                .peer(Some(peer))
+                .json(json!({
+                    "login": start.body["data"]["login"],
+                    "credentialFinalization": encode(&FakeOpaque::finalization(password)),
+                })),
+        )
+        .await
+    }
+
     /// Signs in with [`PASSWORD`] and returns the token.
     pub async fn login(&self, username: &str) -> String {
-        let reply = self
-            .send(post("/auth/login").json(json!({ "username": username, "password": PASSWORD })))
-            .await;
+        let reply = self.sign_in(username, PASSWORD).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         reply.token()
     }
+
+    /// Changes the caller's password from `current` to `new` over OPAQUE; the reply of the
+    /// finish (or of the start when it fails).
+    pub async fn change(&self, token: &str, current: &str, new: &str) -> Reply {
+        let start = self
+            .send(
+                post("/auth/opaque/password/start")
+                    .token(token)
+                    .json(json!({
+                        "credentialRequest": encode(&FakeOpaque::request()),
+                        "registrationRequest": encode(&FakeOpaque::request()),
+                    })),
+            )
+            .await;
+        if start.status != StatusCode::OK {
+            return start;
+        }
+        self.send(
+            post("/auth/opaque/password/finish")
+                .token(token)
+                .json(json!({
+                    "change": start.body["data"]["change"],
+                    "credentialFinalization": encode(&FakeOpaque::finalization(current)),
+                    "registrationRecord": encode(&FakeOpaque::upload(new)),
+                })),
+        )
+        .await
+    }
+}
+
+/// base64url without padding, the encoding of OPAQUE messages.
+pub fn encode(bytes: &[u8]) -> String {
+    base64::encode(bytes)
 }
 
 /// Sends `call` through any router.

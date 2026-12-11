@@ -1,4 +1,4 @@
-//! Ports implemented by adapter crates: `Clock`, `PasswordHasher`, `TokenIssuer`,
+//! Ports implemented by adapter crates: `Clock`, `TokenIssuer`,
 //! `UserRepository`, and `SessionRepository`, bundled as `Ports` for the services, plus the
 //! optional `IdentityVerifier` and `IdentityRepository` of Microsoft and OpenID Connect sign-in.
 //!
@@ -7,7 +7,6 @@
 
 mod clock;
 mod emails;
-mod hasher;
 mod identities;
 mod keyed;
 mod mailer;
@@ -25,7 +24,6 @@ use std::sync::Arc;
 
 pub use crate::ports::clock::{Clock, SystemClock};
 pub use crate::ports::emails::EmailRepository;
-pub use crate::ports::hasher::PasswordHasher;
 pub use crate::ports::identities::{IdentityRepository, IdentityVerifier};
 pub use crate::ports::keyed::KeyedHasher;
 pub use crate::ports::mailer::{Mail, Mailer};
@@ -55,7 +53,6 @@ pub use crate::ports::vaults::{Digest, VaultRepository};
 pub struct Ports {
     pub users: Arc<dyn UserRepository>,
     pub sessions: Arc<dyn SessionRepository>,
-    pub hasher: Arc<dyn PasswordHasher>,
     pub tokens: Arc<dyn TokenIssuer>,
     pub clock: Arc<dyn Clock>,
     /// Links between provider identities and accounts; needed for Microsoft sign-in.
@@ -90,10 +87,10 @@ pub struct Ports {
     /// The WebAuthn checks; needed while security keys are a second factor (the `rsauth`
     /// facade fills it from its `webauthn` feature when it is not set).
     pub webauthn: Option<Arc<dyn PasskeyVerifier>>,
-    /// OPAQUE records and the server's states between round trips; needed while
-    /// `AUTH_PASSWORD_PROTOCOL` includes OPAQUE.
+    /// OPAQUE records and the server's states between round trips; needed while password
+    /// sign-in is enabled.
     pub opaque_records: Option<Arc<dyn OpaqueRepository>>,
-    /// The server side of OPAQUE; needed while the protocol includes OPAQUE (the `rsauth`
+    /// The server side of OPAQUE; needed while password sign-in is enabled (the `rsauth`
     /// facade fills it from its `opaque` feature when it is not set).
     pub opaque: Option<Arc<dyn OpaqueServer>>,
     /// The requests of pending accounts for approval; needed while self-signup is on
@@ -105,14 +102,12 @@ impl Ports {
     pub fn new(
         users: Arc<dyn UserRepository>,
         sessions: Arc<dyn SessionRepository>,
-        hasher: Arc<dyn PasswordHasher>,
         tokens: Arc<dyn TokenIssuer>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             users,
             sessions,
-            hasher,
             tokens,
             clock,
             identities: None,

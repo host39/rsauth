@@ -2,13 +2,13 @@
 //! tokens, found by either token while they work, deleted once, and gone with the account.
 
 use rsauth_core::{
-    AuthMethod, Email, RegisterPolicy, Role, SignupRepository, SignupRequest, Signups, TokenHash,
-    User, UserPatch, UserRepository, Verdict,
+    AuthMethod, Email, OpaqueRepository, RegisterPolicy, Role, SignupRepository, SignupRequest,
+    Signups, TokenHash, User, UserPatch, UserRepository, Verdict,
 };
-use rsauth_postgres::{SqlxSignupRepository, SqlxUserRepository};
+use rsauth_postgres::{SqlxOpaqueRepository, SqlxSignupRepository, SqlxUserRepository};
 use sqlx::PgPool;
 
-use crate::support::{at, create, credential, new_user};
+use crate::support::{at, create, new_user, record};
 
 fn hash(seed: u8) -> TokenHash {
     TokenHash::new([seed; TokenHash::LEN])
@@ -29,11 +29,11 @@ fn request(user: &User, seed: u8) -> SignupRequest {
     }
 }
 
-async fn pending(users: &SqlxUserRepository) -> User {
-    users
-        .register(
+async fn pending(pool: &PgPool) -> User {
+    SqlxOpaqueRepository::new(pool.clone())
+        .sign_up(
             new_user("jane", Role::User),
-            credential("hash"),
+            record(1, 0),
             RegisterPolicy {
                 registration: Signups::Pending,
                 setup_token_ok: false,
@@ -47,13 +47,13 @@ async fn pending(users: &SqlxUserRepository) -> User {
 #[ignore = "requires Postgres: run make test-db"]
 async fn stores_finds_and_deletes_requests_of_pending_accounts(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
-    let signups = SqlxSignupRepository::new(pool);
-    let admin = create(&users, "root", Role::Administrator).await;
+    let signups = SqlxSignupRepository::new(pool.clone());
+    let admin = create(&pool, "root", Role::Administrator).await;
     assert!(
         !signups.save(&request(&admin, 1)).await.expect("saves"),
         "active accounts have no request"
     );
-    let jane = pending(&users).await;
+    let jane = pending(&pool).await;
     assert!(jane.is_pending());
     assert!(signups.save(&request(&jane, 1)).await.expect("saves"));
     let stored = signups.get(jane.id).await.expect("reads").expect("stored");
@@ -108,11 +108,10 @@ async fn stores_finds_and_deletes_requests_of_pending_accounts(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn administrators_are_active_ones_with_a_verified_address(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let signups = SqlxSignupRepository::new(pool.clone());
-    let admin = create(&users, "root", Role::Administrator).await;
-    let other = create(&users, "other", Role::Administrator).await;
-    create(&users, "plain", Role::User).await;
+    let admin = create(&pool, "root", Role::Administrator).await;
+    let other = create(&pool, "other", Role::Administrator).await;
+    create(&pool, "plain", Role::User).await;
     assert!(signups.administrators().await.expect("reads").is_empty());
     for (id, email, verified) in [
         (admin.id, "root@example.com", true),

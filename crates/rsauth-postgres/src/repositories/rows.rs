@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
     Assurance, AuthError, AuthMethod, AuthResult, BoxError, Challenge, DisplayName, Email, Lockout,
-    PasswordCredential, Purpose, Role, Session, TokenHash, User, UserId, Username,
+    Purpose, Role, Session, TokenHash, User, UserId, Username,
 };
 use uuid::Uuid;
 
@@ -110,30 +110,6 @@ impl TryFrom<UserRow> for User {
             email: row.email.map(Email::stored),
             email_verified_at: row.email_verified_at,
         })
-    }
-}
-
-/// A user with the columns of its password credential, if it has one (a `LEFT JOIN`).
-#[derive(sqlx::FromRow)]
-pub(crate) struct AccountRow {
-    #[sqlx(flatten)]
-    user: UserRow,
-    hash: Option<String>,
-    changed_at: Option<DateTime<Utc>>,
-}
-
-impl AccountRow {
-    pub(crate) fn decode(self) -> AuthResult<(User, Option<PasswordCredential>)> {
-        let user = User::try_from(self.user)?;
-        let credential = match (self.hash, self.changed_at) {
-            (Some(hash), Some(changed_at)) => Some(PasswordCredential {
-                user_id: user.id,
-                hash,
-                changed_at,
-            }),
-            _ => None,
-        };
-        Ok((user, credential))
     }
 }
 

@@ -85,8 +85,8 @@ pub struct EmailService {
     mfa: Option<Arc<MfaService>>,
     /// The step-up check of address changes.
     step: StepUp,
-    /// OPAQUE records, while the password protocol includes OPAQUE: an account with one has a
-    /// password that recovery may replace.
+    /// OPAQUE records, while password sign-in is enabled: an account with one has a password
+    /// that recovery may replace.
     records: Option<Arc<dyn OpaqueRepository>>,
     config: EmailConfig,
 }
@@ -142,8 +142,7 @@ impl EmailService {
             mfa,
             step: StepUp::new(ports, config),
             records: config
-                .password_protocol()
-                .opaque()
+                .enabled(AuthMethod::Password)
                 .then(|| ports.opaque_records.clone())
                 .flatten(),
             config: settings.clone(),
@@ -206,7 +205,7 @@ impl EmailService {
     }
 
     /// Redeems a sign-in code as [`EmailService::verify_code`], but answers a second step as a
-    /// value (see `PasswordService::sign_in`).
+    /// value (see `OpaqueService::login_finish`).
     pub async fn redeem_code(
         &self,
         email: &str,
@@ -255,7 +254,7 @@ impl EmailService {
     }
 
     /// Redeems a link token as [`EmailService::verify_token`], but answers a second step as a
-    /// value (see `PasswordService::sign_in`).
+    /// value (see `OpaqueService::login_finish`).
     pub async fn redeem_token(&self, token: &str, client: &ClientInfo) -> AuthResult<SignIn> {
         self.token(token, client, true).await
     }
@@ -432,18 +431,10 @@ impl EmailService {
             .collect()
     }
 
-    /// Whether `user` has a password: a classic credential, or an OPAQUE record while the
-    /// protocol includes OPAQUE. Accounts that sign in only by email or through a provider have
-    /// none, and password recovery leaves them alone.
+    /// Whether `user` has a password: an OPAQUE record, while password sign-in is enabled.
+    /// Accounts that sign in only by email or through a provider have none, and password
+    /// recovery leaves them alone.
     async fn has_password(&self, user: &User) -> AuthResult<bool> {
-        let classic = self
-            .users
-            .find(&user.username)
-            .await?
-            .is_some_and(|(found, credential)| found.id == user.id && credential.is_some());
-        if classic {
-            return Ok(true);
-        }
         let Some(records) = &self.records else {
             return Ok(false);
         };

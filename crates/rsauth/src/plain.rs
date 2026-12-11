@@ -5,17 +5,15 @@ use std::net::IpAddr;
 
 use rsauth_core::testing::Fakes;
 
-use crate::{
-    AuthConfig, AuthError, ClientInfo, IpRange, Registration, Role, RsAuth, bearer, client_ip,
-};
+use crate::fixture::{PASSWORD, SETUP, login, register, sign_in};
+use crate::{AuthConfig, AuthError, ClientInfo, IpRange, Role, RsAuth, bearer, client_ip};
 
-const SETUP: &str = "a-long-enough-setup-token";
 const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
-const PASSWORD: &str = "correct horse battery";
 
 async fn build() -> RsAuth {
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .rate_limit_per_minute(1)
         .trusted_proxies(vec!["10.0.0.0/8".parse::<IpRange>().expect("valid range")])
         .build()
@@ -44,16 +42,9 @@ async fn registers_signs_in_verifies_and_signs_out_without_a_framework() {
     assert_eq!(address, Some(ip("198.51.100.7")));
     let client = ClientInfo::new(address, "example-agent/1.0");
 
-    let password = auth.password().expect("password sign-in is on by default");
-    let registration = Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid");
-    password
-        .register(registration, Some(SETUP), &client)
-        .await
-        .expect("first account");
-    let signed = password
-        .login("root", PASSWORD.to_owned(), &client)
-        .await
-        .expect("signed in");
+    auth.opaque().expect("password sign-in is on by default");
+    register(&auth, "root", &client).await;
+    let signed = login(&auth, "root", &client).await;
 
     let header = format!("Bearer {}", signed.token.expose());
     let token = bearer(&header).expect("a bearer token");
@@ -63,7 +54,11 @@ async fn registers_signs_in_verifies_and_signs_out_without_a_framework() {
         .require(Role::Administrator)
         .expect("the first account administers");
 
-    password.logout(&principal).await.expect("signed out");
+    auth.sessions()
+        .expect("sessions")
+        .logout(&principal)
+        .await
+        .expect("signed out");
     let error = auth.service().verify(token).await.expect_err("revoked");
     assert!(matches!(error, AuthError::Unauthorized));
     assert_eq!(error.status(), 401);
@@ -114,7 +109,7 @@ async fn exchanges_an_oidc_id_token_without_a_framework() {
         .build()
         .await
         .expect("built");
-    assert!(auth.password().is_none());
+    assert!(auth.opaque().is_none());
     let client = ClientInfo::new(Some(ip("203.0.113.9")), "example-agent/1.0");
     let signed = auth
         .oidc()
@@ -139,7 +134,6 @@ async fn exchanges_an_oidc_id_token_without_a_framework() {
     let bare = Ports::new(
         fakes.store.clone(),
         fakes.store.clone(),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )
@@ -194,7 +188,6 @@ async fn signs_in_by_email_without_a_framework() {
         Ports::new(
             fakes.store.clone(),
             fakes.store.clone(),
-            fakes.hasher.clone(),
             fakes.tokens.clone(),
             fakes.clock.clone(),
         )
@@ -245,6 +238,7 @@ async fn the_vault_runs_only_while_it_is_on() {
     assert!(auth.vault().is_none(), "off by default");
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .vault(true)
         .build()
         .expect("valid config");
@@ -279,6 +273,7 @@ async fn two_factor_sign_in_runs_without_a_framework() {
 
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .mfa(
             MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
                 .build()
@@ -294,14 +289,8 @@ async fn two_factor_sign_in_runs_without_a_framework() {
         .await
         .expect("built");
     let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
-    let password = auth.password().expect("password sign-in");
     let mfa = auth.mfa().expect("two-factor on");
-    let registration =
-        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
-    let signed = password
-        .register(registration, Some(SETUP), &client)
-        .await
-        .expect("registered");
+    let signed = register(&auth, "root", &client).await;
     let root = auth
         .service()
         .verify(signed.token.expose())
@@ -332,8 +321,7 @@ async fn two_factor_sign_in_runs_without_a_framework() {
     mfa.confirm(&root, &code(0), &client)
         .await
         .expect("confirms");
-    let outcome = password
-        .sign_in("root", PASSWORD.to_owned(), &client)
+    let outcome = sign_in(&auth, "root", PASSWORD, &client)
         .await
         .expect("correct password");
     let SignIn::MfaRequired(step) = outcome else {
@@ -373,6 +361,7 @@ async fn security_keys_run_without_a_framework() {
             .expect("valid relying party");
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .mfa(
             MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
                 .webauthn(relying_party)
@@ -388,15 +377,9 @@ async fn security_keys_run_without_a_framework() {
         .await
         .expect("built");
     let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
-    let password = auth.password().expect("password sign-in");
     let mfa = auth.mfa().expect("two-factor on");
     assert!(mfa.webauthn());
-    let registration =
-        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
-    let signed = password
-        .register(registration, Some(SETUP), &client)
-        .await
-        .expect("registered");
+    let signed = register(&auth, "root", &client).await;
     let root = auth
         .service()
         .verify(signed.token.expose())
@@ -418,8 +401,7 @@ async fn security_keys_run_without_a_framework() {
         .await
         .expect("registers");
     assert_eq!(key.label, "Desk key");
-    let outcome = password
-        .sign_in("root", PASSWORD.to_owned(), &client)
+    let outcome = sign_in(&auth, "root", PASSWORD, &client)
         .await
         .expect("correct password");
     let SignIn::MfaRequired(step) = outcome else {
@@ -492,6 +474,7 @@ async fn security_key_json_runs_without_a_framework() {
             .expect("valid relying party");
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .mfa(
             MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
                 .webauthn(relying_party)
@@ -507,14 +490,7 @@ async fn security_key_json_runs_without_a_framework() {
         .await
         .expect("built");
     let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
-    let registration =
-        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
-    let signed = auth
-        .password()
-        .expect("password sign-in")
-        .register(registration, Some(SETUP), &client)
-        .await
-        .expect("registered");
+    let signed = register(&auth, "root", &client).await;
     let root = auth
         .service()
         .verify(signed.token.expose())
@@ -698,6 +674,7 @@ async fn the_client_library_and_the_service_agree() {
 
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .vault(true)
         .build()
         .expect("valid config");
@@ -713,12 +690,7 @@ async fn the_client_library_and_the_service_agree() {
         .await
         .expect("built");
     let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
-    let password = auth.password().expect("password");
-    let registration = Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid");
-    let signed = password
-        .register(registration, Some(SETUP), &client)
-        .await
-        .expect("first account");
+    let signed = register(&auth, "root", &client).await;
     let caller = auth
         .service()
         .verify(signed.token.expose())

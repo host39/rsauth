@@ -79,30 +79,36 @@ async fn microsoft_only_mounts_no_password_route() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    let body = json!({
-        "username": "root",
-        "password": "correct horse battery",
-        "displayName": "Root",
-        "setupToken": SETUP,
-    });
+    let id = "00000000-0000-0000-0000-000000000000";
     let calls = [
-        post("/auth/register").json(body.clone()),
-        post("/auth/login").json(body.clone()),
+        post("/auth/opaque/register/start").json(json!({})),
+        post("/auth/opaque/register/finish").json(json!({})),
+        post("/auth/opaque/login/start").json(json!({})),
+        post("/auth/opaque/login/finish").json(json!({})),
+        post("/auth/opaque/password/start")
+            .token("jwt.jane")
+            .json(json!({})),
+        post("/auth/opaque/password/finish")
+            .token("jwt.jane")
+            .json(json!({})),
+        post("/auth/opaque/enroll/start").json(json!({})),
+        post("/auth/opaque/enroll/finish").json(json!({})),
         post("/auth/logout").token("jwt.jane"),
-        post("/auth/password").token("jwt.jane").json(body.clone()),
         get("/auth/sessions").token("jwt.jane"),
-        delete("/auth/sessions/00000000-0000-0000-0000-000000000000").token("jwt.jane"),
+        delete(&format!("/auth/sessions/{id}")).token("jwt.jane"),
         post("/auth/sessions/revoke-others").token("jwt.jane"),
-        post("/admin/users").token("jwt.jane").json(body.clone()),
-        post("/admin/users/00000000-0000-0000-0000-000000000000/unlock").token("jwt.jane"),
+        post("/admin/users/invite")
+            .token("jwt.jane")
+            .json(json!({})),
+        post(&format!("/admin/users/{id}/enroll")).token("jwt.jane"),
+        post(&format!("/admin/users/{id}/unlock")).token("jwt.jane"),
     ];
     for call in calls {
         let route = call.describe();
         let reply = app.send(call).await;
         unmounted(reply.status, &route);
     }
-    assert_eq!(app.fakes.hasher.hashes(), 0, "no password was hashed");
-    assert_eq!(app.fakes.hasher.verifies(), 0, "no password was checked");
+    assert_eq!(app.fakes.opaque.starts(), 0, "no password was checked");
     // Session-shaped tokens are refused without a session lookup.
     let reply = app.send(get("/auth/me").token("token-1")).await;
     reply.assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
@@ -194,16 +200,12 @@ async fn setup_route_makes_the_first_administrator_who_approves_others() {
     assert_eq!(reply.body["data"]["pending"], false);
     let reply = app.send(get("/auth/me").token("jwt.sam")).await;
     assert_eq!(reply.body["data"]["pending"], false);
-    // Password reset is refused while password sign-in is off.
+    // No password can be enrolled while password sign-in is off.
     let reply = app
-        .send(
-            patch(&format!("/admin/users/{id}"))
-                .token("jwt.jane")
-                .json(json!({ "password": "a brand new password" })),
-        )
+        .send(post(&format!("/admin/users/{id}/enroll")).token("jwt.jane"))
         .await;
-    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
-    assert_eq!(app.fakes.hasher.hashes(), 0);
+    unmounted(reply.status, "POST /admin/users/{id}/enroll");
+    assert_eq!(app.fakes.opaque.starts(), 0);
 }
 
 #[tokio::test]

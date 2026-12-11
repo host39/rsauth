@@ -32,7 +32,7 @@ fn hash(seed: u8) -> TokenHash {
 }
 
 async fn account(pool: &PgPool, name: &str) -> User {
-    create(&SqlxUserRepository::new(pool.clone()), name, Role::User).await
+    create(pool, name, Role::User).await
 }
 
 /// An account with a confirmed authenticator at step 100.

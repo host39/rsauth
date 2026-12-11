@@ -1,11 +1,11 @@
 //! End to end through the facade on a real Postgres: migrate, the startup schema check, and the
 //! auth routes plus a guarded application route over HTTP (`tower` oneshot), with the real
-//! Argon2id hasher and random tokens.
+//! OPAQUE protocol (the facade's Rust client plays the browser) and random tokens.
 //!
 //! `#[sqlx::test]` gives each test a throwaway database on the server that `DATABASE_URL` points
 //! at. The tests are ignored by default; `make test-db` runs them.
 
-#![cfg(all(feature = "axum", feature = "postgres"))]
+#![cfg(all(feature = "axum", feature = "opaque", feature = "postgres"))]
 
 use std::net::SocketAddr;
 
@@ -14,6 +14,8 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use rsauth::base64url::{decode, encode};
+use rsauth::opaque::{ClientError, Login, Registration, generate_setup};
 use rsauth::{AuthConfig, AuthUser, BuildError, Role, RsAuth};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -26,6 +28,7 @@ const PASSWORD: &str = "correct horse battery staple";
 fn config() -> AuthConfig {
     AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(generate_setup())
         .lockout_threshold(2)
         .build()
         .expect("valid config")
@@ -90,6 +93,128 @@ async fn send(
     (status, body)
 }
 
+/// The bytes of the base64url field `key` of an answer's `data`.
+fn data(body: &Value, key: &str) -> Vec<u8> {
+    decode(body["data"][key].as_str().expect(key)).expect(key)
+}
+
+/// Registers `username` with [`PASSWORD`] over OPAQUE (two round trips); the finish's answer.
+async fn register(router: &Router, username: &str, setup: Option<&str>) -> (StatusCode, Value) {
+    let (registration, request) = Registration::start(PASSWORD).expect("starts");
+    let (status, body) = send(
+        router,
+        "POST",
+        "/api/auth/opaque/register/start",
+        None,
+        Some(json!({ "username": username, "registrationRequest": encode(&request) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let registered = registration
+        .finish(PASSWORD, &data(&body, "registrationResponse"))
+        .expect("finishes");
+    send(
+        router,
+        "POST",
+        "/api/auth/opaque/register/finish",
+        None,
+        Some(json!({
+            "registration": body["data"]["registration"],
+            "displayName": username,
+            "setupToken": setup,
+            "registrationRecord": encode(&registered.upload),
+        })),
+    )
+    .await
+}
+
+/// Signs in over OPAQUE: the start's answer when it fails, `None` when the client finds the
+/// password wrong (it then sends nothing, as a browser would), or the finish's answer.
+async fn login(router: &Router, username: &str, password: &str) -> Option<(StatusCode, Value)> {
+    let (client, request) = Login::start(password).expect("starts");
+    let (status, body) = send(
+        router,
+        "POST",
+        "/api/auth/opaque/login/start",
+        None,
+        Some(json!({ "username": username, "credentialRequest": encode(&request) })),
+    )
+    .await;
+    if status != StatusCode::OK {
+        return Some((status, body));
+    }
+    match client.finish(password, &data(&body, "credentialResponse")) {
+        Ok(logged) => Some(
+            send(
+                router,
+                "POST",
+                "/api/auth/opaque/login/finish",
+                None,
+                Some(json!({
+                    "login": body["data"]["login"],
+                    "credentialFinalization": encode(&logged.finalization),
+                })),
+            )
+            .await,
+        ),
+        Err(ClientError::Rejected) => None,
+        Err(error) => panic!("client failed: {error}"),
+    }
+}
+
+/// The session token of a sign-in with `password` that must succeed without a second step.
+async fn token(router: &Router, username: &str, password: &str) -> String {
+    let (status, body) = login(router, username, password)
+        .await
+        .expect("the right password");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["token"].as_str().expect("token").to_owned()
+}
+
+/// Sets `password` with an administrator's enrollment (two round trips); the finish's answer.
+async fn enroll(router: &Router, enrollment: &Value, password: &str) -> (StatusCode, Value) {
+    let (client, request) = Registration::start(password).expect("starts");
+    let (status, body) = send(
+        router,
+        "POST",
+        "/api/auth/opaque/enroll/start",
+        None,
+        Some(json!({ "enrollment": enrollment, "registrationRequest": encode(&request) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let registered = client
+        .finish(password, &data(&body, "registrationResponse"))
+        .expect("finishes");
+    send(
+        router,
+        "POST",
+        "/api/auth/opaque/enroll/finish",
+        None,
+        Some(json!({
+            "registration": body["data"]["registration"],
+            "registrationRecord": encode(&registered.upload),
+        })),
+    )
+    .await
+}
+
+/// An account the administrator `admin` invites and that enrolls [`PASSWORD`]; its id.
+async fn create(router: &Router, admin: &str, username: &str) -> String {
+    let (status, body) = send(
+        router,
+        "POST",
+        "/api/admin/users/invite",
+        Some(admin),
+        Some(json!({ "username": username, "displayName": username, "role": "user" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, finished) = enroll(router, &body["data"]["enrollment"], PASSWORD).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{finished}");
+    body["data"]["user"]["id"].as_str().expect("id").to_owned()
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires Postgres: run make test-db"]
 async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
@@ -120,20 +245,7 @@ async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
     let (status, body) = send(&router, "GET", "/api/auth/setup", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["needsSetup"], true);
-    let registration = json!({
-        "username": "root",
-        "password": PASSWORD,
-        "displayName": "Root",
-        "setupToken": SETUP,
-    });
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/auth/register",
-        None,
-        Some(registration),
-    )
-    .await;
+    let (status, body) = register(&router, "root", Some(SETUP)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["user"]["role"], "administrator");
     let root = body["data"]["token"].as_str().expect("token").to_owned();
@@ -158,26 +270,10 @@ async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
     let (status, _) = send(&router, "GET", "/api/reports", Some(&root), None).await;
     assert_eq!(status, StatusCode::OK);
 
-    // An administrator creates a user, who signs in and is kept out of admin-only routes.
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/admin/users",
-        Some(&root),
-        Some(json!({
-            "username": "alice",
-            "displayName": "Alice",
-            "temporaryPassword": PASSWORD,
-            "role": "user",
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let alice_id = body["data"]["id"].as_str().expect("id").to_owned();
-    let login = json!({ "username": "Alice", "password": PASSWORD });
-    let (status, body) = send(&router, "POST", "/api/auth/login", None, Some(login)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let alice = body["data"]["token"].as_str().expect("token").to_owned();
+    // An administrator invites a user, who enrolls a password, signs in, and is kept out of
+    // admin-only routes.
+    let alice_id = create(&router, &root, "alice").await;
+    let alice = token(&router, "Alice", PASSWORD).await;
     let (status, body) = send(&router, "GET", "/api/widgets", Some(&alice), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!("widgets of alice (user)"));
@@ -187,19 +283,13 @@ async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
     let (status, _) = send(&router, "GET", "/api/admin/users", Some(&alice), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Two wrong passwords lock the account, persisted in auth.users.
-    let wrong = json!({ "username": "alice", "password": "a wrong password" });
-    let (status, _) = send(
-        &router,
-        "POST",
-        "/api/auth/login",
-        None,
-        Some(wrong.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, body) = send(&router, "POST", "/api/auth/login", None, Some(wrong)).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Two wrong passwords lock the account, persisted in auth.users: the client finds them
+    // wrong, and each start counted as a failure.
+    for _ in 0..2 {
+        assert!(login(&router, "alice", "a wrong password").await.is_none());
+    }
+    let (status, body) = login(&router, "alice", PASSWORD).await.expect("refused");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["code"], "ACCOUNT_LOCKED");
     let (status, body) = send(
         &router,
@@ -220,9 +310,7 @@ async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let login = json!({ "username": "alice", "password": PASSWORD });
-    let (status, _) = send(&router, "POST", "/api/auth/login", None, Some(login)).await;
-    assert_eq!(status, StatusCode::OK);
+    token(&router, "alice", PASSWORD).await;
 
     // Logging out revokes the session at once; deleting the account removes its rows.
     let (status, _) = send(&router, "POST", "/api/auth/logout", Some(&alice), None).await;
@@ -325,37 +413,9 @@ async fn deleting_a_referenced_account_answers_409(pool: PgPool) {
         .await
         .expect("built");
     let router = app(&auth);
-    let registration = json!({
-        "username": "root",
-        "password": PASSWORD,
-        "displayName": "Root",
-        "setupToken": SETUP,
-    });
-    let (_, body) = send(
-        &router,
-        "POST",
-        "/api/auth/register",
-        None,
-        Some(registration),
-    )
-    .await;
+    let (_, body) = register(&router, "root", Some(SETUP)).await;
     let root = body["data"]["token"].as_str().expect("token").to_owned();
-    let account = json!({
-        "username": "author",
-        "displayName": "Author",
-        "temporaryPassword": PASSWORD,
-        "role": "user",
-    });
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/admin/users",
-        Some(&root),
-        Some(account),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let id = body["data"]["id"].as_str().expect("id").to_owned();
+    let id = create(&router, &root, "author").await;
     sqlx::query("INSERT INTO notes (author_id) VALUES ($1::uuid)")
         .bind(&id)
         .execute(&pool)
@@ -442,6 +502,7 @@ async fn serves_security_keys_on_postgres(pool: PgPool) {
             .expect("valid relying party");
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(generate_setup())
         .mfa(
             MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
                 .webauthn(relying_party)
@@ -458,20 +519,7 @@ async fn serves_security_keys_on_postgres(pool: PgPool) {
         .await
         .expect("built");
     let router = app(&auth);
-    let registration = json!({
-        "username": "root",
-        "password": PASSWORD,
-        "displayName": "Root",
-        "setupToken": SETUP,
-    });
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/auth/register",
-        None,
-        Some(registration),
-    )
-    .await;
+    let (status, body) = register(&router, "root", Some(SETUP)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let token = body["data"]["token"].as_str().expect("token").to_owned();
     let (status, options) = send(
@@ -507,8 +555,9 @@ async fn serves_security_keys_on_postgres(pool: PgPool) {
     assert_eq!(key["data"]["label"], "Security key");
     assert_eq!(key["data"]["discoverable"], false);
 
-    let login = json!({ "username": "root", "password": PASSWORD });
-    let (status, step) = send(&router, "POST", "/api/auth/login", None, Some(login)).await;
+    let (status, step) = login(&router, "root", PASSWORD)
+        .await
+        .expect("the right password");
     assert_eq!(status, StatusCode::ACCEPTED, "{step}");
     let factors = step["data"]["factors"].as_array().expect("factors").clone();
     assert!(factors.contains(&json!("webauthn")), "{factors:?}");
@@ -579,103 +628,25 @@ async fn serves_security_keys_on_postgres(pool: PgPool) {
 /// OPAQUE over HTTP on Postgres with the real protocol: the facade's Rust client registers,
 /// signs in, fails with a wrong password, changes the password, and enrolls an invited and then
 /// reset account through the routes, as a browser with `@serenity-kit/opaque` would.
-#[cfg(feature = "opaque")]
 #[sqlx::test(migrations = false)]
 #[ignore = "requires Postgres: run make test-db"]
 async fn serves_opaque_on_postgres(pool: PgPool) {
-    use rsauth::base64url::{decode, encode};
-    use rsauth::opaque::{ClientError, Login, Registration, generate_setup};
-
     rsauth::migrate(&pool).await.expect("migrated");
-    let config = AuthConfig::builder()
-        .setup_token(SETUP)
-        .password_protocol(rsauth::PasswordProtocol::Opaque)
-        .opaque_setup(generate_setup())
-        .build()
-        .expect("valid config");
     let auth = RsAuth::builder()
         .pool(pool.clone())
-        .config(config)
+        .config(config())
         .build()
         .await
         .expect("built");
     let router = app(&auth);
-    let data = |body: &Value, key: &str| decode(body["data"][key].as_str().expect(key)).expect(key);
-
-    let (registration, request) = Registration::start(PASSWORD).expect("starts");
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/auth/opaque/register/start",
-        None,
-        Some(json!({ "username": "root", "registrationRequest": encode(&request) })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let registered = registration
-        .finish(PASSWORD, &data(&body, "registrationResponse"))
-        .expect("finishes");
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/auth/opaque/register/finish",
-        None,
-        Some(json!({
-            "registration": body["data"]["registration"],
-            "displayName": "Root",
-            "setupToken": SETUP,
-            "registrationRecord": encode(&registered.upload),
-        })),
-    )
-    .await;
+    let (status, body) = register(&router, "root", Some(SETUP)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["user"]["role"], "administrator");
 
-    // Sign in: both round trips.
-    let login = |password: &'static str| {
-        let router = router.clone();
-        async move {
-            let (client, request) = Login::start(password).expect("starts");
-            let (status, body) = send(
-                &router,
-                "POST",
-                "/api/auth/opaque/login/start",
-                None,
-                Some(json!({ "username": "root", "credentialRequest": encode(&request) })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let response = decode(
-                body["data"]["credentialResponse"]
-                    .as_str()
-                    .expect("response"),
-            )
-            .expect("base64url");
-            match client.finish(password, &response) {
-                Ok(logged) => {
-                    let (status, body) = send(
-                        &router,
-                        "POST",
-                        "/api/auth/opaque/login/finish",
-                        None,
-                        Some(json!({
-                            "login": body["data"]["login"],
-                            "credentialFinalization": encode(&logged.finalization),
-                        })),
-                    )
-                    .await;
-                    assert_eq!(status, StatusCode::OK, "{body}");
-                    Some(body["data"]["token"].as_str().expect("token").to_owned())
-                }
-                Err(ClientError::Rejected) => None,
-                Err(error) => panic!("client failed: {error}"),
-            }
-        }
-    };
-    let token = login(PASSWORD).await.expect("signs in");
-    let (status, body) = send(&router, "GET", "/api/widgets", Some(&token), None).await;
+    let root = token(&router, "root", PASSWORD).await;
+    let (status, body) = send(&router, "GET", "/api/widgets", Some(&root), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(login("a wrong password").await.is_none());
+    assert!(login(&router, "root", "a wrong password").await.is_none());
 
     // Change the password: prove the current one and register the new one in one exchange.
     let new = "another long passphrase";
@@ -685,7 +656,7 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
         &router,
         "POST",
         "/api/auth/opaque/password/start",
-        Some(&token),
+        Some(&root),
         Some(json!({
             "credentialRequest": encode(&credential_request),
             "registrationRequest": encode(&registration_request),
@@ -703,7 +674,7 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
         &router,
         "POST",
         "/api/auth/opaque/password/finish",
-        Some(&token),
+        Some(&root),
         Some(json!({
             "change": body["data"]["change"],
             "credentialFinalization": encode(&proven.finalization),
@@ -712,80 +683,13 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    assert!(login(PASSWORD).await.is_none());
-    assert!(login(new).await.is_some());
+    assert!(login(&router, "root", PASSWORD).await.is_none());
+    let root = token(&router, "root", new).await;
 
     // An administrator invites an account, and the person enrolls with the real client.
-    let (status, body) = send(
-        &router,
-        "POST",
-        "/api/admin/users/invite",
-        Some(&token),
-        Some(json!({ "username": "bob", "displayName": "Bob", "role": "user" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let enrollment = body["data"]["enrollment"].clone();
-    let bob_id = body["data"]["user"]["id"].as_str().expect("id").to_owned();
-    let enroll = |enrollment: Value, password: &'static str| {
-        let router = router.clone();
-        async move {
-            let (client, request) = Registration::start(password).expect("starts");
-            let (status, body) = send(
-                &router,
-                "POST",
-                "/api/auth/opaque/enroll/start",
-                None,
-                Some(json!({ "enrollment": enrollment, "registrationRequest": encode(&request) })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["data"]["username"], "bob");
-            let response = decode(
-                body["data"]["registrationResponse"]
-                    .as_str()
-                    .expect("response"),
-            )
-            .expect("base64url");
-            let registered = client.finish(password, &response).expect("finishes");
-            send(
-                &router,
-                "POST",
-                "/api/auth/opaque/enroll/finish",
-                None,
-                Some(json!({
-                    "registration": body["data"]["registration"],
-                    "registrationRecord": encode(&registered.upload),
-                })),
-            )
-            .await
-        }
-    };
-    let (status, body) = enroll(enrollment.clone(), PASSWORD).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let bob_login = |password: &'static str| {
-        let router = router.clone();
-        async move {
-            let (client, request) = Login::start(password).expect("starts");
-            let (_, body) = send(
-                &router,
-                "POST",
-                "/api/auth/opaque/login/start",
-                None,
-                Some(json!({ "username": "bob", "credentialRequest": encode(&request) })),
-            )
-            .await;
-            let response = decode(
-                body["data"]["credentialResponse"]
-                    .as_str()
-                    .expect("response"),
-            )
-            .expect("base64url");
-            client.finish(password, &response).is_ok()
-        }
-    };
+    let bob_id = create(&router, &root, "bob").await;
     assert!(
-        bob_login(PASSWORD).await,
+        signs_in(&router, "bob", PASSWORD).await,
         "the enrolled password opens the record"
     );
     // A reset hands out a new enrollment and the old password stops working.
@@ -793,18 +697,18 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
         &router,
         "POST",
         &format!("/api/admin/users/{bob_id}/enroll"),
-        Some(&token),
+        Some(&root),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!bob_login(PASSWORD).await);
-    let (status, body) = enroll(body["data"]["enrollment"].clone(), new).await;
+    assert!(!signs_in(&router, "bob", PASSWORD).await);
+    let (status, body) = enroll(&router, &body["data"]["enrollment"], new).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    assert!(bob_login(new).await);
+    assert!(signs_in(&router, "bob", new).await);
 
-    // The classic sign-in refuses while only OPAQUE runs.
-    let (status, body) = send(
+    // There is no classic sign-in.
+    let (status, _) = send(
         &router,
         "POST",
         "/api/auth/login",
@@ -812,6 +716,12 @@ async fn serves_opaque_on_postgres(pool: PgPool) {
         Some(json!({ "username": "root", "password": new })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "PROTOCOL_DISABLED");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Whether `username` signs in with `password`.
+async fn signs_in(router: &Router, username: &str, password: &str) -> bool {
+    login(router, username, password)
+        .await
+        .is_some_and(|(status, _)| status == StatusCode::OK)
 }

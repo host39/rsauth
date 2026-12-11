@@ -6,7 +6,7 @@
 use axum::http::StatusCode;
 use rsauth_core::testing::{FakeMailer, FakeOpaque};
 use rsauth_core::values::base64;
-use rsauth_core::{AuthConfig, AuthMethod, EmailConfig, Mail, PasswordProtocol, Purpose};
+use rsauth_core::{AuthConfig, AuthMethod, EmailConfig, Mail, Purpose};
 use serde_json::{Value, json};
 
 use crate::support::{App, PASSWORD, Reply, SETUP, get, post};
@@ -25,7 +25,6 @@ async fn app(recovery: bool) -> App {
     };
     let config = AuthConfig::builder()
         .methods(vec![AuthMethod::Password, AuthMethod::Email])
-        .password_protocol(PasswordProtocol::Opaque)
         .opaque_setup(base64::encode(&[5; 128]))
         .email(email.build().expect("valid"));
     App::with(config).await

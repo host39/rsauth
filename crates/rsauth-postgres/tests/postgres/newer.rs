@@ -9,14 +9,14 @@ use rsauth_core::{
     Assurance, AuthConfig, AuthMethod, AuthService, Clock, Page, Ports, Role, SessionRepository,
     TokenIssuer, UserPatch, UserRepository,
 };
-use rsauth_postgres::{SqlxSessionRepository, SqlxUserRepository};
+use rsauth_postgres::{SqlxOpaqueRepository, SqlxSessionRepository, SqlxUserRepository};
 use sqlx::PgPool;
 
 use crate::support::{at, create, session};
 
 /// What a newer release could do: allow a new role, and write it with a username that today's
 /// input rules reject.
-async fn newer_account(pool: &PgPool, users: &SqlxUserRepository) -> rsauth_core::User {
+async fn newer_account(pool: &PgPool) -> rsauth_core::User {
     sqlx::raw_sql(
         "ALTER TABLE auth.users DROP CONSTRAINT users_role_check; \
          ALTER TABLE auth.users ADD CONSTRAINT users_role_check \
@@ -25,7 +25,7 @@ async fn newer_account(pool: &PgPool, users: &SqlxUserRepository) -> rsauth_core
     .execute(pool)
     .await
     .expect("widened the role check");
-    let user = create(users, "elodie", Role::User).await;
+    let user = create(pool, "elodie", Role::User).await;
     sqlx::query("UPDATE auth.users SET role = 'owner', username = 'élodie' WHERE id = $1")
         .bind(user.id.as_uuid())
         .execute(pool)
@@ -40,7 +40,7 @@ async fn reads_sessions_with_unknown_methods_and_assurance(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
     let sessions = SqlxSessionRepository::new(pool.clone());
     let fakes = Fakes::new();
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     let (token, hash) = fakes.tokens.issue();
     let mut newer = session(user.id, 1);
     newer.token_hash = hash;
@@ -84,12 +84,14 @@ async fn reads_sessions_with_unknown_methods_and_assurance(pool: PgPool) {
     let ports = Ports::new(
         Arc::new(users),
         Arc::new(sessions),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
-    );
+    )
+    .opaque_records(Arc::new(SqlxOpaqueRepository::new(pool.clone())))
+    .opaque(fakes.opaque.clone());
     let config = AuthConfig::builder()
         .setup_token("a-long-enough-setup-token")
+        .opaque_setup(Fakes::SETUP)
         .build()
         .expect("valid config");
     let auth = AuthService::new(ports, config).await.expect("starts");
@@ -101,8 +103,8 @@ async fn reads_sessions_with_unknown_methods_and_assurance(pool: PgPool) {
 #[ignore = "requires Postgres: run make test-db"]
 async fn reads_unknown_roles_as_users_and_keeps_them(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
-    create(&users, "admin", Role::Administrator).await;
-    let user = newer_account(&pool, &users).await;
+    create(&pool, "admin", Role::Administrator).await;
+    let user = newer_account(&pool).await;
 
     let read = users.get(user.id).await.expect("read").expect("exists");
     assert_eq!(read.role, Role::User, "the least privilege");

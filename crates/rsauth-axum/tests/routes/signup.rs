@@ -7,7 +7,7 @@ use rsauth_core::testing::FakeMailer;
 use rsauth_core::{AuthConfig, Email, Mail, Purpose, SignupConfig, Signups};
 use serde_json::json;
 
-use crate::support::{App, PASSWORD, post};
+use crate::support::{App, post};
 
 const ADMIN_MAIL: &str = "admin@example.com";
 const JANE: &str = "jane@example.com";
@@ -46,13 +46,7 @@ async fn mail(app: &App, to: &str, purpose: Purpose) -> Mail {
 /// Registers `jane` pending and sends her request; returns her token and the approve and reject
 /// tokens.
 async fn requested(app: &App) -> (String, String, String) {
-    let reply = app
-        .send(post("/auth/register").json(json!({
-            "username": "jane",
-            "password": PASSWORD,
-            "displayName": "Jane",
-        })))
-        .await;
+    let reply = app.register("jane", None).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     let jane = reply.token();
     let reply = app

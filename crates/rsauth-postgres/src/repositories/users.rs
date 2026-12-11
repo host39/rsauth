@@ -1,18 +1,17 @@
-//! `SqlxUserRepository`: accounts, password credentials, and lockout state in `auth.users` and
-//! `auth.password_credentials`, plus the lockout state of usernames without an account in
+//! `SqlxUserRepository`: accounts and their lockout state in `auth.users`, plus the lockout
+//! state of usernames without an account in
 //! `auth.login_failures`. First-run setup and the last-administrator guard count active
 //! administrators: approved (`pending_since IS NULL`), enabled ones.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    Admission, AuthError, AuthResult, DisplayName, Lockout, NewPassword, NewUser, Page,
-    PasswordCredential, RegisterPolicy, Reservation, Role, Subject, User, UserId, UserPatch,
-    UserRepository, Username,
+    AuthError, AuthResult, DisplayName, Lockout, NewUser, Page, Reservation, Role, Subject, User,
+    UserId, UserPatch, UserRepository,
 };
 use sqlx::{PgConnection, PgPool};
 
-use crate::repositories::rows::{AccountRow, LockoutRow, UserRow, lockout_columns, user_columns};
+use crate::repositories::rows::{LockoutRow, UserRow, lockout_columns, user_columns};
 use crate::repositories::shared::{advisory_lock, count, internal, orphaned, violates};
 
 /// The unique index on `lower(username)`.
@@ -20,8 +19,8 @@ const USERNAME_INDEX: &str = "users_username_key";
 
 /// [`UserRepository`] on Postgres, with runtime-checked queries (builds never need a database).
 ///
-/// Self-registration and every change the last-administrator guard checks (`update`, `delete`)
-/// run in one transaction that first takes a fixed advisory lock, so these decisions are
+/// Every change the last-administrator guard checks (`update`, `delete`), like
+/// self-registration (`SqlxOpaqueRepository::sign_up`), runs in one transaction that first takes a fixed advisory lock, so these decisions are
 /// serialized across connections and processes. Lockout steps are single atomic statements.
 #[derive(Clone, Debug)]
 pub struct SqlxUserRepository {
@@ -31,28 +30,6 @@ pub struct SqlxUserRepository {
 impl SqlxUserRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
-    }
-
-    /// Inserts the user with `role` and its password credential on `conn` (inside the caller's
-    /// transaction).
-    async fn insert(
-        conn: &mut PgConnection,
-        user: NewUser,
-        admission: Admission,
-        credential: NewPassword,
-    ) -> AuthResult<User> {
-        let user_id = user.id;
-        let created = Self::add(conn, user, admission.role, admission.pending).await?;
-        sqlx::query(
-            "INSERT INTO auth.password_credentials (changed_at, user_id, hash) VALUES ($1, $2, $3)",
-        )
-        .bind(credential.changed_at)
-        .bind(user_id.as_uuid())
-        .bind(&credential.hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(internal("rsauth.users.insert.failed"))?;
-        Ok(created)
     }
 
     /// Inserts the user with `role` and no credential on `conn` (inside the caller's
@@ -88,7 +65,7 @@ impl SqlxUserRepository {
         User::try_from(row)
     }
 
-    /// First-run setup with a sign-in method that has no password: under the `register` lock,
+    /// First-run setup with a sign-in method that has no password: under the registration lock,
     /// while no active administrator exists, `user` becomes an approved administrator;
     /// `Forbidden` otherwise. Errors carry `key`.
     pub(crate) async fn claim(
@@ -137,7 +114,7 @@ impl SqlxUserRepository {
     }
 
     /// Locks the account's row until the transaction on `conn` ends, so changes of its
-    /// credentials (a password set, an OPAQUE record saved, an enrollment) queue instead of
+    /// credentials (an OPAQUE record saved, a reset, an enrollment) queue instead of
     /// interleaving. `NotFound` when the account is missing.
     pub(crate) async fn hold(
         conn: &mut PgConnection,
@@ -233,34 +210,6 @@ impl SqlxUserRepository {
 
 #[async_trait]
 impl UserRepository for SqlxUserRepository {
-    async fn register(
-        &self,
-        user: NewUser,
-        credential: NewPassword,
-        policy: RegisterPolicy,
-    ) -> AuthResult<User> {
-        const KEY: &str = "rsauth.users.register.failed";
-        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        advisory_lock(&mut tx, KEY).await?;
-        let administrators = Self::administrators_on(&mut tx, KEY).await?;
-        let admission = policy.decide(administrators)?;
-        let user = Self::insert(&mut tx, user, admission, credential).await?;
-        tx.commit().await.map_err(internal(KEY))?;
-        Ok(user)
-    }
-
-    async fn create(&self, user: NewUser, credential: NewPassword) -> AuthResult<User> {
-        const KEY: &str = "rsauth.users.create.failed";
-        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        let admission = Admission {
-            role: user.role,
-            pending: false,
-        };
-        let user = Self::insert(&mut tx, user, admission, credential).await?;
-        tx.commit().await.map_err(internal(KEY))?;
-        Ok(user)
-    }
-
     async fn get(&self, id: UserId) -> AuthResult<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(concat!(
             "SELECT ",
@@ -289,24 +238,6 @@ impl UserRepository for SqlxUserRepository {
         .await
         .map_err(internal("rsauth.users.get-many.failed"))?;
         rows.into_iter().map(User::try_from).collect()
-    }
-
-    async fn find(
-        &self,
-        username: &Username,
-    ) -> AuthResult<Option<(User, Option<PasswordCredential>)>> {
-        let row: Option<AccountRow> = sqlx::query_as(concat!(
-            "SELECT ",
-            user_columns!(),
-            ", c.hash, c.changed_at FROM auth.users u ",
-            "LEFT JOIN auth.password_credentials c ON c.user_id = u.id ",
-            "WHERE lower(u.username) = $1"
-        ))
-        .bind(username.canonical())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(internal("rsauth.users.find.failed"))?;
-        row.map(AccountRow::decode).transpose()
     }
 
     async fn list(&self, page: Page) -> AuthResult<(Vec<User>, u64)> {
@@ -399,29 +330,6 @@ impl UserRepository for SqlxUserRepository {
         const KEY: &str = "rsauth.users.administrators.failed";
         let mut conn = self.pool.acquire().await.map_err(internal(KEY))?;
         Self::administrators_on(&mut conn, KEY).await
-    }
-
-    /// One transaction that locks the account's row (as every credential change does), deletes
-    /// its OPAQUE record and any pending enrollment, and stores the hash: an old OPAQUE password
-    /// cannot come back after a switch of protocols, whatever the protocol is now.
-    async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {
-        const KEY: &str = "rsauth.users.set-password.failed";
-        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        Self::hold(&mut tx, user, KEY).await?;
-        Self::forget(&mut tx, user, KEY).await?;
-        sqlx::query(concat!(
-            "INSERT INTO auth.password_credentials (changed_at, user_id, hash) ",
-            "VALUES ($1, $2, $3) ",
-            "ON CONFLICT (user_id) DO UPDATE SET changed_at = EXCLUDED.changed_at, hash = EXCLUDED.hash"
-        ))
-        .bind(at)
-        .bind(user.as_uuid())
-        .bind(hash)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal(KEY))?;
-        tx.commit().await.map_err(internal(KEY))?;
-        Ok(())
     }
 
     /// [`Lockout::reserve`] in one statement: an `UPDATE` of the account, or an upsert of the

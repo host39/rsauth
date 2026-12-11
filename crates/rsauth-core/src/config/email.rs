@@ -325,8 +325,8 @@ impl EmailBuilder {
     /// a recovery link opens, with the same rules as the sign-in link page. The page asks for
     /// the new password, POSTs the token to `/auth/password/reset` for an enrollment token, and
     /// registers the password with OPAQUE (`/auth/opaque/enroll/*`); RsAuth appends
-    /// `#token=<token>` as a fragment. Recovery also needs `password` in `AUTH_METHODS` with a
-    /// protocol that includes OPAQUE, which `AuthConfigBuilder::build` checks.
+    /// `#token=<token>` as a fragment. Recovery also needs `password` in `AUTH_METHODS`, which
+    /// `AuthConfigBuilder::build` checks.
     #[must_use]
     pub fn recovery(mut self, url: impl Into<String>) -> Self {
         self.config.recovery_url = Some(url.into());

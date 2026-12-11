@@ -1,14 +1,10 @@
-//! `PasswordProtocol` and the OPAQUE server setup (ADR-011): which protocol password sign-in
-//! runs (`AUTH_PASSWORD_PROTOCOL`), and the root secret of OPAQUE (`AUTH_OPAQUE_SETUP`), read
-//! only while the protocol includes OPAQUE and password sign-in is enabled.
+//! The OPAQUE server setup (ADR-011): the root secret of password sign-in (`AUTH_OPAQUE_SETUP`),
+//! read only while password sign-in is enabled.
 
 use std::fmt;
-use std::str::FromStr;
 
-use crate::error::AuthError;
 use crate::values::base64;
 
-pub(crate) const PROTOCOL: &str = "AUTH_PASSWORD_PROTOCOL";
 pub(crate) const SETUP: &str = "AUTH_OPAQUE_SETUP";
 pub(crate) const ENROLL_HOURS: &str = "AUTH_OPAQUE_ENROLL_HOURS";
 
@@ -22,62 +18,6 @@ pub(crate) const MAX_ENROLL_HOURS: u32 = 720;
 const MIN_SETUP_BYTES: usize = 32;
 /// More bytes than any OPAQUE server setup needs.
 const MAX_SETUP_BYTES: usize = 1024;
-
-/// How password sign-in proves the password (ADR-011). `classic` (the default) sends the
-/// password to the server, which checks it against an Argon2id hash; `opaque` runs OPAQUE
-/// (RFC 9807), so the server never sees the password; `both` runs the two side by side while
-/// accounts move from classic to OPAQUE. More values come later (a hybrid post-quantum
-/// protocol), so match with a wildcard arm.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum PasswordProtocol {
-    #[default]
-    Classic,
-    Opaque,
-    Both,
-}
-
-impl PasswordProtocol {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Classic => "classic",
-            Self::Opaque => "opaque",
-            Self::Both => "both",
-        }
-    }
-
-    /// Whether the classic routes and operations run (`classic` or `both`).
-    pub fn classic(&self) -> bool {
-        matches!(self, Self::Classic | Self::Both)
-    }
-
-    /// Whether OPAQUE runs (`opaque` or `both`).
-    pub fn opaque(&self) -> bool {
-        matches!(self, Self::Opaque | Self::Both)
-    }
-}
-
-impl fmt::Display for PasswordProtocol {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PasswordProtocol {
-    type Err = AuthError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_lowercase().as_str() {
-            "classic" => Ok(Self::Classic),
-            "opaque" => Ok(Self::Opaque),
-            "both" => Ok(Self::Both),
-            _ => Err(AuthError::validation(
-                "protocol",
-                "Password protocol must be classic, opaque, or both.",
-            )),
-        }
-    }
-}
 
 /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`): the OPRF seed and the server's key pair,
 /// serialized by the OPAQUE adapter. A root secret: the same on every instance, kept out of the
@@ -109,22 +49,6 @@ impl fmt::Debug for OpaqueSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_the_protocol_in_any_case() {
-        assert_eq!(
-            "Opaque".parse::<PasswordProtocol>().ok(),
-            Some(PasswordProtocol::Opaque)
-        );
-        assert_eq!(
-            "BOTH".parse::<PasswordProtocol>().ok(),
-            Some(PasswordProtocol::Both)
-        );
-        assert!("srp".parse::<PasswordProtocol>().is_err());
-        assert!(PasswordProtocol::Both.classic() && PasswordProtocol::Both.opaque());
-        assert!(!PasswordProtocol::Opaque.classic());
-        assert!(!PasswordProtocol::Classic.opaque());
-    }
 
     #[test]
     fn setups_are_base64url_of_a_bounded_size() {

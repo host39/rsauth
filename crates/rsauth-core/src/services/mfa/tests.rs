@@ -17,9 +17,9 @@ use crate::entities::{
 };
 use crate::ports::{Clock, MfaCrypto, MfaRepository};
 use crate::services::fixture::{Harness, PASSWORD, SETUP, client, client_at};
-use crate::services::{AuthService, NewAccount, SignIn};
+use crate::services::{AuthService, Invitee, SignIn};
 use crate::testing::Fakes;
-use crate::values::{Page, Password, Role, SessionId};
+use crate::values::{Page, Role, SessionId};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const OTHER_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
@@ -85,8 +85,7 @@ async fn enroll(harness: &Harness, mfa: &MfaService, principal: &Principal) -> V
 
 async fn sign_in(harness: &Harness, username: &str) -> SignIn {
     harness
-        .password
-        .sign_in(username, PASSWORD.to_owned(), &client())
+        .sign_in(username, PASSWORD)
         .await
         .expect("correct password")
 }
@@ -152,18 +151,12 @@ async fn enrollment_confirms_with_a_code_raises_the_session_and_revokes_the_othe
 }
 
 #[tokio::test]
-async fn sign_in_takes_a_second_step_and_old_login_refuses_one_factor() {
+async fn sign_in_takes_a_second_step() {
     let (harness, mfa) = on().await;
     let root = harness.root().await;
     let secret = enroll(&harness, &mfa, &root).await;
     tick(&harness);
     let sessions = harness.fakes.store.all_sessions().len();
-    let refused = harness
-        .login("root", PASSWORD)
-        .await
-        .expect_err("needs MFA");
-    assert!(matches!(refused, AuthError::MfaRequired));
-    assert!(harness.fakes.store.all_mfa_challenges().is_empty());
     let SignIn::MfaRequired(step) = sign_in(&harness, "root").await else {
         panic!("second step");
     };
@@ -508,11 +501,6 @@ async fn a_required_role_enrolls_before_it_gets_a_session() {
         .register("root")
         .await
         .expect("registration signs in");
-    let refused = harness
-        .login("root", PASSWORD)
-        .await
-        .expect_err("enroll first");
-    assert!(matches!(refused, AuthError::MfaEnrollmentRequired));
     let SignIn::EnrollmentRequired(step) = sign_in(&harness, "root").await else {
         panic!("enrollment step");
     };
@@ -584,12 +572,15 @@ async fn a_password_changed_after_the_challenge_spoils_it() {
     tick(&harness);
     let token = challenge(sign_in(&harness, "root").await);
     harness.fakes.clock.advance(TimeDelta::seconds(1));
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    harness
-        .password
-        .change_password(&root, PASSWORD.to_owned(), new, &client())
-        .await
-        .expect("changed");
+    crate::services::fixture::change(
+        &harness.opaque,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await
+    .expect("changed");
     tick(&harness);
     let spoiled = mfa
         .verify(&token, &code(&harness, &secret, 0), &client())
@@ -605,24 +596,25 @@ async fn sensitive_operations_need_a_recent_step_up() {
     let secret = enroll(&harness, &mfa, &root).await;
     // Right after enrollment the session is a recent aal2 one.
     let root = harness.principal(&first).await;
-    let account = |name: &str| {
-        NewAccount::new(name, name, PASSWORD.to_owned(), Role::User).expect("valid account")
-    };
+    let account = |name: &str| Invitee::new(name, name, Role::User).expect("valid invitee");
     harness
         .admin
-        .create(&root, account("alice"))
+        .invite(&root, account("alice"))
         .await
         .expect("recent step-up");
     // Ten minutes later it is not recent any more.
     harness.fakes.clock.advance(TimeDelta::minutes(11));
     let root = harness.principal(&first).await;
-    let stale = harness.admin.create(&root, account("bob")).await;
+    let stale = harness.admin.invite(&root, account("bob")).await;
     assert!(matches!(stale, Err(AuthError::StepUpRequired)));
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    let change = harness
-        .password
-        .change_password(&root, PASSWORD.to_owned(), new.clone(), &client())
-        .await;
+    let change = crate::services::fixture::change(
+        &harness.opaque,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await;
     assert!(matches!(change, Err(AuthError::StepUpRequired)));
     let generate = mfa
         .generate(&root, &code(&harness, &secret, 0), &client())
@@ -638,14 +630,18 @@ async fn sensitive_operations_need_a_recent_step_up() {
     assert!(root.stepped_up_at.is_some());
     harness
         .admin
-        .create(&root, account("bob"))
+        .invite(&root, account("bob"))
         .await
         .expect("after step-up");
-    harness
-        .password
-        .change_password(&root, PASSWORD.to_owned(), new, &client())
-        .await
-        .expect("after step-up");
+    crate::services::fixture::change(
+        &harness.opaque,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await
+    .expect("after step-up");
 }
 
 #[tokio::test]
@@ -653,11 +649,10 @@ async fn accounts_without_a_factor_need_no_step_up() {
     let (harness, _mfa) = on().await;
     let root = harness.root().await;
     harness.fakes.clock.advance(TimeDelta::hours(1));
-    let account =
-        NewAccount::new("alice", "alice", PASSWORD.to_owned(), Role::User).expect("valid account");
+    let account = Invitee::new("alice", "alice", Role::User).expect("valid invitee");
     harness
         .admin
-        .create(&root, account)
+        .invite(&root, account)
         .await
         .expect("no factor, no step-up");
 }
@@ -697,21 +692,18 @@ async fn a_rotated_key_still_opens_secrets_and_seals_them_again() {
         AuthConfig::builder()
             .mfa(settings.build().expect("valid"))
             .setup_token(SETUP)
+            .opaque_setup(crate::testing::Fakes::SETUP)
             .build()
             .expect("valid config")
     };
     let auth = AuthService::new(fakes.ports(), config(MfaConfig::builder(OTHER_KEY)))
         .await
         .expect("starts");
-    let password = auth.password().expect("password").clone();
-    let signed = password
-        .register(
-            crate::services::fixture::registration("root"),
-            Some(SETUP),
-            &client(),
-        )
-        .await
-        .expect("registers");
+    let password = auth.opaque().expect("password").clone();
+    let signed =
+        crate::services::fixture::register(&password, "root", crate::services::fixture::PASSWORD)
+            .await
+            .expect("registers");
     let root = auth.verify(signed.token.expose()).await.expect("verifies");
     let mfa = auth.mfa().expect("on").clone();
     let setup = mfa.begin(&root).await.expect("begins");
@@ -738,12 +730,14 @@ async fn a_rotated_key_still_opens_secrets_and_seals_them_again() {
     .expect("starts");
     let mfa = rotated.mfa().expect("on").clone();
     fakes.clock.advance(TimeDelta::seconds(30));
-    let outcome = rotated
-        .password()
-        .expect("password")
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("password");
+    let outcome = crate::services::fixture::sign_in(
+        rotated.opaque().expect("password"),
+        "root",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("password");
     mfa.verify(&challenge(outcome), &at(0), &client())
         .await
         .expect("previous key opens");
@@ -762,12 +756,14 @@ async fn a_rotated_key_still_opens_secrets_and_seals_them_again() {
         .await
         .expect("starts");
     fakes.clock.advance(TimeDelta::seconds(30));
-    let outcome = current
-        .password()
-        .expect("password")
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("password");
+    let outcome = crate::services::fixture::sign_in(
+        current.opaque().expect("password"),
+        "root",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("password");
     current
         .mfa()
         .expect("on")
@@ -791,6 +787,7 @@ async fn email_sign_in_takes_the_second_step_too() {
         .email(email)
         .mfa(MfaConfig::builder(KEY).build().expect("valid"))
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     let auth = AuthService::new(fakes.ports(), config)
@@ -853,19 +850,17 @@ async fn turning_mfa_off_downgrades_sessions_and_skips_every_check() {
     let on = AuthConfig::builder()
         .mfa(MfaConfig::builder(KEY).build().expect("valid"))
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     let auth = AuthService::new(fakes.ports(), on).await.expect("starts");
-    let signed = auth
-        .password()
-        .expect("password")
-        .register(
-            crate::services::fixture::registration("root"),
-            Some(SETUP),
-            &client(),
-        )
-        .await
-        .expect("registers");
+    let signed = crate::services::fixture::register(
+        auth.opaque().expect("password"),
+        "root",
+        crate::services::fixture::PASSWORD,
+    )
+    .await
+    .expect("registers");
     let root = auth.verify(signed.token.expose()).await.expect("verifies");
     let mfa = auth.mfa().expect("on").clone();
     let setup = mfa.begin(&root).await.expect("begins");
@@ -877,18 +872,21 @@ async fn turning_mfa_off_downgrades_sessions_and_skips_every_check() {
         .expect("confirms");
     let off = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     let auth = AuthService::new(fakes.ports(), off).await.expect("starts");
     assert!(auth.mfa().is_none());
     let principal = auth.verify(signed.token.expose()).await.expect("verifies");
     assert_eq!(principal.assurance, Assurance::Aal1);
-    let signed = auth
-        .password()
-        .expect("password")
-        .login("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("one factor while off");
+    let signed = crate::services::fixture::login(
+        auth.opaque().expect("password"),
+        "root",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("one factor while off");
     assert_eq!(signed.session.methods, vec![AuthMethod::Password]);
 }
 
@@ -1012,43 +1010,51 @@ async fn while_off_there_is_no_service_and_no_port_is_touched() {
         .email(email_settings())
         .vault(true)
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     let admin = crate::services::AdminService::new(ports.clone(), &config);
     let auth = AuthService::new(ports, config).await.expect("starts");
     assert!(auth.mfa().is_none());
-    let password = auth.password().expect("password sign-in").clone();
-    let signed = password
-        .register(
-            crate::services::fixture::registration("root"),
-            Some(SETUP),
-            &client(),
-        )
-        .await
-        .expect("registers");
-    let outcome = password
-        .sign_in("root", PASSWORD.to_owned(), &client())
+    let password = auth.opaque().expect("password sign-in").clone();
+    let signed =
+        crate::services::fixture::register(&password, "root", crate::services::fixture::PASSWORD)
+            .await
+            .expect("registers");
+    let outcome = crate::services::fixture::sign_in(&password, "root", PASSWORD, &client())
         .await
         .expect("signs in");
     assert!(matches!(outcome, SignIn::Session(_)));
     let root = auth.verify(signed.token.expose()).await.expect("verifies");
     assert_eq!(root.assurance, Assurance::Aal1);
     fakes.clock.advance(TimeDelta::hours(1));
-    let account =
-        NewAccount::new("alice", "alice", PASSWORD.to_owned(), Role::User).expect("valid account");
-    admin.create(&root, account).await.expect("no step-up");
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    password
-        .change_password(&root, PASSWORD.to_owned(), new, &client())
+    let account = Invitee::new("alice", "alice", Role::User).expect("valid invitee");
+    let invited = admin.invite(&root, account).await.expect("no step-up");
+    crate::services::fixture::enroll(&password, invited.token.expose(), PASSWORD)
         .await
-        .expect("no step-up");
-    password.revoke_others(&root).await.expect("revokes");
-    let alice = auth
-        .password()
-        .expect("password")
-        .login("alice", PASSWORD.to_owned(), &client())
+        .expect("enrolled");
+    crate::services::fixture::change(
+        &password,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await
+    .expect("no step-up");
+    auth.session_service()
+        .expect("sessions")
+        .revoke_others(&root)
         .await
-        .expect("signs in");
+        .expect("revokes");
+    let alice = crate::services::fixture::login(
+        auth.opaque().expect("password"),
+        "alice",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("signs in");
     admin
         .update(
             &root,
@@ -1109,6 +1115,7 @@ async fn while_on_the_ports_are_required() {
     let config = AuthConfig::builder()
         .mfa(MfaConfig::builder(KEY).build().expect("valid"))
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     let error = AuthService::new(ports, config)
@@ -1148,14 +1155,16 @@ async fn disable(harness: &Harness, user: UserId) {
 
 /// Replaces an account's password in storage directly, without revoking anything.
 async fn replace_password(harness: &Harness, user: UserId) {
-    crate::ports::UserRepository::set_password(
-        harness.fakes.store.as_ref(),
-        user,
-        "replaced-hash".to_owned(),
-        harness.fakes.clock.now(),
-    )
-    .await
-    .expect("replaced");
+    let record = crate::entities::NewRecord {
+        suite: crate::testing::FakeOpaque::SUITE.to_owned(),
+        server_key: harness.opaque.server_key().to_owned(),
+        identifier: b"replaced".to_vec(),
+        record: crate::testing::FakeOpaque::upload("a replaced password"),
+        at: harness.fakes.clock.now(),
+    };
+    crate::ports::OpaqueRepository::save(harness.fakes.store.as_ref(), user, record)
+        .await
+        .expect("replaced");
 }
 
 /// A role that requires a factor (managers) and an account `mgr` of it, created by `root`.
@@ -1191,13 +1200,7 @@ async fn finish_confirms_no_factor_once_the_sign_in_no_longer_stands() {
     let (harness, mfa, root, mgr) = manager().await;
     // A password reset revokes the challenge: the enrollment cannot finish.
     let (token, secret) = enrollment(&harness, &mfa, "mgr").await;
-    let reset = crate::services::UserChanges::new()
-        .password(Password::new("a brand new password".to_owned()).expect("valid"));
-    harness
-        .admin
-        .update(&root, mgr.id, reset)
-        .await
-        .expect("reset");
+    harness.admin.enroll(&root, mgr.id).await.expect("reset");
     assert!(harness.fakes.store.all_mfa_challenges().is_empty());
     let revoked = mfa
         .finish(&token, &code(&harness, &secret, 0), &client())
@@ -1302,22 +1305,26 @@ async fn security_revocations_close_the_open_challenges() {
     // A password change.
     open("root").await;
     let root = harness.principal(&first).await;
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    harness
-        .password
-        .change_password(&root, PASSWORD.to_owned(), new, &client())
-        .await
-        .expect("changed");
+    crate::services::fixture::change(
+        &harness.opaque,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await
+    .expect("changed");
     assert_eq!(challenges(), 0);
     // Signing out the other sessions.
     harness
-        .password
-        .sign_in("root", "a brand new password".to_owned(), &client())
+        .sign_in("root", "a brand new password")
         .await
         .expect("first step");
     assert_eq!(challenges(), 1);
     harness
-        .password
+        .auth
+        .session_service()
+        .expect("sessions")
         .revoke_others(&root)
         .await
         .expect("revoked");
@@ -1349,39 +1356,46 @@ async fn a_required_role_without_a_factor_enrolls_before_sensitive_operations() 
     // Registration signs in at once, without a factor.
     let first = harness.register("root").await.expect("registers");
     let root = harness.principal(&first).await;
-    let account = |name: &str| {
-        NewAccount::new(name, name, PASSWORD.to_owned(), Role::User).expect("valid account")
-    };
-    let create = harness.admin.create(&root, account("alice")).await;
+    let account = |name: &str| Invitee::new(name, name, Role::User).expect("valid invitee");
+    let create = harness.admin.invite(&root, account("alice")).await;
     assert!(matches!(create, Err(AuthError::MfaEnrollmentRequired)));
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    let change = harness
-        .password
-        .change_password(&root, PASSWORD.to_owned(), new, &client())
-        .await;
+    let change = crate::services::fixture::change(
+        &harness.opaque,
+        &root,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await;
     assert!(matches!(change, Err(AuthError::MfaEnrollmentRequired)));
     // Enrolling itself needs no step-up.
     enroll(&harness, &mfa, &root).await;
     let root = harness.principal(&first).await;
-    harness
+    let invited = harness
         .admin
-        .create(&root, account("alice"))
+        .invite(&root, account("alice"))
         .await
         .expect("enrolled and stepped up");
+    crate::services::fixture::enroll(&harness.opaque, invited.token.expose(), PASSWORD)
+        .await
+        .expect("enrolled");
     // With a factor, a stale session needs a step-up as before.
     harness.fakes.clock.advance(TimeDelta::minutes(11));
     let root = harness.principal(&first).await;
-    let stale = harness.admin.create(&root, account("bob")).await;
+    let stale = harness.admin.invite(&root, account("bob")).await;
     assert!(matches!(stale, Err(AuthError::StepUpRequired)));
     // A role that does not require a factor passes without one.
     let alice = harness.login("alice", PASSWORD).await.expect("signs in");
     let alice = harness.principal(&alice).await;
-    let new = Password::new("a brand new password".to_owned()).expect("valid");
-    harness
-        .password
-        .change_password(&alice, PASSWORD.to_owned(), new, &client())
-        .await
-        .expect("no factor required");
+    crate::services::fixture::change(
+        &harness.opaque,
+        &alice,
+        PASSWORD,
+        "a brand new password",
+        &client(),
+    )
+    .await
+    .expect("no factor required");
     // The summary says the policy applies only to the methods it covers.
     let me = harness.auth.me(&root).await.expect("me");
     assert!(
@@ -1523,22 +1537,20 @@ async fn an_unreadable_secret_is_an_internal_error_that_counts_no_failure() {
         AuthConfig::builder()
             .mfa(settings.build().expect("valid"))
             .setup_token(SETUP)
+            .opaque_setup(crate::testing::Fakes::SETUP)
             .build()
             .expect("valid config")
     };
     let auth = AuthService::new(fakes.ports(), config(MfaConfig::builder(OTHER_KEY)))
         .await
         .expect("starts");
-    let signed = auth
-        .password()
-        .expect("password")
-        .register(
-            crate::services::fixture::registration("root"),
-            Some(SETUP),
-            &client(),
-        )
-        .await
-        .expect("registers");
+    let signed = crate::services::fixture::register(
+        auth.opaque().expect("password"),
+        "root",
+        crate::services::fixture::PASSWORD,
+    )
+    .await
+    .expect("registers");
     let root = auth.verify(signed.token.expose()).await.expect("verifies");
     let mfa = auth.mfa().expect("on").clone();
     let setup = mfa.begin(&root).await.expect("begins");
@@ -1555,12 +1567,14 @@ async fn an_unreadable_secret_is_an_internal_error_that_counts_no_failure() {
         .await
         .expect("starts");
     fakes.clock.advance(TimeDelta::seconds(30));
-    let outcome = dropped
-        .password()
-        .expect("password")
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("first step");
+    let outcome = crate::services::fixture::sign_in(
+        dropped.opaque().expect("password"),
+        "root",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("first step");
     let token = challenge(outcome);
     for _ in 0..6 {
         let error = dropped

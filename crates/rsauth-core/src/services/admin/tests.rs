@@ -1,11 +1,11 @@
 //! `AdminService` rules: administrators only, every change revokes the user's sessions, a
-//! password reset unlocks, an explicit unlock, and the last-administrator guard.
+//! password reset (an enrollment) unlocks, an explicit unlock, and the last-administrator guard.
 
 use crate::entities::Principal;
 use crate::error::AuthError;
-use crate::services::fixture::{Harness, PASSWORD, WRONG};
-use crate::services::{NewAccount, SignedIn, UserChanges};
-use crate::values::{DisplayName, Page, Password, Role, UserId};
+use crate::services::fixture::{Harness, PASSWORD, WRONG, enroll};
+use crate::services::{Invitee, SignedIn, UserChanges};
+use crate::values::{DisplayName, Page, Role, UserId};
 
 fn is_last_administrator(error: &AuthError) -> bool {
     matches!(error, AuthError::LastAdministrator)
@@ -25,11 +25,12 @@ async fn every_operation_requires_an_administrator() {
     let (harness, root, alice) = with_alice(Role::Manager).await;
     let manager = harness.principal(&alice).await;
     let target = root.user_id;
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
+    let invitee = Invitee::new("bob", "Bob", Role::User).expect("valid");
     let errors = [
         harness.admin.list(&manager, Page::default()).await.err(),
         harness.admin.get(&manager, target).await.err(),
-        harness.admin.create(&manager, account).await.err(),
+        harness.admin.invite(&manager, invitee).await.err(),
+        harness.admin.enroll(&manager, target).await.err(),
         harness
             .admin
             .update(&manager, target, UserChanges::new().role(Role::User))
@@ -70,18 +71,17 @@ async fn pending_administrators_are_refused() {
 }
 
 #[tokio::test]
-async fn creates_accounts_with_a_temporary_password_and_a_role() {
+async fn invites_accounts_with_a_role() {
     let harness = Harness::start().await;
     let root = harness.root().await;
     let user = harness.create(&root, "Manny", Role::Manager).await;
     assert_eq!(user.role, Role::Manager);
     let signed = harness.login("manny", PASSWORD).await.expect("signed in");
     assert_eq!(harness.principal(&signed).await.role, Role::Manager);
-    let account =
-        NewAccount::new("MANNY", "Other", PASSWORD.to_owned(), Role::User).expect("valid");
+    let invitee = Invitee::new("MANNY", "Other", Role::User).expect("valid");
     let error = harness
         .admin
-        .create(&root, account)
+        .invite(&root, invitee)
         .await
         .expect_err("taken");
     assert!(matches!(error, AuthError::UsernameTaken), "{error:?}");
@@ -177,18 +177,24 @@ async fn a_password_reset_unlocks_and_revokes_sessions() {
     }
     let locked = harness.login("alice", PASSWORD).await.expect_err("locked");
     assert!(matches!(locked, AuthError::AccountLocked { .. }));
-    let password = Password::new("a temporary password".to_owned()).expect("valid");
-    let user = harness
+    let reset = harness
         .admin
-        .update(&root, alice.user.id, UserChanges::new().password(password))
+        .enroll(&root, alice.user.id)
         .await
         .expect("reset");
-    assert!(user.lockout.is_clear());
+    assert!(reset.user.lockout.is_clear());
     assert!(!harness.verifies(&alice).await);
     let error = harness.login("alice", PASSWORD).await.expect_err("old");
     assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
+    enroll(
+        &harness.opaque,
+        reset.token.expose(),
+        "a brand new password",
+    )
+    .await
+    .expect("enrolled");
     harness
-        .login("alice", "a temporary password")
+        .login("alice", "a brand new password")
         .await
         .expect("new password, no lock");
 }
@@ -320,18 +326,22 @@ async fn empty_changes_change_nothing() {
 async fn updating_a_missing_account_fails_with_not_found() {
     let harness = Harness::start().await;
     let root = harness.root().await;
-    for changes in [
-        UserChanges::new().role(Role::User),
-        UserChanges::new()
-            .password(Password::new("a temporary password".to_owned()).expect("valid")),
-    ] {
-        let error = harness
-            .admin
-            .update(&root, UserId::generate(), changes)
-            .await
-            .expect_err("missing");
-        assert!(matches!(error, AuthError::NotFound { .. }), "{error:?}");
-    }
+    let error = harness
+        .admin
+        .update(
+            &root,
+            UserId::generate(),
+            UserChanges::new().role(Role::User),
+        )
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::NotFound { .. }), "{error:?}");
+    let error = harness
+        .admin
+        .enroll(&root, UserId::generate())
+        .await
+        .expect_err("missing");
+    assert!(matches!(error, AuthError::NotFound { .. }), "{error:?}");
 }
 
 #[tokio::test]

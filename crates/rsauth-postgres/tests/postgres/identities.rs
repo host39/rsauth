@@ -8,15 +8,17 @@ use std::sync::Arc;
 use rsauth_core::testing::{FAKE_TENANT, FakeVerifier, Fakes};
 use rsauth_core::{
     AuthConfig, AuthError, AuthMethod, AuthService, IdentityKey, IdentityRepository,
-    MicrosoftConfig, Ports, Provider, RegisterPolicy, Role, UserPatch, UserRepository,
+    MicrosoftConfig, OpaqueRepository, Ports, Provider, RegisterPolicy, Role, UserPatch,
+    UserRepository,
 };
 use rsauth_postgres::{
-    SqlxIdentityRepository, SqlxReplayRepository, SqlxSessionRepository, SqlxUserRepository,
+    SqlxIdentityRepository, SqlxOpaqueRepository, SqlxReplayRepository, SqlxSessionRepository,
+    SqlxUserRepository,
 };
 use sqlx::PgPool;
 use tokio::task::JoinSet;
 
-use crate::support::{at, create, credential, new_user};
+use crate::support::{at, create, new_user, record};
 
 fn key(subject: &str) -> IdentityKey {
     IdentityKey {
@@ -130,7 +132,7 @@ async fn concurrent_first_sign_ins_with_one_username_link_one_account(pool: PgPo
 #[ignore = "requires Postgres: run make test-db"]
 async fn a_taken_username_links_nothing(pool: PgPool) {
     let (users, identities) = repositories(&pool);
-    create(&users, "jane", Role::User).await;
+    create(&pool, "jane", Role::User).await;
     let error = identities
         .link(&key("oid-jane"), new_user("JANE", Role::User), true)
         .await
@@ -160,8 +162,8 @@ async fn setup_is_claimed_once_across_methods(pool: PgPool) {
         registration: Signups::Off,
         setup_token_ok: true,
     };
-    let root = users
-        .register(new_user("root", Role::User), credential("hash"), first)
+    let root = SqlxOpaqueRepository::new(pool.clone())
+        .sign_up(new_user("root", Role::User), record(1, 0), first)
         .await
         .expect("first administrator");
     assert_eq!(root.role, Role::Administrator);
@@ -197,7 +199,7 @@ async fn claim_makes_an_approved_administrator(pool: PgPool) {
 #[ignore = "requires Postgres: run make test-db"]
 async fn approval_clears_pending_and_pending_administrators_do_not_count(pool: PgPool) {
     let (users, identities) = repositories(&pool);
-    let root = create(&users, "root", Role::Administrator).await;
+    let root = create(&pool, "root", Role::Administrator).await;
     let (jane, _) = identities
         .link(
             &key("oid-jane"),
@@ -247,7 +249,7 @@ async fn approval_clears_pending_and_pending_administrators_do_not_count(pool: P
 #[ignore = "requires Postgres: run make test-db"]
 async fn deleting_an_account_removes_its_links(pool: PgPool) {
     let (users, identities) = repositories(&pool);
-    create(&users, "root", Role::Administrator).await;
+    create(&pool, "root", Role::Administrator).await;
     let (jane, _) = identities
         .link(&key("oid-jane"), new_user("jane", Role::User), false)
         .await
@@ -280,7 +282,6 @@ async fn microsoft_sign_in_runs_on_postgres(pool: PgPool) {
     let ports = Ports::new(
         Arc::new(SqlxUserRepository::new(pool.clone())),
         Arc::new(SqlxSessionRepository::new(pool.clone())),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )
@@ -339,7 +340,6 @@ async fn oidc_sign_in_links_by_issuer_and_subject_and_issues_sessions(pool: PgPo
     let ports = Ports::new(
         Arc::new(SqlxUserRepository::new(pool.clone())),
         Arc::new(SqlxSessionRepository::new(pool.clone())),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )

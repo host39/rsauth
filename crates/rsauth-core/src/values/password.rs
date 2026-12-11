@@ -1,4 +1,5 @@
-//! `Password`: a plaintext password on its way to the hasher.
+//! `Password`: the password policy, which the OPAQUE client applies before it registers a
+//! password (the server never sees the password).
 
 use std::fmt;
 
@@ -8,8 +9,7 @@ use crate::error::{AuthError, AuthResult};
 /// log line or an error message by accident.
 ///
 /// [`Password::new`] applies the password policy (12 to 256 bytes) and is for passwords being
-/// set. [`Password::candidate`] skips it and is for sign-in attempts, so accounts keep working if
-/// the policy tightens later.
+/// set. Sign-in skips it, so accounts keep working if the policy tightens later.
 #[derive(Clone)]
 pub struct Password(String);
 
@@ -34,12 +34,7 @@ impl Password {
         Ok(Self(value))
     }
 
-    /// A password typed at sign-in, checked against a stored hash only.
-    pub fn candidate(value: String) -> Self {
-        Self(value)
-    }
-
-    /// The plaintext, for the hasher only.
+    /// The plaintext, for the OPAQUE client only.
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -69,11 +64,6 @@ mod tests {
         assert_eq!(long.to_string(), "Password must be at most 256 bytes long.");
         // Four characters but sixteen bytes: the policy counts bytes.
         assert!(Password::new("😀😀😀😀".to_owned()).is_ok());
-    }
-
-    #[test]
-    fn candidates_skip_the_policy() {
-        assert_eq!(Password::candidate("short".to_owned()).expose(), "short");
     }
 
     #[test]

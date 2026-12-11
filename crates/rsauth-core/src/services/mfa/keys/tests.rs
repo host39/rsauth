@@ -97,8 +97,7 @@ async fn register(mfa: &MfaService, principal: &Principal, key: &SoftKey) -> Pas
 
 async fn sign_in(harness: &Harness, username: &str) -> SignIn {
     harness
-        .password
-        .sign_in(username, PASSWORD.to_owned(), &client())
+        .sign_in(username, PASSWORD)
         .await
         .expect("correct password")
 }
@@ -649,10 +648,9 @@ async fn enrollment_plants_no_key_once_the_challenge_no_longer_stands() {
     let root = harness.root().await;
     let alice = harness.create(&root, "alice", Role::Manager).await;
     let start = |harness: &Harness| {
-        let password = harness.password.clone();
+        let password = harness.opaque.clone();
         async move {
-            match password
-                .sign_in("alice", PASSWORD.to_owned(), &client())
+            match crate::services::fixture::sign_in(&password, "alice", PASSWORD, &client())
                 .await
                 .expect("signs in")
             {
@@ -789,6 +787,7 @@ async fn turning_keys_off_keeps_the_second_step_of_key_accounts() {
     let root = harness.root().await;
     register(&mfa, &root, &SoftKey::new("blue")).await;
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .mfa(MfaConfig::builder(KEY).build().expect("valid"))
         .setup_token(crate::services::fixture::SETUP)
         .build()
@@ -798,12 +797,14 @@ async fn turning_keys_off_keeps_the_second_step_of_key_accounts() {
         .expect("starts");
     let mfa = auth.mfa().expect("on");
     assert!(!mfa.webauthn());
-    let outcome = auth
-        .password()
-        .expect("password")
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("signs in");
+    let outcome = crate::services::fixture::sign_in(
+        auth.opaque().expect("password"),
+        "root",
+        PASSWORD,
+        &client(),
+    )
+    .await
+    .expect("signs in");
     let (challenge, factors) = token(outcome);
     assert!(
         factors.is_empty(),
@@ -833,6 +834,7 @@ async fn while_keys_are_off_a_stored_key_is_not_the_last_factor() {
         .await
         .expect("confirms");
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .mfa(
             MfaConfig::builder(KEY)
                 .required_roles(vec![Role::Administrator])
@@ -918,6 +920,7 @@ async fn while_keys_are_off_no_key_port_is_touched() {
         .passkeys(Arc::new(SealedKeys))
         .webauthn(Arc::new(SealedKeys));
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .mfa(MfaConfig::builder(KEY).build().expect("valid"))
         .setup_token(crate::services::fixture::SETUP)
         .build()
@@ -927,15 +930,11 @@ async fn while_keys_are_off_no_key_port_is_touched() {
         .expect("starts");
     let mfa = auth.mfa().expect("on").clone();
     assert!(!mfa.webauthn());
-    let password = auth.password().expect("password").clone();
-    let signed = password
-        .register(
-            crate::services::fixture::registration("root"),
-            Some(crate::services::fixture::SETUP),
-            &client(),
-        )
-        .await
-        .expect("registers");
+    let password = auth.opaque().expect("password").clone();
+    let signed =
+        crate::services::fixture::register(&password, "root", crate::services::fixture::PASSWORD)
+            .await
+            .expect("registers");
     let root = auth.verify(signed.token.expose()).await.expect("verifies");
     let setup = mfa.begin(&root).await.expect("begins");
     let secret = decode(&setup.secret);
@@ -960,8 +959,7 @@ async fn while_keys_are_off_no_key_port_is_touched() {
         summary.factors,
         [FactorKind::Totp, FactorKind::RecoveryCode]
     );
-    let outcome = password
-        .sign_in("root", PASSWORD.to_owned(), &client())
+    let outcome = crate::services::fixture::sign_in(&password, "root", PASSWORD, &client())
         .await
         .expect("signs in");
     let (challenge, _) = token(outcome);
@@ -1001,6 +999,7 @@ async fn while_keys_are_on_their_ports_are_required() {
     let mut ports = fakes.ports();
     ports.webauthn = None;
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .mfa(
             MfaConfig::builder(KEY)
                 .webauthn(relying_party())

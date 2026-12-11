@@ -1,10 +1,10 @@
 //! RsAuth domain layer: value objects, entities, ports, services, and `AuthError`.
 //!
 //! Services hold their ports as `Arc<dyn Trait>` (bundled in [`Ports`]). Adapter crates implement
-//! the ports (`rsauth-crypto` for password hashing and session tokens, `rsauth-postgres` for
+//! the ports (`rsauth-crypto` for session tokens and keyed hashes, `rsauth-postgres` for
 //! storage, `rsauth-microsoft` for Microsoft access tokens, `rsauth-oidc` for OpenID Connect ID
 //! tokens), and the `rsauth` facade wires them together. Mail goes out through the application's
-//! [`Mailer`]. Each sign-in method has its own service ([`PasswordService`],
+//! [`Mailer`]. Each sign-in method has its own service ([`OpaqueService`] for passwords,
 //! [`MicrosoftService`], [`OidcService`], [`EmailService`]), built only while the configuration
 //! enables it; [`SessionService`] serves the sessions of password, OpenID Connect, and email
 //! sign-in.
@@ -33,8 +33,7 @@ pub mod values;
 pub use crate::config::{
     AuthConfig, AuthConfigBuilder, ConfigError, EmailBuilder, EmailConfig, MfaBuilder, MfaConfig,
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
-    OidcConfig, PasswordProtocol, SignupBuilder, SignupConfig, Signups, WebAuthnBuilder,
-    WebAuthnConfig,
+    OidcConfig, SignupBuilder, SignupConfig, Signups, WebAuthnBuilder, WebAuthnConfig,
 };
 pub use crate::entities::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
@@ -43,26 +42,24 @@ pub use crate::entities::{
 };
 pub use crate::entities::{
     Admission, Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
-    MAX_NOTE_CHARS, MfaChallenge, MfaPurpose, NewPassword, NewRecord, NewUser, OpaqueEnrollment,
-    OpaquePurpose, OpaqueRecord, OpaqueState, PasswordCredential, Principal, Provider, Purpose,
-    RegisterPolicy, Reservation, Session, SignupRequest, Subject, TotpFactor, User, UserPatch,
-    Vault, VaultStatus, Verdict,
+    MAX_NOTE_CHARS, MfaChallenge, MfaPurpose, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
+    OpaqueRecord, OpaqueState, Principal, Provider, Purpose, RegisterPolicy, Reservation, Session,
+    SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus, Verdict,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
     Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
     Mailer, MfaCrypto, MfaRepository, OpaqueRepository, OpaqueServer, PasskeyRepository,
-    PasskeyVerifier, PasswordHasher, Ports, ReplayRepository, SessionRepository, SignupRepository,
-    SystemClock, TokenIssuer, UserRepository, VaultRepository,
+    PasskeyVerifier, Ports, ReplayRepository, SessionRepository, SignupRepository, SystemClock,
+    TokenIssuer, UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
     AdminService, AuthService, Decided, Delivery, EmailService, Enrollment, Invitee, KdfInput,
-    LoginGuard, MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewAccount, NewVault,
-    Notice, OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, PasswordService,
-    RateLimiter, RecoveryService, Registration, Review, Rotation, SessionService, SetupStatus,
-    SignIn, SignedIn, SignupInput, SignupService, Slot, SlotInput, TotpSetup, UserChanges,
-    VaultChange, VaultService,
+    LoginGuard, MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewVault, Notice,
+    OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, RateLimiter,
+    RecoveryService, Review, Rotation, SessionService, SetupStatus, SignIn, SignedIn, SignupInput,
+    SignupService, Slot, SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,

@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use crate::support::{at, create};
 
 async fn account(pool: &PgPool, name: &str) -> User {
-    create(&SqlxUserRepository::new(pool.clone()), name, Role::User).await
+    create(pool, name, Role::User).await
 }
 
 fn key(user: UserId, seed: u8) -> Passkey {

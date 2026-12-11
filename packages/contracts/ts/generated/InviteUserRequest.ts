@@ -2,8 +2,7 @@
 import type { UserRole } from "./UserRole";
 
 /**
- * `POST /admin/users/invite`, while the server runs OPAQUE (`AUTH_PASSWORD_PROTOCOL` is
- * `opaque` or `both`): an account without a password, which the person sets with the
+ * `POST /admin/users/invite`: an account without a password, which the person sets with the
  * enrollment in the answer.
  */
 export type InviteUserRequest = { 

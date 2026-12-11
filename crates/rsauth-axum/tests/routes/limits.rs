@@ -17,8 +17,8 @@ async fn public_routes_are_rate_limited_per_client_ip() {
     limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
     assert_eq!(limited.headers["retry-after"], "30");
     assert_eq!(limited.body["details"]["retryAfterSecs"], 30);
-    // Login and registration share the bucket.
-    app.send(post("/auth/login").json(json!({ "username": "root", "password": PASSWORD })))
+    // Sign-in shares the bucket.
+    app.sign_in("root", PASSWORD)
         .await
         .assert_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
     // Another client has its own bucket.
@@ -33,7 +33,8 @@ async fn public_routes_are_rate_limited_per_client_ip() {
 
 #[tokio::test]
 async fn signed_in_routes_are_not_rate_limited() {
-    let app = App::with(AuthConfig::builder().rate_limit_per_minute(1)).await;
+    // Two public requests: the start and the finish of the registration.
+    let app = App::with(AuthConfig::builder().rate_limit_per_minute(2)).await;
     let token = app.root().await;
     for _ in 0..5 {
         let reply = app.send(get("/auth/me").token(&token)).await;
@@ -90,11 +91,10 @@ async fn trusted_proxies_pass_the_client_address_on() {
 async fn repeated_wrong_passwords_lock_the_account_with_retry_after() {
     let app = App::with(AuthConfig::builder().lockout_threshold(2)).await;
     app.root().await;
-    let wrong = || post("/auth/login").json(json!({ "username": "root", "password": WRONG }));
-    app.send(wrong())
+    app.sign_in("root", WRONG)
         .await
         .assert_error(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS");
-    let locked = app.send(wrong()).await;
+    let locked = app.sign_in("root", WRONG).await;
     locked.assert_error(StatusCode::TOO_MANY_REQUESTS, "ACCOUNT_LOCKED");
     assert_eq!(locked.headers["retry-after"], "900");
     assert_eq!(
@@ -102,14 +102,10 @@ async fn repeated_wrong_passwords_lock_the_account_with_retry_after() {
         "Too many failed sign-in attempts. Try again in 15 minutes."
     );
     // Even the correct password is refused while the lock lasts.
-    let correct = app
-        .send(post("/auth/login").json(json!({ "username": "root", "password": PASSWORD })))
-        .await;
+    let correct = app.sign_in("root", PASSWORD).await;
     correct.assert_error(StatusCode::TOO_MANY_REQUESTS, "ACCOUNT_LOCKED");
     app.fakes.clock.advance(TimeDelta::minutes(15));
-    let later = app
-        .send(post("/auth/login").json(json!({ "username": "root", "password": PASSWORD })))
-        .await;
+    let later = app.sign_in("root", PASSWORD).await;
     assert_eq!(later.status, StatusCode::OK);
 }
 
@@ -120,13 +116,11 @@ async fn too_many_failures_from_one_client_answer_429() {
         .lockout_threshold(10);
     let app = App::with(config).await;
     for username in ["ghost_one", "ghost_two"] {
-        app.send(post("/auth/login").json(json!({ "username": username, "password": WRONG })))
+        app.sign_in(username, WRONG)
             .await
             .assert_error(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS");
     }
-    let limited = app
-        .send(post("/auth/login").json(json!({ "username": "ghost_three", "password": WRONG })))
-        .await;
+    let limited = app.sign_in("ghost_three", WRONG).await;
     limited.assert_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
     assert_eq!(limited.headers["retry-after"], "900");
 }
@@ -141,9 +135,9 @@ async fn error_bodies_echo_the_request_id() {
     assert_eq!(reply.body["requestId"], "req-42");
     let reply = app
         .send(
-            post("/auth/login")
+            post("/auth/opaque/login/start")
                 .header("x-request-id", "req-43")
-                .json(json!({ "username": "nobody", "password": WRONG })),
+                .json(json!({ "username": "nobody", "credentialRequest": "not base64url!" })),
         )
         .await;
     assert_eq!(reply.body["requestId"], "req-43");

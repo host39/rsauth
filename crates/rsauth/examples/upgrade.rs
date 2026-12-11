@@ -11,10 +11,10 @@
 //!   upgraded schema (an administrator confirms an address and signs in with it), and that the
 //!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
 //!   and still accepts a change, that the account `seed` gave an authenticator app still
-//!   takes the second step (with a recovery code), and that the account `seed` moved to OPAQUE
-//!   still signs in with it (and not with its old classic password). It checks under the
-//!   default `classic` password protocol first (what every release before OPAQUE ran), then
-//!   under `both`.
+//!   takes the second step (with a recovery code), and that the OPAQUE account `seed` wrote
+//!   still signs in with the export key it had. Passwords are OPAQUE only: the classic passwords
+//!   of a manifest before format 8 are gone after the upgrade, so `check` then only makes sure
+//!   that no such password signs in and that the accounts and their factors are kept.
 //!
 //! The upgrade job runs `seed` from the previous release tag and `check` from the current code,
 //! so the command line, the variables, and the manifest are a contract between releases: `check`
@@ -35,15 +35,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rsauth::opaque::{ClientError, Login, Registration};
 use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, MfaCipher, MfaCrypto, Provider};
 use rsauth::testing::FakeKeys;
 use rsauth::vault::{
     Header, KdfParams, Keys, RecoveryKey, Secret, Slot, encoding, new_id, new_prf_salt, prf, unlock,
 };
 use rsauth::{
-    AuthConfig, AuthError, AuthMethod, AuthResult, AuthService, ClientInfo, KdfInput, NewAccount,
-    NewVault, Page, PasswordService, Principal, Registration, Role, RsAuth, SignIn, SlotInput,
-    UserChanges, UserId, Vault, VaultChange,
+    AuthConfig, AuthError, AuthMethod, AuthResult, AuthService, ClientInfo, Invitee, KdfInput,
+    NewVault, Page, Principal, Role, RsAuth, SignIn, SignedIn, SlotInput, User, UserChanges,
+    UserId, Vault, VaultChange,
 };
 use serde_json::{Value, json};
 use sqlx::migrate::MigrateDatabase;
@@ -61,8 +62,13 @@ const DATABASE_PREFIX: &str = "rsauth_upgrade";
 /// The manifest shape this version writes. `check` reads this one and every older one: format 2
 /// added `microsoft`, format 3 added `vault`, format 4 added `mfa`, format 5 added `passkeys`,
 /// format 6 added `opaque`, format 7 added a security key slot bound to a relying party id
-/// (`securityKeySlot`, `prfOutput`, `rpId`) to `vault`.
-const FORMAT: u64 = 7;
+/// (`securityKeySlot`, `prfOutput`, `rpId`) to `vault`, and from format 8 every sample password
+/// is an OPAQUE one (before, all but the `opaque` account's were classic, which the upgrade to
+/// OPAQUE only drops).
+const FORMAT: u64 = 8;
+
+/// The first format whose sample passwords are all OPAQUE.
+const OPAQUE_FORMAT: u64 = 8;
 
 /// The relying party id of the vault's security key slot.
 const VAULT_RP_ID: &str = "vault.example.com";
@@ -71,7 +77,8 @@ const VAULT_RP_ID: &str = "vault.example.com";
 /// must use the same one, since every OPAQUE record depends on it.
 const OPAQUE_SETUP: &str = "JYECVYFdCsHAos_EmeuQGky0pZxZeRSlbmAHV0pzQr-a9aBpkT27OgG9NumxdzHu5fF8VksHEowaP4FKj4uqmRken_qYbJG0Lv_s1UH0nLu2S8Tke4oK1XQx6EokDvUF0nXdaUVu8uR-iL4-UJ8KQXd5LAPNofD0fQuEvjVs4Ss";
 
-/// The account `seed` moves from its classic password to OPAQUE.
+/// The account whose OPAQUE export key `seed` records (before format 8, the account it moved
+/// from a classic password to OPAQUE).
 const OPAQUE_ACCOUNT: &str = "oblivious";
 
 /// The two-factor key of the harness (`AUTH_MFA_KEY`, test data): `seed` and `check` must use the
@@ -101,7 +108,7 @@ const VAULT_PASSPHRASE: &str = "upgrade vault sample passphrase";
 const LOCKOUT_THRESHOLD: usize = 2;
 
 /// The sample accounts: username, role, and the state `seed` leaves them in. The first one
-/// registers with the setup token and creates the others.
+/// registers with the setup token and invites the others, who enroll their passwords.
 const ACCOUNTS: [(&str, Role, &str); 5] = [
     ("admin", Role::Administrator, "active"),
     ("manager", Role::Manager, "active"),
@@ -183,10 +190,9 @@ impl IdentityVerifier for SampleVerifier {
     }
 }
 
-/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`],
-/// security keys through `FakeKeys`, and the password protocol `protocol` (`both` for `seed`
-/// and the full check, `classic` for the check as an application that never turned OPAQUE on).
-async fn facade(pool: &PgPool, env: &[(&str, &str)], protocol: &str) -> Result<RsAuth> {
+/// The facade on `pool` with both sign-in methods, Microsoft through [`SampleVerifier`], and
+/// security keys through `FakeKeys`.
+async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
     env.insert("AUTH_METHODS", "password,microsoft");
     env.insert("AUTH_VAULT", "true");
@@ -197,7 +203,6 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)], protocol: &str) -> Result<R
     env.insert("AUTH_WEBAUTHN_ORIGINS", RP_ORIGIN);
     env.insert("AUTH_MICROSOFT_TENANT_ID", MICROSOFT_TENANT);
     env.insert("AUTH_MICROSOFT_CLIENT_ID", MICROSOFT_CLIENT);
-    env.insert("AUTH_PASSWORD_PROTOCOL", protocol);
     env.insert("AUTH_OPAQUE_SETUP", OPAQUE_SETUP);
     Ok(RsAuth::builder()
         .pool(pool.clone())
@@ -208,10 +213,87 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)], protocol: &str) -> Result<R
         .await?)
 }
 
-fn passwords(auth: &RsAuth) -> Result<&PasswordService> {
-    Ok(auth
-        .password()
-        .ok_or("upgrade.config.invalid password sign-in is off")?)
+/// Registers `username` with its sample password and the setup token over OPAQUE, with the
+/// facade's Rust client.
+async fn register(auth: &RsAuth, username: &str) -> Result<SignedIn> {
+    let opaque = auth
+        .opaque()
+        .ok_or("upgrade.config.invalid password sign-in is off")?;
+    let secret = password(username);
+    let (registration, request) = Registration::start(&secret)?;
+    let step = opaque.register_start(username, &request).await?;
+    let registered = registration.finish(&secret, &step.response)?;
+    Ok(opaque
+        .register_finish(
+            step.token.expose(),
+            username,
+            Some(SETUP_TOKEN),
+            &registered.upload,
+            &client(),
+        )
+        .await?)
+}
+
+/// An account `admin` invites with `role`, which enrolls its sample password. Returns it with
+/// the export key of the password.
+async fn create(
+    auth: &RsAuth,
+    admin: &Principal,
+    username: &str,
+    role: Role,
+) -> Result<(User, Vec<u8>)> {
+    let opaque = auth
+        .opaque()
+        .ok_or("upgrade.config.invalid password sign-in is off")?;
+    let invitee = Invitee::new(username, "Sample account", role)?;
+    let enrollment = auth.admin().invite(admin, invitee).await?;
+    let secret = password(username);
+    let (registration, request) = Registration::start(&secret)?;
+    let step = opaque
+        .enroll_start(enrollment.token.expose(), &request)
+        .await?;
+    let registered = registration.finish(&secret, &step.response)?;
+    opaque
+        .enroll_finish(step.token.expose(), &registered.upload)
+        .await?;
+    Ok((enrollment.user, registered.export_key.to_vec()))
+}
+
+/// Signs in with `secret` over OPAQUE: the server's refusal, `Ok(None)` when the client finds
+/// the password wrong (it then sends nothing, as a browser would), or the outcome.
+async fn sign_in(
+    auth: &RsAuth,
+    username: &str,
+    secret: &str,
+) -> Result<AuthResult<Option<SignIn>>> {
+    let opaque = auth
+        .opaque()
+        .ok_or("upgrade.config.invalid password sign-in is off")?;
+    let client = client();
+    let (login, request) = Login::start(secret)?;
+    let step = match opaque.login_start(username, &request, &client).await {
+        Ok(step) => step,
+        Err(error) => return Ok(Err(error)),
+    };
+    let logged = match login.finish(secret, &step.response) {
+        Ok(logged) => logged,
+        Err(ClientError::Rejected) => return Ok(Ok(None)),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(opaque
+        .login_finish(step.token.expose(), &logged.finalization, &client)
+        .await
+        .map(Some))
+}
+
+/// A sign-in with `secret` that must give a session without a second step.
+async fn login(auth: &RsAuth, username: &str, secret: &str) -> Result<SignedIn> {
+    match sign_in(auth, username, secret).await? {
+        Ok(Some(SignIn::Session(signed))) => Ok(*signed),
+        Ok(Some(_)) => Err(format!("upgrade.failed {username} needs a second step").into()),
+        Ok(None) => Err(format!("upgrade.failed the password of {username} is wrong").into()),
+        Err(error) => Err(format!("upgrade.failed sign-in of {username}: {error}").into()),
+    }
 }
 
 /// Every sample account signs in with its own password.
@@ -235,7 +317,11 @@ fn code<T>(result: &AuthResult<T>) -> Option<&'static str> {
     result.as_ref().err().map(|error| error.code())
 }
 
-fn expect_code<T>(result: &AuthResult<T>, expected: &str, username: &str) -> Result {
+fn expect_code<T: std::fmt::Debug>(
+    result: &AuthResult<T>,
+    expected: &str,
+    username: &str,
+) -> Result {
     match code(result) {
         Some(found) if found == expected => Ok(()),
         found => Err(format!(
@@ -275,24 +361,16 @@ async fn seed(url: &str, manifest: &Path) -> Result {
         // Long enough that the locks still hold when `check` runs.
         ("AUTH_LOCKOUT_MINUTES", "720"),
     ];
-    let auth = facade(&pool, &env, "both").await?;
+    let auth = facade(&pool, &env).await?;
     let service = auth.service();
-    let password_service = passwords(&auth)?;
-    let client = client();
 
     let (first, _, _) = ACCOUNTS[0];
-    let registered = password_service
-        .register(
-            Registration::new(first, "Sample administrator", password(first))?,
-            Some(SETUP_TOKEN),
-            &client,
-        )
-        .await?;
+    let registered = register(&auth, first).await?;
     let admin = service.verify(registered.token.expose()).await?;
     let mut ids = HashMap::from([(first, registered.user.id)]);
     let mut sessions = vec![json!({ "username": first, "token": registered.token.expose() })];
     seed_accounts(&auth, &admin, &mut ids, &mut sessions).await?;
-    lock_unknown(password_service, &client).await?;
+    lock_unknown(&auth).await?;
     let microsoft = seed_microsoft(service).await?;
     let vault = seed_vault(&auth, &admin, first).await?;
     let mfa = seed_mfa(&auth, &admin).await?;
@@ -319,24 +397,19 @@ async fn seed_accounts(
     ids: &mut HashMap<&'static str, UserId>,
     sessions: &mut Vec<Value>,
 ) -> Result {
-    let password_service = passwords(auth)?;
-    let client = client();
     for (username, role, state) in &ACCOUNTS[1..] {
-        let account = NewAccount::new(username, "Sample account", password(username), *role)?;
-        let user = auth.admin().create(admin, account).await?;
+        let (user, _) = create(auth, admin, username, *role).await?;
         ids.insert(*username, user.id);
         match *state {
             "active" => {
-                let signed = password_service
-                    .login(username, password(username), &client)
-                    .await?;
+                let signed = login(auth, username, &password(username)).await?;
                 sessions.push(json!({ "username": username, "token": signed.token.expose() }));
             }
             "disabled" => {
                 let changes = UserChanges::new().disabled(true);
                 auth.admin().update(admin, user.id, changes).await?;
             }
-            "locked" => lock(password_service, username, &client).await?,
+            "locked" => lock(auth, username).await?,
             other => return Err(format!("upgrade.seed.failed unknown state {other}").into()),
         }
     }
@@ -359,7 +432,8 @@ async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
 struct Factors {
     mfa: Vec<Value>,
     passkeys: Vec<Value>,
-    /// The account moved to OPAQUE (a password protocol, written here to keep `write` short).
+    /// The account whose export key `seed` records (a password, written here to keep `write`
+    /// short).
     opaque: Vec<Value>,
 }
 
@@ -588,16 +662,8 @@ async fn seed_mfa(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
         .mfa()
         .ok_or("upgrade.config.invalid two-factor is off")?;
     let client = client();
-    let account = NewAccount::new(
-        MFA_ACCOUNT,
-        "Sample account",
-        password(MFA_ACCOUNT),
-        Role::User,
-    )?;
-    auth.admin().create(admin, account).await?;
-    let signed = passwords(auth)?
-        .login(MFA_ACCOUNT, password(MFA_ACCOUNT), &client)
-        .await?;
+    create(auth, admin, MFA_ACCOUNT, Role::User).await?;
+    let signed = login(auth, MFA_ACCOUNT, &password(MFA_ACCOUNT)).await?;
     let caller = auth.service().verify(signed.token.expose()).await?;
     let setup = mfa.begin(&caller).await?;
     let secret = base32(&setup.secret)?;
@@ -620,16 +686,8 @@ async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
         .mfa()
         .ok_or("upgrade.config.invalid two-factor is off")?;
     let client = client();
-    let account = NewAccount::new(
-        KEY_ACCOUNT,
-        "Sample account",
-        password(KEY_ACCOUNT),
-        Role::User,
-    )?;
-    auth.admin().create(admin, account).await?;
-    let signed = passwords(auth)?
-        .login(KEY_ACCOUNT, password(KEY_ACCOUNT), &client)
-        .await?;
+    create(auth, admin, KEY_ACCOUNT, Role::User).await?;
+    let signed = login(auth, KEY_ACCOUNT, &password(KEY_ACCOUNT)).await?;
     let caller = auth.service().verify(signed.token.expose()).await?;
     let (credential, public) = (
         b"upgrade-sample-key".as_slice(),
@@ -656,60 +714,37 @@ async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
     })])
 }
 
-/// Creates [`OPAQUE_ACCOUNT`] with a classic password and moves it to OPAQUE with the facade's
-/// Rust client. Returns its manifest entry.
+/// Creates [`OPAQUE_ACCOUNT`], which enrolls its password with the facade's Rust client.
+/// Returns its manifest entry, with the export key the password gives.
 async fn seed_opaque(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
-    let opaque = auth
-        .opaque()
-        .ok_or("upgrade.config.invalid OPAQUE is off")?;
-    let client = client();
-    let secret = password(OPAQUE_ACCOUNT);
-    let account = NewAccount::new(OPAQUE_ACCOUNT, "Sample account", secret.clone(), Role::User)?;
-    auth.admin().create(admin, account).await?;
-    let signed = passwords(auth)?
-        .login(OPAQUE_ACCOUNT, secret.clone(), &client)
-        .await?;
-    let caller = auth.service().verify(signed.token.expose()).await?;
-    let (registration, request) = rsauth::opaque::Registration::start(&secret)?;
-    let step = opaque
-        .upgrade_start(&caller, secret.clone(), &request, &client)
-        .await?;
-    let registered = registration.finish(&secret, &step.response)?;
-    opaque
-        .upgrade_finish(&caller, step.token.expose(), &registered.upload)
-        .await?;
+    let (user, export_key) = create(auth, admin, OPAQUE_ACCOUNT, Role::User).await?;
     Ok(vec![json!({
         "username": OPAQUE_ACCOUNT,
-        "password": secret,
-        "id": caller.user_id.to_string(),
-        "exportKey": encoding::encode(&registered.export_key),
+        "password": password(OPAQUE_ACCOUNT),
+        "id": user.id.to_string(),
+        "exportKey": encoding::encode(&export_key),
     })])
 }
 
 /// Locks the usernames without an account.
-async fn lock_unknown(service: &PasswordService, client: &ClientInfo) -> Result {
+async fn lock_unknown(auth: &RsAuth) -> Result {
     for username in UNKNOWN_LOCKED {
-        lock(service, username, client).await?;
+        lock(auth, username).await?;
     }
     Ok(())
 }
 
 /// Fails sign-in until the lockout holds, then makes sure even the right password is refused.
-async fn lock(service: &PasswordService, username: &str, client: &ClientInfo) -> Result {
+async fn lock(auth: &RsAuth, username: &str) -> Result {
     for _ in 0..LOCKOUT_THRESHOLD {
-        let attempt = service
-            .login(username, WRONG_PASSWORD.to_owned(), client)
-            .await;
-        if !matches!(
-            code(&attempt),
-            Some("INVALID_CREDENTIALS" | "ACCOUNT_LOCKED")
-        ) {
+        let attempt = sign_in(auth, username, WRONG_PASSWORD).await?;
+        if !matches!(attempt, Ok(None)) && code(&attempt) != Some("ACCOUNT_LOCKED") {
             return Err(
                 format!("upgrade.seed.failed wrong password of {username} was accepted").into(),
             );
         }
     }
-    let refused = service.login(username, password(username), client).await;
+    let refused = sign_in(auth, username, &password(username)).await?;
     expect_code(&refused, "ACCOUNT_LOCKED", username)
 }
 
@@ -740,19 +775,16 @@ async fn open(url: &str, manifest: &Path) -> Result<(PgPool, Value)> {
 
 async fn check(url: &str, manifest: &Path) -> Result {
     let (pool, manifest) = open(url, manifest).await?;
-    let client = client();
-    check_classic(&pool, &manifest, &client).await?;
-    let auth = facade(&pool, &[], "both").await?;
+    let auth = facade(&pool, &[]).await?;
     let service = auth.service();
-    let password_service = passwords(&auth)?;
 
     check_sessions(service, &manifest).await?;
-    let admin = check_accounts(service, password_service, &manifest, &client).await?;
-    check_unknown(password_service, &manifest, &client).await?;
+    let admin = check_accounts(&auth, &manifest).await?;
+    check_unknown(&auth, &manifest).await?;
     check_microsoft(service, &manifest).await?;
     check_vault(&auth, &manifest).await?;
-    check_mfa(&auth, &manifest).await?;
-    check_passkeys(&auth, &manifest).await?;
+    check_mfa(&auth, &admin, &manifest).await?;
+    check_passkeys(&auth, &admin, &manifest).await?;
     check_opaque(&auth, &manifest).await?;
     check_total(&auth, &admin, &manifest).await?;
     check_email(&pool, &admin).await?;
@@ -765,31 +797,6 @@ async fn check(url: &str, manifest: &Path) -> Result {
         version = rsauth::VERSION,
         "upgrade.check.done"
     );
-    Ok(())
-}
-
-/// The upgraded database under the default `classic` protocol, as an application that never
-/// turned OPAQUE on (every release before OPAQUE seeded under it): sessions verify, accounts sign
-/// in with their classic passwords in their states, locked usernames stay locked, no account is
-/// lost, and an account moved to OPAQUE has no classic password to fall back to. Only checks that
-/// change nothing the full check under `both` reads afterwards.
-async fn check_classic(pool: &PgPool, manifest: &Value, client: &ClientInfo) -> Result {
-    let auth = facade(pool, &[], "classic").await?;
-    if auth.opaque().is_some() {
-        return Err("upgrade.check.failed OPAQUE runs under the classic protocol".into());
-    }
-    let password_service = passwords(&auth)?;
-    check_sessions(auth.service(), manifest).await?;
-    let admin = check_accounts(auth.service(), password_service, manifest, client).await?;
-    check_unknown(password_service, manifest, client).await?;
-    check_total(&auth, &admin, manifest).await?;
-    for entry in entries(manifest, "opaque") {
-        let username = text(&entry, "username")?;
-        let classic = password_service
-            .login(username, text(&entry, "password")?.to_owned(), client)
-            .await;
-        expect_code(&classic, "INVALID_CREDENTIALS", username)?;
-    }
     Ok(())
 }
 
@@ -810,19 +817,46 @@ async fn check_total(auth: &RsAuth, admin: &Principal, manifest: &Value) -> Resu
 }
 
 /// The usernames without an account are still locked.
-async fn check_unknown(
-    password_service: &PasswordService,
-    manifest: &Value,
-    client: &ClientInfo,
-) -> Result {
+async fn check_unknown(auth: &RsAuth, manifest: &Value) -> Result {
     for username in entries(manifest, "unknownLocked") {
         let username = username.as_str().unwrap_or_default();
-        let attempt = password_service
-            .login(username, WRONG_PASSWORD.to_owned(), client)
-            .await;
+        let attempt = sign_in(auth, username, WRONG_PASSWORD).await?;
         expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
     }
     Ok(())
+}
+
+/// Whether the manifest's sample passwords are OPAQUE ones (format 8 and later). Older ones were
+/// classic, which the upgrade drops.
+fn opaque_passwords(manifest: &Value) -> bool {
+    manifest["format"].as_u64() >= Some(OPAQUE_FORMAT)
+}
+
+/// A classic password of an older manifest no longer signs in: the account has no OPAQUE record,
+/// so the client finds every password wrong.
+async fn check_dropped(auth: &RsAuth, username: &str, secret: &str) -> Result {
+    match sign_in(auth, username, secret).await? {
+        Ok(None) => Ok(()),
+        other => Err(format!(
+            "upgrade.check.failed the dropped classic password of {username} answered {:?}",
+            code(&other)
+        )
+        .into()),
+    }
+}
+
+/// The two-factor summary of the stored account `id` of an entry, read by `admin`.
+async fn summary(auth: &RsAuth, admin: &Principal, entry: &Value) -> Result<rsauth::MfaSummary> {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    let id = text(entry, "id")?;
+    let (users, _) = auth.admin().list(admin, Page::new(0, 100)).await?;
+    let user = users
+        .iter()
+        .find(|user| user.id.to_string() == id)
+        .ok_or_else(|| format!("upgrade.check.failed account {id} is gone"))?;
+    Ok(mfa.summary(user, AuthMethod::Password).await?)
 }
 
 /// Every seeded session token still identifies its account.
@@ -980,32 +1014,41 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
-/// The account with an authenticator app (format 4 and later) still needs its second step: the
-/// one-factor call refuses it, the two-step call answers a challenge, and an unused recovery
-/// code finishes the sign-in with an `aal2` session.
-async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
+/// The account with an authenticator app (format 4 and later) keeps it and its recovery codes.
+/// From format 8 it still needs its second step: the password answers a challenge, and an
+/// unused recovery code finishes the sign-in with an `aal2` session.
+async fn check_mfa(auth: &RsAuth, admin: &Principal, manifest: &Value) -> Result {
     let mfa = auth
         .mfa()
         .ok_or("upgrade.config.invalid two-factor is off")?;
-    let password_service = passwords(auth)?;
     let client = client();
     for entry in entries(manifest, "mfa") {
         let username = text(&entry, "username")?;
         let password = text(&entry, "password")?;
-        let refused = password_service
-            .login(username, password.to_owned(), &client)
-            .await;
-        expect_code(&refused, "MFA_REQUIRED", username)?;
-        let outcome = password_service
-            .sign_in(username, password.to_owned(), &client)
-            .await
-            .map_err(|error| format!("upgrade.check.failed sign-in of {username}: {error}"))?;
+        let codes = entries(&entry, "recoveryCodes");
+        if !opaque_passwords(manifest) {
+            check_dropped(auth, username, password).await?;
+            let summary = summary(auth, admin, &entry).await?;
+            assert!(
+                summary.factors.contains(&rsauth::FactorKind::Totp),
+                "the authenticator of {username}"
+            );
+            assert_eq!(
+                usize::try_from(summary.recovery_codes)?,
+                codes.len(),
+                "recovery codes of {username}"
+            );
+            continue;
+        }
+        let outcome = sign_in(auth, username, password)
+            .await?
+            .map_err(|error| format!("upgrade.check.failed sign-in of {username}: {error}"))?
+            .ok_or_else(|| format!("upgrade.check.failed the password of {username} is wrong"))?;
         let SignIn::MfaRequired(step) = outcome else {
             return Err(
                 format!("upgrade.check.failed {username} signed in with one factor").into(),
             );
         };
-        let codes = entries(&entry, "recoveryCodes");
         let code = codes
             .first()
             .and_then(Value::as_str)
@@ -1030,8 +1073,8 @@ async fn check_mfa(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
-/// The account moved to OPAQUE (format 6 and later) signs in with it, with the export key it
-/// had, and no longer with its classic password.
+/// The OPAQUE account (format 6 and later) signs in with its password, with the export key it
+/// had.
 async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
     let client = client();
     for entry in entries(manifest, "opaque") {
@@ -1040,7 +1083,7 @@ async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
             .ok_or("upgrade.config.invalid OPAQUE is off")?;
         let username = text(&entry, "username")?;
         let secret = text(&entry, "password")?;
-        let (login, request) = rsauth::opaque::Login::start(secret)?;
+        let (login, request) = Login::start(secret)?;
         let step = opaque.login_start(username, &request, &client).await?;
         let logged = login.finish(secret, &step.response)?;
         let outcome = opaque
@@ -1055,32 +1098,41 @@ async fn check_opaque(auth: &RsAuth, manifest: &Value) -> Result {
         if encoding::encode(&logged.export_key) != text(&entry, "exportKey")? {
             return Err(format!("upgrade.check.failed export key of {username} changed").into());
         }
-        let classic = passwords(auth)?
-            .login(username, secret.to_owned(), &client)
-            .await;
-        expect_code(&classic, "INVALID_CREDENTIALS", username)?;
     }
     Ok(())
 }
 
-/// The account with a security key (format 5 and later) still needs its second step, the
-/// options allow its key, an assertion with a higher signature counter finishes the sign-in with
-/// an `aal2` session, and the key and its recovery codes are listed.
-async fn check_passkeys(auth: &RsAuth, manifest: &Value) -> Result {
+/// The account with a security key (format 5 and later) keeps it and its recovery codes. From
+/// format 8 it still needs its second step, the options allow its key, an assertion with a
+/// higher signature counter finishes the sign-in with an `aal2` session, and the key is listed.
+async fn check_passkeys(auth: &RsAuth, admin: &Principal, manifest: &Value) -> Result {
     let mfa = auth
         .mfa()
         .ok_or("upgrade.config.invalid two-factor is off")?;
-    let password_service = passwords(auth)?;
     let client = client();
     for entry in entries(manifest, "passkeys") {
         let username = text(&entry, "username")?;
         let failed = |what: &str, error: &dyn std::fmt::Display| {
             format!("upgrade.check.failed key of {username} {what}: {error}")
         };
-        let outcome = password_service
-            .sign_in(username, text(&entry, "password")?.to_owned(), &client)
-            .await
-            .map_err(|error| failed("sign-in", &error))?;
+        if !opaque_passwords(manifest) {
+            check_dropped(auth, username, text(&entry, "password")?).await?;
+            let summary = summary(auth, admin, &entry).await?;
+            assert!(
+                summary.factors.contains(&rsauth::FactorKind::WebAuthn),
+                "the key of {username}"
+            );
+            assert_eq!(
+                usize::try_from(summary.recovery_codes)?,
+                entries(&entry, "recoveryCodes").len(),
+                "recovery codes of {username}"
+            );
+            continue;
+        }
+        let outcome = sign_in(auth, username, text(&entry, "password")?)
+            .await?
+            .map_err(|error| failed("sign-in", &error))?
+            .ok_or_else(|| failed("sign-in", &"the password is wrong"))?;
         let SignIn::MfaRequired(step) = outcome else {
             return Err(
                 format!("upgrade.check.failed {username} signed in with one factor").into(),
@@ -1131,26 +1183,28 @@ async fn check_passkeys(auth: &RsAuth, manifest: &Value) -> Result {
     Ok(())
 }
 
-/// Signs in to every account and checks its role and state. Returns an administrator.
-async fn check_accounts(
-    service: &AuthService,
-    password_service: &PasswordService,
-    manifest: &Value,
-    client: &ClientInfo,
-) -> Result<Principal> {
+/// Checks every account's role and state, and returns an administrator. From format 8 each
+/// signs in with its password (or is refused in its state); before, the account list shows the
+/// states, no dropped classic password signs in, and the administrator comes from its session.
+async fn check_accounts(auth: &RsAuth, manifest: &Value) -> Result<Principal> {
+    if !opaque_passwords(manifest) {
+        return check_listed(auth, manifest).await;
+    }
     let mut admin = None;
     for account in entries(manifest, "accounts") {
         let username = text(&account, "username")?;
-        let attempt = password_service
-            .login(username, text(&account, "password")?.to_owned(), client)
-            .await;
+        let attempt = sign_in(auth, username, text(&account, "password")?).await?;
         match text(&account, "state")? {
             "active" => {
-                let signed = attempt.map_err(|error| {
-                    format!("upgrade.check.failed sign-in of {username}: {error}")
-                })?;
+                let Ok(Some(SignIn::Session(signed))) = attempt else {
+                    return Err(format!(
+                        "upgrade.check.failed sign-in of {username} answered {:?}",
+                        code(&attempt)
+                    )
+                    .into());
+                };
                 assert_eq!(signed.user.role.as_str(), text(&account, "role")?, "role");
-                let principal = service.verify(signed.token.expose()).await?;
+                let principal = auth.service().verify(signed.token.expose()).await?;
                 if principal.role == Role::Administrator {
                     admin.get_or_insert(principal);
                 }
@@ -1163,6 +1217,37 @@ async fn check_accounts(
     admin.ok_or_else(|| "upgrade.check.failed no active administrator".into())
 }
 
+/// [`check_accounts`] for a manifest of classic passwords (before format 8).
+async fn check_listed(auth: &RsAuth, manifest: &Value) -> Result<Principal> {
+    let mut admin = None;
+    for session in entries(manifest, "sessions") {
+        let principal = auth.service().verify(text(&session, "token")?).await?;
+        if principal.role == Role::Administrator {
+            admin.get_or_insert(principal);
+        }
+    }
+    let admin: Principal = admin.ok_or("upgrade.check.failed no administrator session")?;
+    let (users, _) = auth.admin().list(&admin, Page::new(0, 100)).await?;
+    for account in entries(manifest, "accounts") {
+        let username = text(&account, "username")?;
+        let user = users
+            .iter()
+            .find(|user| user.username.as_str() == username)
+            .ok_or_else(|| format!("upgrade.check.failed account {username} is gone"))?;
+        assert_eq!(user.role.as_str(), text(&account, "role")?, "role");
+        match text(&account, "state")? {
+            "active" => check_dropped(auth, username, text(&account, "password")?).await?,
+            "disabled" => assert!(user.is_disabled(), "{username} is disabled"),
+            "locked" => {
+                let attempt = sign_in(auth, username, text(&account, "password")?).await?;
+                expect_code(&attempt, "ACCOUNT_LOCKED", username)?;
+            }
+            other => return Err(format!("upgrade.check.failed unknown state {other}").into()),
+        }
+    }
+    Ok(admin)
+}
+
 /// Email sign-in on the upgraded schema: the administrator, just signed in, confirms an address
 /// by code and then signs in with it, and the challenges are counted by mailbox. Nothing an
 /// older seed wrote is needed, so this runs for every manifest format.
@@ -1170,6 +1255,7 @@ async fn check_email(pool: &PgPool, admin: &Principal) -> Result {
     let env: HashMap<&str, &str> = [
         ("AUTH_METHODS", "password,email"),
         ("AUTH_SETUP_TOKEN", SETUP_TOKEN),
+        ("AUTH_OPAQUE_SETUP", OPAQUE_SETUP),
         ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
         ("AUTH_EMAIL_SECRET", "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa"),
     ]

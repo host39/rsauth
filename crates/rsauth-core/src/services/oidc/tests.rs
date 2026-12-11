@@ -26,6 +26,7 @@ async fn start(fakes: &Fakes, methods: &[AuthMethod], new_accounts: NewAccounts)
         .oidc(oidc)
         .registration(Signups::Open)
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     AuthService::new(fakes.ports(), config)

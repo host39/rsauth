@@ -27,8 +27,8 @@ impl Bucket {
 }
 
 /// Allows `per_minute` requests per client IP per minute, with bursts up to `per_minute`. The
-/// HTTP adapter calls [`RateLimiter::check`] on `/auth/login`, `/auth/register`, and
-/// `/auth/setup`. IPv6 clients share a bucket per /64 prefix.
+/// HTTP adapter calls [`RateLimiter::check`] on the public routes (the OPAQUE sign-in,
+/// registration, and enrollment steps, and `/auth/setup`). IPv6 clients share a bucket per /64 prefix.
 pub struct RateLimiter {
     clock: Arc<dyn Clock>,
     capacity: f64,

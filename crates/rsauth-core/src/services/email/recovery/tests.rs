@@ -8,7 +8,7 @@ use std::sync::Arc;
 use chrono::TimeDelta;
 
 use super::*;
-use crate::config::{AuthConfig, EmailConfig, PasswordProtocol, Signups};
+use crate::config::{AuthConfig, EmailConfig, Signups};
 use crate::entities::{Principal, UserPatch};
 use crate::ports::{EmailRepository, Mail, UserRepository};
 use crate::services::fixture::{PASSWORD, SETUP, WRONG, client, client_at};
@@ -36,7 +36,6 @@ fn settings(recovery: bool) -> EmailConfig {
 async fn start(fakes: &Fakes, methods: &[AuthMethod], recovery: bool) -> AuthService {
     let config = AuthConfig::builder()
         .methods(methods.to_vec())
-        .password_protocol(PasswordProtocol::Opaque)
         .opaque_setup(base64::encode(&[5; 128]))
         .email(settings(recovery))
         .registration(Signups::Open)
@@ -384,10 +383,10 @@ async fn recovery_exists_only_with_both_methods_and_the_page() {
     let (auth, _) = both(&fakes).await;
     assert!(auth.setup_status().await.expect("status").password_recovery);
     let error = AuthConfig::builder()
-        .methods(vec![AuthMethod::Password, AuthMethod::Email])
+        .methods(vec![AuthMethod::Email])
         .email(settings(true))
         .build()
-        .expect_err("classic passwords only");
+        .expect_err("no password sign-in");
     assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
 }
 

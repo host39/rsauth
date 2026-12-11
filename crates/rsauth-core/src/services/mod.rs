@@ -1,6 +1,6 @@
 //! Use cases over the ports. One service per sign-in method, each built only while its method is
-//! enabled: `PasswordService` (registration, sign-in with a password, sessions, password
-//! changes), `MicrosoftService` (Microsoft Entra ID access tokens), and `OidcService` (an OpenID
+//! enabled: `OpaqueService` (password sign-in with OPAQUE: registration, sign-in, password
+//! changes, enrollments), `MicrosoftService` (Microsoft Entra ID access tokens), and `OidcService` (an OpenID
 //! Connect ID token exchanged for a session), and `EmailService` (a code or link mailed to an
 //! address). `SessionService` serves the sessions that password
 //! and OpenID Connect sign-in issue. `AuthService` holds the enabled ones and serves what they
@@ -21,7 +21,6 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
-mod password;
 mod sessions;
 mod setup;
 mod shared;
@@ -34,15 +33,14 @@ pub use crate::services::auth::AuthService;
 pub use crate::services::email::{Delivery, EmailService, RecoveryService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
-    Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, NewAccount, OidcProvider, OpaqueChange,
-    OpaqueStep, Registration, SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
+    Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, OidcProvider, OpaqueChange, OpaqueStep,
+    SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
 };
 pub use crate::services::limiter::RateLimiter;
 pub use crate::services::mfa::MfaService;
 pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
 pub use crate::services::opaque::OpaqueService;
-pub use crate::services::password::PasswordService;
 pub use crate::services::sessions::SessionService;
 pub use crate::services::signup::{Decided, Notice, Review, SignupInput, SignupService};
 pub use crate::services::vault::{

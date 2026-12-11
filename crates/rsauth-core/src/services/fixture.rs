@@ -1,14 +1,13 @@
-//! Shared setup for the service tests: the services over one set of fakes.
+//! Shared setup for the service tests: the services over one set of fakes, with password sign-in
+//! played through OPAQUE and the transparent `FakeOpaque`.
 
 use std::sync::Arc;
 
 use crate::config::{AuthConfig, AuthConfigBuilder};
 use crate::entities::{Principal, User};
 use crate::error::AuthResult;
-use crate::services::{
-    AdminService, AuthService, NewAccount, PasswordService, Registration, SignedIn,
-};
-use crate::testing::Fakes;
+use crate::services::{AdminService, AuthService, Invitee, OpaqueService, SignIn, SignedIn};
+use crate::testing::{FakeOpaque, Fakes};
 use crate::values::{ClientInfo, Role};
 
 pub(crate) const SETUP: &str = "setup-token-for-tests";
@@ -18,13 +17,13 @@ pub(crate) const WRONG: &str = "wrong horse battery";
 pub(crate) struct Harness {
     pub fakes: Fakes,
     pub auth: AuthService,
-    pub password: Arc<PasswordService>,
+    pub opaque: Arc<OpaqueService>,
     pub admin: AdminService,
 }
 
 impl Harness {
     /// The services with `config` (which must enable password sign-in) plus the test setup
-    /// token.
+    /// token and OPAQUE setup.
     pub async fn with(config: AuthConfigBuilder) -> Self {
         Self::on(Fakes::new(), config).await
     }
@@ -32,16 +31,20 @@ impl Harness {
     /// The services with `config` over existing `fakes`: a restart with other settings over
     /// the same storage.
     pub async fn on(fakes: Fakes, config: AuthConfigBuilder) -> Self {
-        let config = config.setup_token(SETUP).build().expect("valid config");
+        let config = config
+            .setup_token(SETUP)
+            .opaque_setup(Fakes::SETUP)
+            .build()
+            .expect("valid config");
         let admin = AdminService::new(fakes.ports(), &config);
         let auth = AuthService::new(fakes.ports(), config)
             .await
             .expect("service starts");
-        let password = auth.password().expect("password sign-in").clone();
+        let opaque = auth.opaque().expect("password sign-in").clone();
         Self {
             fakes,
             auth,
-            password,
+            opaque,
             admin,
         }
     }
@@ -53,9 +56,7 @@ impl Harness {
 
     /// Self-registration with the setup token and [`PASSWORD`].
     pub async fn register(&self, username: &str) -> AuthResult<SignedIn> {
-        self.password
-            .register(registration(username), Some(SETUP), &client())
-            .await
+        register(&self.opaque, username, PASSWORD).await
     }
 
     /// Registers the first account (`root`) and returns its principal.
@@ -64,14 +65,18 @@ impl Harness {
         self.principal(&signed).await
     }
 
-    /// An account created by `actor` with [`PASSWORD`].
+    /// An account invited by `actor` that enrolled [`PASSWORD`].
     pub async fn create(&self, actor: &Principal, username: &str, role: Role) -> User {
-        let account =
-            NewAccount::new(username, username, PASSWORD.to_owned(), role).expect("valid account");
-        self.admin
-            .create(actor, account)
+        let invitee = Invitee::new(username, username, role).expect("valid invitee");
+        let enrollment = self
+            .admin
+            .invite(actor, invitee)
             .await
-            .expect("account created")
+            .expect("account invited");
+        enroll(&self.opaque, enrollment.token.expose(), PASSWORD)
+            .await
+            .expect("enrolled");
+        enrollment.user
     }
 
     pub async fn login(&self, username: &str, password: &str) -> AuthResult<SignedIn> {
@@ -84,9 +89,12 @@ impl Harness {
         password: &str,
         client: &ClientInfo,
     ) -> AuthResult<SignedIn> {
-        self.password
-            .login(username, password.to_owned(), client)
-            .await
+        login(&self.opaque, username, password, client).await
+    }
+
+    /// Signs in with a password, a second step answered as a value.
+    pub async fn sign_in(&self, username: &str, password: &str) -> AuthResult<SignIn> {
+        sign_in(&self.opaque, username, password, &client()).await
     }
 
     pub async fn principal(&self, signed: &SignedIn) -> Principal {
@@ -101,8 +109,92 @@ impl Harness {
     }
 }
 
-pub(crate) fn registration(username: &str) -> Registration {
-    Registration::new(username, username, PASSWORD.to_owned()).expect("valid registration")
+/// Registers `username` with `password` and the setup token, in two round trips.
+pub(crate) async fn register(
+    opaque: &OpaqueService,
+    username: &str,
+    password: &str,
+) -> AuthResult<SignedIn> {
+    let step = opaque
+        .register_start(username, &FakeOpaque::request())
+        .await?;
+    opaque
+        .register_finish(
+            step.token.expose(),
+            username,
+            Some(SETUP),
+            &FakeOpaque::upload(password),
+            &client(),
+        )
+        .await
+}
+
+/// Signs in with `password` from `client`, in two round trips.
+pub(crate) async fn sign_in(
+    opaque: &OpaqueService,
+    username: &str,
+    password: &str,
+    client: &ClientInfo,
+) -> AuthResult<SignIn> {
+    let step = opaque
+        .login_start(username, &FakeOpaque::request(), client)
+        .await?;
+    opaque
+        .login_finish(
+            step.token.expose(),
+            &FakeOpaque::finalization(password),
+            client,
+        )
+        .await
+}
+
+/// Signs in with `password` from `client`, without a second step (`MfaRequired` when one is
+/// due).
+pub(crate) async fn login(
+    opaque: &OpaqueService,
+    username: &str,
+    password: &str,
+    client: &ClientInfo,
+) -> AuthResult<SignedIn> {
+    match sign_in(opaque, username, password, client).await? {
+        SignIn::Session(signed) => Ok(*signed),
+        _ => Err(crate::error::AuthError::MfaRequired),
+    }
+}
+
+/// Changes the caller's password from `current` to `new`, in two round trips.
+pub(crate) async fn change(
+    opaque: &OpaqueService,
+    principal: &Principal,
+    current: &str,
+    new: &str,
+    client: &ClientInfo,
+) -> AuthResult<()> {
+    let step = opaque
+        .change_start(
+            principal,
+            &FakeOpaque::request(),
+            &FakeOpaque::request(),
+            client,
+        )
+        .await?;
+    opaque
+        .change_finish(
+            principal,
+            step.token.expose(),
+            &FakeOpaque::finalization(current),
+            &FakeOpaque::upload(new),
+            client,
+        )
+        .await
+}
+
+/// Registers `password` with an administrator's enrollment token, in two round trips.
+pub(crate) async fn enroll(opaque: &OpaqueService, token: &str, password: &str) -> AuthResult<()> {
+    let step = opaque.enroll_start(token, &FakeOpaque::request()).await?;
+    opaque
+        .enroll_finish(step.token.expose(), &FakeOpaque::upload(password))
+        .await
 }
 
 /// A client with a fixed documentation address.

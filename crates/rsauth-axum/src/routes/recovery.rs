@@ -53,8 +53,8 @@ pub(crate) async fn forgot(
 }
 
 /// Redeems a recovery mail, `{ email, code }` from the mail or `{ token }` from the link, for an
-/// OPAQUE enrollment: the old password is deleted, every session of the account is signed out,
-/// and its lockout is cleared. Register the new password with `enrollment` at
+/// OPAQUE enrollment: every session of the account is signed out and its lockout is cleared.
+/// The old password keeps working until the enrollment replaces it. Register the new password with `enrollment` at
 /// `POST /auth/opaque/enroll/start` and `/finish`. Second factors stay, so the next sign-in
 /// still asks for one.
 #[utoipa::path(
@@ -64,7 +64,7 @@ pub(crate) async fn forgot(
     tag = "rsauth.auth",
     request_body = PasswordResetRequest,
     responses(
-        (status = 200, description = "The account and its enrollment; the old password is gone and every session is signed out", body = DetailsResponse<EnrollmentResponse>),
+        (status = 200, description = "The account and its enrollment; every session is signed out, and the old password works until the enrollment replaces it", body = DetailsResponse<EnrollmentResponse>),
         (status = 400, description = "Neither or both forms, an invalid address, or a malformed body (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 401, description = "Wrong, expired, used, or superseded code or link (`INVALID_CODE`)", body = ErrorResponse),
         (status = 403, description = "The account is disabled (`FORBIDDEN`)", body = ErrorResponse),

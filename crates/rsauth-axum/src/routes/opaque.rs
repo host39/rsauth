@@ -1,7 +1,6 @@
-//! `/auth/opaque/*` routes of OPAQUE password authentication (ADR-011). Mounted only while
-//! password sign-in is enabled and `AUTH_PASSWORD_PROTOCOL` includes OPAQUE; the upgrade routes
-//! only while it is `both`. No route takes a password: only OPAQUE messages, tokens, and (to
-//! move a classic account) the classic password the server already knows.
+//! `/auth/opaque/*` routes of password sign-in, which always runs OPAQUE (ADR-011). Mounted only
+//! while password sign-in is enabled. No route takes a password: only OPAQUE messages and
+//! tokens.
 
 use axum::Json;
 use axum::extract::State;
@@ -13,8 +12,7 @@ use rsauth_contracts::{
     OpaqueEnrollStartRequest, OpaqueEnrollStartResponse, OpaqueLoginFinishRequest,
     OpaqueLoginStartRequest, OpaqueLoginStartResponse, OpaquePasswordFinishRequest,
     OpaquePasswordStartRequest, OpaquePasswordStartResponse, OpaqueRegisterFinishRequest,
-    OpaqueRegisterStartRequest, OpaqueRegisterStartResponse, OpaqueUpgradeFinishRequest,
-    OpaqueUpgradeStartRequest, SignInResponse,
+    OpaqueRegisterStartRequest, OpaqueRegisterStartResponse, SignInResponse,
 };
 
 use crate::error::HttpError;
@@ -117,9 +115,8 @@ pub(crate) async fn register_start(
     Ok(details(OpaqueRegisterStartResponse::from(&step)))
 }
 
-/// Creates the account with the client's registration record and signs it in, under the rules
-/// of `POST /auth/register`: the first account needs the setup token and becomes the
-/// administrator; later ones need open registration.
+/// Creates the account with the client's registration record and signs it in: the first account
+/// needs the setup token and becomes the administrator; later ones need open registration.
 #[utoipa::path(
     post,
     path = "/auth/opaque/register/finish",
@@ -212,65 +209,6 @@ pub(crate) async fn password_finish(
     state
         .opaque()?
         .change_finish(&user, &body.change, &finalization, &record, &client)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Starts moving the caller's classic password to OPAQUE (while the server runs both
-/// protocols): the classic password once more, and the registration response for the client's
-/// request.
-#[utoipa::path(
-    post,
-    path = "/auth/opaque/upgrade/start",
-    operation_id = "rsauth_opaque_upgrade_start",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    request_body = OpaqueUpgradeStartRequest,
-    responses(
-        (status = 200, description = "The registration response", body = DetailsResponse<OpaqueRegisterStartResponse>),
-        (status = 400, description = "Wrong classic password (`VALIDATION_ERROR` on `current`), a malformed request, or an account without a classic password (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
-        (status = 429, description = "Account locked (`ACCOUNT_LOCKED`) or too many failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
-            headers(("Retry-After" = u64, description = "Seconds to wait"))),
-    )
-)]
-pub(crate) async fn upgrade_start(
-    State(state): State<AuthState>,
-    user: AuthUser,
-    Client(client): Client,
-    JsonBody(body): JsonBody<OpaqueUpgradeStartRequest>,
-) -> Result<Details<OpaqueRegisterStartResponse>, HttpError> {
-    let request = decode("registrationRequest", &body.registration_request)?;
-    let step = state
-        .opaque()?
-        .upgrade_start(&user, body.current, &request, &client)
-        .await?;
-    Ok(details(OpaqueRegisterStartResponse::from(&step)))
-}
-
-/// Finishes the move: the registration record replaces the classic password for good.
-#[utoipa::path(
-    post,
-    path = "/auth/opaque/upgrade/finish",
-    operation_id = "rsauth_opaque_upgrade_finish",
-    tag = "rsauth.auth",
-    security(("bearerAuth" = [])),
-    request_body = OpaqueUpgradeFinishRequest,
-    responses(
-        (status = 204, description = "The account signs in with OPAQUE from now on"),
-        (status = 400, description = "A malformed record, or an unknown, expired, or spent `registration` (`VALIDATION_ERROR` with `field`)", body = ErrorResponse),
-        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
-    )
-)]
-pub(crate) async fn upgrade_finish(
-    State(state): State<AuthState>,
-    user: AuthUser,
-    JsonBody(body): JsonBody<OpaqueUpgradeFinishRequest>,
-) -> Result<StatusCode, HttpError> {
-    let record = decode("registrationRecord", &body.registration_record)?;
-    state
-        .opaque()?
-        .upgrade_finish(&user, &body.registration, &record)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

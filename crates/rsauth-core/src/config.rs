@@ -28,7 +28,6 @@ pub use crate::config::microsoft::{
 };
 pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
 pub(crate) use crate::config::opaque::OpaqueSetup;
-pub use crate::config::opaque::PasswordProtocol;
 pub use crate::config::signup::{SignupBuilder, SignupConfig};
 pub use crate::config::webauthn::{WebAuthnBuilder, WebAuthnConfig};
 
@@ -49,9 +48,8 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 62] = [
+const ORDER: [&str; 61] = [
     METHODS,
-    opaque::PROTOCOL,
     opaque::SETUP,
     opaque::ENROLL_HOURS,
     REGISTRATION,
@@ -135,7 +133,6 @@ pub struct ConfigError {
 #[derive(Clone)]
 pub struct AuthConfig {
     methods: Vec<AuthMethod>,
-    password_protocol: PasswordProtocol,
     opaque_setup: Option<OpaqueSetup>,
     /// `AUTH_OPAQUE_SETUP` was given but does not decode (reported by `build`).
     invalid_setup: bool,
@@ -165,7 +162,6 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             methods: vec![AuthMethod::Password],
-            password_protocol: PasswordProtocol::Classic,
             opaque_setup: None,
             invalid_setup: false,
             opaque_enrollment: TimeDelta::hours(opaque::DEFAULT_ENROLL_HOURS.into()),
@@ -232,14 +228,8 @@ impl AuthConfig {
             None
         };
         let signup = SignupConfig::parse(&mut reader);
-        // The password protocol is read only while password sign-in is enabled, and the OPAQUE
-        // setup only while the protocol includes OPAQUE.
-        let password_protocol = if methods.contains(&AuthMethod::Password) {
-            reader.choice(opaque::PROTOCOL, PasswordProtocol::Classic)
-        } else {
-            PasswordProtocol::Classic
-        };
-        let (opaque_setup, enroll_hours) = if password_protocol.opaque() {
+        // The OPAQUE setup is read only while password sign-in is enabled (ADR-011).
+        let (opaque_setup, enroll_hours) = if methods.contains(&AuthMethod::Password) {
             let setup = reader.text(opaque::SETUP);
             if setup.as_deref().and_then(OpaqueSetup::parse).is_none() {
                 reader.reject(opaque::SETUP);
@@ -274,7 +264,6 @@ impl AuthConfig {
 
         let mut builder = Self::builder()
             .methods(methods)
-            .password_protocol(password_protocol)
             .opaque_enrollment(TimeDelta::hours(enroll_hours.into()))
             .registration(registration)
             .vault(vault)
@@ -350,28 +339,18 @@ impl AuthConfig {
         self.methods.contains(&method)
     }
 
-    /// How password sign-in proves the password (`AUTH_PASSWORD_PROTOCOL`, ADR-011): `classic`
-    /// (the default), `opaque`, or `both`. Always `classic` while password sign-in is off.
-    pub fn password_protocol(&self) -> PasswordProtocol {
-        if self.enabled(AuthMethod::Password) {
-            self.password_protocol
-        } else {
-            PasswordProtocol::Classic
-        }
-    }
-
     /// How long an enrollment an administrator hands out under OPAQUE stays usable
     /// (`AUTH_OPAQUE_ENROLL_HOURS`, 1 to 720 hours, default 72).
     pub fn opaque_enrollment(&self) -> TimeDelta {
         self.opaque_enrollment
     }
 
-    /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`) while the protocol includes OPAQUE: a root
+    /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`) while password sign-in is enabled: a root
     /// secret that only the OPAQUE port reads.
     pub(crate) fn opaque_setup(&self) -> Option<&OpaqueSetup> {
         self.opaque_setup
             .as_ref()
-            .filter(|_| self.password_protocol().opaque())
+            .filter(|_| self.enabled(AuthMethod::Password))
     }
 
     /// The Microsoft sign-in settings, while `microsoft` is enabled.
@@ -401,8 +380,8 @@ impl AuthConfig {
     }
 
     /// Whether password recovery by email is on: `password` and `email` are enabled and
-    /// `AUTH_PASSWORD_RECOVERY_URL` is set (which `build` accepts only while the password
-    /// protocol includes OPAQUE: recovery registers the new password with OPAQUE).
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set (which `build` accepts only while `password` is
+    /// enabled: recovery registers the new password with OPAQUE).
     pub fn recovery(&self) -> bool {
         self.enabled(AuthMethod::Password)
             && self.email().and_then(EmailConfig::recovery_url).is_some()
@@ -505,7 +484,6 @@ impl fmt::Debug for AuthConfig {
         formatter
             .debug_struct("AuthConfig")
             .field("methods", &self.methods)
-            .field("password_protocol", &self.password_protocol)
             .field("opaque_setup", &self.opaque_setup)
             .field("opaque_enrollment", &self.opaque_enrollment)
             .field("microsoft", &self.microsoft())
@@ -552,13 +530,6 @@ impl AuthConfigBuilder {
             }
         }
         self.config.methods = unique;
-        self
-    }
-
-    /// How password sign-in proves the password (ADR-011). With [`PasswordProtocol::Opaque`]
-    /// or [`PasswordProtocol::Both`], [`AuthConfigBuilder::opaque_setup`] is required.
-    pub fn password_protocol(mut self, protocol: PasswordProtocol) -> Self {
-        self.config.password_protocol = protocol;
         self
     }
 
@@ -700,7 +671,7 @@ impl AuthConfigBuilder {
             ),
             (
                 opaque::SETUP,
-                !config.password_protocol().opaque()
+                !config.enabled(AuthMethod::Password)
                     || (config.opaque_setup.is_some() && !config.invalid_setup),
             ),
             (
@@ -720,9 +691,7 @@ impl AuthConfigBuilder {
                     .email
                     .as_ref()
                     .and_then(EmailConfig::recovery_url)
-                    .is_none_or(|_| {
-                        config.enabled(AuthMethod::Password) && config.password_protocol().opaque()
-                    }),
+                    .is_none_or(|_| config.enabled(AuthMethod::Password)),
             ),
             (
                 SETUP_TOKEN,
@@ -889,11 +858,26 @@ impl Reader<'_> {
 mod tests {
     use super::*;
 
+    /// A valid `AUTH_OPAQUE_SETUP` (required while password sign-in is on), which `env` adds
+    /// unless `pairs` set the variable themselves.
+    fn setup() -> String {
+        crate::values::base64::encode(&[7; 128])
+    }
+
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect()
+        let mut env: HashMap<String, String> =
+            HashMap::from([("AUTH_OPAQUE_SETUP".to_owned(), setup())]);
+        env.extend(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
+        env
+    }
+
+    /// The builder with a valid OPAQUE setup.
+    fn builder() -> AuthConfigBuilder {
+        AuthConfig::builder().opaque_setup(setup())
     }
 
     fn fields(pairs: &[(&str, &str)]) -> Vec<&'static str> {
@@ -963,64 +947,33 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_password_protocol_and_the_opaque_setup() {
+    fn reads_the_opaque_setup_while_password_sign_in_is_on() {
         let setup = crate::values::base64::encode(&[9; 128]);
-        let default = AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP", "not read")])).expect("valid");
-        assert_eq!(default.password_protocol(), PasswordProtocol::Classic);
-        assert!(default.opaque_setup().is_none());
-        let both = AuthConfig::parse(&env(&[
-            ("AUTH_PASSWORD_PROTOCOL", "Both"),
-            ("AUTH_OPAQUE_SETUP", &setup),
-        ]))
-        .expect("valid");
-        assert_eq!(both.password_protocol(), PasswordProtocol::Both);
+        let config = AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP", &setup)])).expect("valid");
         assert_eq!(
-            both.opaque_setup().map(|setup| setup.bytes().len()),
+            config.opaque_setup().map(|setup| setup.bytes().len()),
             Some(128)
         );
         assert!(
-            !format!("{both:?}").contains(&setup),
+            !format!("{config:?}").contains(&setup),
             "the setup is redacted"
         );
+        assert_eq!(fields(&[("AUTH_OPAQUE_SETUP", "")]), ["AUTH_OPAQUE_SETUP"]);
         assert_eq!(
-            fields(&[("AUTH_PASSWORD_PROTOCOL", "opaque")]),
+            fields(&[("AUTH_OPAQUE_SETUP", "short")]),
             ["AUTH_OPAQUE_SETUP"]
         );
-        assert_eq!(
-            fields(&[
-                ("AUTH_PASSWORD_PROTOCOL", "opaque"),
-                ("AUTH_OPAQUE_SETUP", "short"),
-            ]),
-            ["AUTH_OPAQUE_SETUP"]
-        );
-        assert_eq!(
-            fields(&[("AUTH_PASSWORD_PROTOCOL", "srp")]),
-            ["AUTH_PASSWORD_PROTOCOL"]
-        );
-        assert_eq!(both.opaque_enrollment(), TimeDelta::hours(72));
-        let short = AuthConfig::parse(&env(&[
-            ("AUTH_PASSWORD_PROTOCOL", "opaque"),
-            ("AUTH_OPAQUE_SETUP", &setup),
-            ("AUTH_OPAQUE_ENROLL_HOURS", "24"),
-        ]))
-        .expect("valid");
+        assert_eq!(config.opaque_enrollment(), TimeDelta::hours(72));
+        let short = AuthConfig::parse(&env(&[("AUTH_OPAQUE_ENROLL_HOURS", "24")])).expect("valid");
         assert_eq!(short.opaque_enrollment(), TimeDelta::hours(24));
         for hours in ["0", "721", "soon"] {
             assert_eq!(
-                fields(&[
-                    ("AUTH_PASSWORD_PROTOCOL", "opaque"),
-                    ("AUTH_OPAQUE_SETUP", &setup),
-                    ("AUTH_OPAQUE_ENROLL_HOURS", hours),
-                ]),
+                fields(&[("AUTH_OPAQUE_ENROLL_HOURS", hours)]),
                 ["AUTH_OPAQUE_ENROLL_HOURS"]
             );
         }
-        // Not read while the protocol is classic.
-        let classic = AuthConfig::parse(&env(&[("AUTH_OPAQUE_ENROLL_HOURS", "0")])).expect("valid");
-        assert_eq!(classic.opaque_enrollment(), TimeDelta::hours(72));
         assert_eq!(
             AuthConfig::builder()
-                .password_protocol(PasswordProtocol::Opaque)
                 .opaque_setup(&setup)
                 .opaque_enrollment(TimeDelta::minutes(30))
                 .build()
@@ -1033,13 +986,13 @@ mod tests {
             ("AUTH_METHODS", "email"),
             ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
             ("AUTH_EMAIL_SECRET", "q7Zt3vLx9Rk2Wm8Pn4Hd6Fj1Bc5Gs0Ya"),
-            ("AUTH_PASSWORD_PROTOCOL", "srp"),
+            ("AUTH_OPAQUE_SETUP", "not read"),
+            ("AUTH_OPAQUE_ENROLL_HOURS", "0"),
         ]))
         .expect("valid");
-        assert_eq!(email.password_protocol(), PasswordProtocol::Classic);
-        let built = AuthConfig::builder()
-            .password_protocol(PasswordProtocol::Opaque)
-            .build();
+        assert!(email.opaque_setup().is_none());
+        assert_eq!(email.opaque_enrollment(), TimeDelta::hours(72));
+        let built = AuthConfig::builder().build();
         assert_eq!(built.expect_err("no setup").fields, ["AUTH_OPAQUE_SETUP"]);
     }
 
@@ -1178,7 +1131,7 @@ mod tests {
             fields(&[("AUTH_METHODS", "password,totp")]),
             ["AUTH_METHODS"]
         );
-        let error = AuthConfig::builder()
+        let error = builder()
             .methods(vec![AuthMethod::Password, AuthMethod::Totp])
             .build()
             .expect_err("factor");
@@ -1369,10 +1322,7 @@ mod tests {
         let microsoft = MicrosoftConfig::builder(TENANT, CLIENT)
             .build()
             .expect("valid");
-        let config = AuthConfig::builder()
-            .microsoft(microsoft)
-            .build()
-            .expect("valid");
+        let config = builder().microsoft(microsoft).build().expect("valid");
         assert!(config.microsoft().is_none());
     }
 
@@ -1406,7 +1356,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_needs_opaque_password_sign_in() {
+    fn recovery_needs_password_sign_in() {
         let setup = crate::values::base64::encode(&[9; 128]);
         let base = [
             ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
@@ -1421,28 +1371,16 @@ mod tests {
             let pairs: Vec<(&str, &str)> = base.iter().chain(extra).copied().collect();
             AuthConfig::parse(&env(&pairs))
         };
-        for protocol in ["opaque", "both"] {
-            let config = read(&[
-                ("AUTH_METHODS", "password,email"),
-                ("AUTH_PASSWORD_PROTOCOL", protocol),
-            ])
-            .expect("valid");
-            assert!(config.recovery(), "{protocol}");
-            assert_eq!(
-                config.email().and_then(EmailConfig::recovery_url),
-                Some("https://app.example/auth/reset")
-            );
-        }
-        let error = read(&[("AUTH_METHODS", "password,email")]).expect_err("classic only");
-        assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
+        let config = read(&[("AUTH_METHODS", "password,email")]).expect("valid");
+        assert!(config.recovery());
+        assert_eq!(
+            config.email().and_then(EmailConfig::recovery_url),
+            Some("https://app.example/auth/reset")
+        );
         let error = read(&[("AUTH_METHODS", "email")]).expect_err("no password sign-in");
         assert_eq!(error.fields, ["AUTH_PASSWORD_RECOVERY_URL"]);
         // Without email sign-in the variable is not read.
-        let config = read(&[
-            ("AUTH_METHODS", "password"),
-            ("AUTH_PASSWORD_PROTOCOL", "opaque"),
-        ])
-        .expect("valid");
+        let config = read(&[("AUTH_METHODS", "password")]).expect("valid");
         assert!(!config.recovery());
     }
 
@@ -1577,7 +1515,11 @@ mod tests {
 
     #[test]
     fn accepts_borrowed_maps() {
-        let env: HashMap<&str, &str> = HashMap::from([("AUTH_REGISTRATION", "open")]);
+        let setup = setup();
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("AUTH_REGISTRATION", "open"),
+            ("AUTH_OPAQUE_SETUP", setup.as_str()),
+        ]);
         assert_eq!(
             AuthConfig::parse(&env).expect("valid").registration(),
             Signups::Open
@@ -1586,13 +1528,13 @@ mod tests {
 
     #[test]
     fn builder_validates_settings_without_variables() {
-        let error = AuthConfig::builder()
+        let error = builder()
             .failure_window(TimeDelta::zero())
             .touch_interval(TimeDelta::seconds(-1))
             .build()
             .expect_err("invalid");
         assert_eq!(error.fields, ["failure_window", "touch_interval"]);
-        let config = AuthConfig::builder()
+        let config = builder()
             .registration(Signups::Open)
             .session_ttl(TimeDelta::hours(1))
             .session_max(TimeDelta::hours(2))
@@ -1603,7 +1545,7 @@ mod tests {
 
     #[test]
     fn debug_hides_the_setup_token() {
-        let config = AuthConfig::builder()
+        let config = builder()
             .setup_token("a-long-enough-setup-token")
             .build()
             .expect("valid");

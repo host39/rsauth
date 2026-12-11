@@ -4,10 +4,9 @@
 //! server's state under a random token, and the matching `*_finish` call takes that state
 //! (once, within a minute) with the client's last message.
 //!
-//! Built by `AuthService::new` only while `password` is enabled and `AUTH_PASSWORD_PROTOCOL`
-//! is `opaque` or `both`. Sign-ins share the classic protocol's brute-force protection
-//! ([`LoginGuard`]) and its sessions (method `password`), and answer the same [`SignIn`]
-//! outcome, so a second factor still follows.
+//! Built by `AuthService::new` only while `password` is enabled: OPAQUE is the only password
+//! protocol. Sign-ins use the brute-force protection of [`LoginGuard`] and issue sessions with
+//! the method `password`, and answer a [`SignIn`] outcome, so a second factor still follows.
 //!
 //! The starts of registration ([`OpaqueService::register_start`]) and of an enrollment
 //! ([`OpaqueService::enroll_start`]) have no rate limit of their own here: each stores a state
@@ -21,8 +20,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::{AuthConfig, OpaqueSetup};
 use crate::entities::{
-    NewRecord, NewUser, OpaquePurpose, OpaqueRecord, OpaqueState, Principal, RegisterPolicy,
-    Subject, User,
+    Lockout, NewRecord, NewUser, OpaquePurpose, OpaqueRecord, OpaqueState, Principal,
+    RegisterPolicy, Subject, User,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{OpaqueRepository, OpaqueServer, Ports};
@@ -34,7 +33,7 @@ use crate::services::setup::Setup;
 use crate::services::shared::seconds_until;
 use crate::services::stepup::StepUp;
 use crate::values::{
-    AuthMethod, ClientInfo, DisplayName, Password, Role, SessionToken, UserId, Username, base64,
+    AuthMethod, ClientInfo, DisplayName, Role, SessionToken, UserId, Username, base64,
 };
 
 /// How long the server keeps its half of a protocol run. The client stretches the password
@@ -54,7 +53,7 @@ pub struct OpaqueService {
     /// The setup's public key (base64url), which every record made here carries.
     server_key: String,
     config: AuthConfig,
-    /// The brute-force protection shared with the classic protocol.
+    /// The brute-force protection of password sign-in.
     guard: Arc<LoginGuard>,
     /// The first-run setup token, shared with the other sign-in methods.
     setup: Arc<Setup>,
@@ -213,7 +212,7 @@ impl OpaqueService {
             (true, Some(id)) => self.ports.users.get(id).await?,
             _ => None,
         };
-        let Some(user) = user else {
+        let Some(mut user) = user else {
             self.guard.failed(client, &subject, state.failures);
             return Err(refusal(&state, now, AuthError::InvalidCredentials));
         };
@@ -221,6 +220,8 @@ impl OpaqueService {
             Err(AuthError::NotFound { .. }) => return Err(AuthError::InvalidCredentials),
             other => other?,
         }
+        // The failures were cleared: the account read before says otherwise.
+        user.lockout = Lockout::default();
         self.guard.forgive(state.ip);
         if user.is_disabled() {
             return Err(AuthError::forbidden("This account is disabled."));
@@ -252,8 +253,7 @@ impl OpaqueService {
     /// record to come gets a fresh random credential identifier, so the answer reveals nothing
     /// about any other account and cannot be prepared ahead of a registration. Fails early with
     /// `RegistrationClosed` while registration is closed and setup is done; the username is
-    /// checked for its form only (whether it is taken shows at the finish, as with the classic
-    /// registration).
+    /// checked for its form only (whether it is taken shows at the finish).
     pub async fn register_start(&self, username: &str, request: &[u8]) -> AuthResult<OpaqueStep> {
         let username = Username::new(username)?;
         if !self.config.registration().allowed() && self.ports.users.administrators().await? > 0 {
@@ -278,10 +278,10 @@ impl OpaqueService {
         })
     }
 
-    /// Creates the account with the client's registration record and signs it in, under the
-    /// rules of the classic registration: while no active administrator exists, `setup_token`
-    /// must match and the account becomes an administrator; afterwards registration must be
-    /// open and creates plain users. The account has no classic password.
+    /// Creates the account with the client's registration record and signs it in. While no
+    /// active administrator exists (first-run setup), `setup_token` must match and the account
+    /// becomes an administrator; afterwards registration must be open and creates plain users.
+    /// The repository makes the final decision inside its lock.
     pub async fn register_finish(
         &self,
         registration: &str,
@@ -338,8 +338,8 @@ impl OpaqueService {
     /// credential request) and the registration of the new one (its registration request) in
     /// one round trip. The current password counts toward the lockout as at sign-in. While the
     /// account has a second factor, the caller needs a recent `aal2` session
-    /// (`StepUpRequired`). An account without a usable OPAQUE record (a classic account, or a
-    /// record of another suite or setup) fails at once with a validation error on `current`,
+    /// (`StepUpRequired`). An account without a usable OPAQUE record (an invited account that
+    /// has not enrolled yet, or a record of another suite or setup) fails at once with a validation error on `current`,
     /// before anything counts: the caller is signed in, so this reveals nothing.
     pub async fn change_start(
         &self,
@@ -398,8 +398,7 @@ impl OpaqueService {
 
     /// Finishes a password change: the credential finalization must prove the current
     /// password (a wrong one fails as a validation error on `current`, so clients do not take
-    /// it for an expired session), then the new record replaces the old one (and any classic
-    /// password), and the caller's other sessions and open second-step challenges are revoked.
+    /// it for an expired session), then the new record replaces the old one, and the caller's other sessions and open second-step challenges are revoked.
     pub async fn change_finish(
         &self,
         principal: &Principal,
@@ -453,110 +452,6 @@ impl OpaqueService {
         Ok(())
     }
 
-    /// Starts moving the caller's classic password to OPAQUE (`both` only; ADR-011): the client
-    /// sends the classic password once more, right after a classic sign-in, with the
-    /// registration request of the same password. The classic password is checked as by a
-    /// password change (it counts toward the lockout and fails as a validation error on
-    /// `current`), so a stolen session cannot replace the password. `ProtocolDisabled` while
-    /// the classic protocol is off: the server would see the password.
-    pub async fn upgrade_start(
-        &self,
-        principal: &Principal,
-        current: String,
-        request: &[u8],
-        client: &ClientInfo,
-    ) -> AuthResult<OpaqueStep> {
-        self.classic()?;
-        self.step.check(principal).await?;
-        let slot = self.guard.admit(client)?;
-        let Some((user, credential)) = self
-            .ports
-            .users
-            .find(&principal.username)
-            .await?
-            .filter(|(user, _)| user.id == principal.user_id)
-        else {
-            return Err(AuthError::Unauthorized);
-        };
-        let Some(credential) = credential else {
-            return Err(AuthError::validation(
-                "current",
-                "This account has no classic password to move.",
-            ));
-        };
-        let subject = Subject::User(user.id);
-        let seen = self.guard.begin(&subject).await.map_err(stale)?;
-        let current = Password::candidate(current);
-        if !self.ports.hasher.verify(&current, &credential.hash).await? {
-            slot.keep();
-            return Err(match self.guard.fail(client, &subject, seen).await {
-                AuthError::InvalidCredentials => {
-                    AuthError::validation("current", "Current password is incorrect.")
-                }
-                other => other,
-            });
-        }
-        self.guard.succeed(&subject).await.map_err(stale)?;
-        drop(slot);
-        let identifier = self.identifier();
-        let Some(response) = self
-            .server
-            .register(self.secret.bytes(), request, &identifier)?
-        else {
-            return Err(malformed("registrationRequest"));
-        };
-        let (token, mut draft) = self.draft(OpaquePurpose::Upgrade);
-        draft.user_id = Some(user.id);
-        draft.username = Some(user.username);
-        draft.identifier = Some(identifier);
-        self.records.start(&draft).await?;
-        Ok(OpaqueStep {
-            token,
-            response,
-            expires_at: draft.expires_at,
-            username: None,
-        })
-    }
-
-    /// Finishes the move to OPAQUE: stores the record and deletes the classic password in one
-    /// transaction, so the account signs in with OPAQUE only from now on (no downgrade). Like a
-    /// password change, it revokes the caller's other sessions (the current one stays) and the
-    /// account's open second-step challenges.
-    pub async fn upgrade_finish(
-        &self,
-        principal: &Principal,
-        registration: &str,
-        upload: &[u8],
-    ) -> AuthResult<()> {
-        self.classic()?;
-        self.step.check(principal).await?;
-        let record = self
-            .server
-            .record(upload)
-            .ok_or_else(|| malformed("registrationRecord"))?;
-        let state = self
-            .take(
-                registration,
-                OpaquePurpose::Upgrade,
-                Some(principal.user_id),
-            )
-            .await?
-            .ok_or_else(|| expired("registration"))?;
-        let identifier = state.identifier.ok_or_else(broken)?;
-        self.records
-            .save(principal.user_id, self.new_record(identifier, record))
-            .await
-            .map_err(stale)?;
-        let revoked = self
-            .ports
-            .sessions
-            .delete_all(principal.user_id, principal.session_id)
-            .await?;
-        self.step.revoke(principal.user_id).await?;
-        tracing::info!(user_id = %principal.user_id, revoked, "rsauth.password.upgraded");
-        Ok(())
-    }
-
     /// Starts an enrollment: the first OPAQUE password of an account an administrator invited
     /// or reset ([`crate::AdminService::invite`], [`crate::AdminService::enroll`]), with the
     /// enrollment token the administrator handed out and the client's registration request.
@@ -593,7 +488,7 @@ impl OpaqueService {
     }
 
     /// Finishes an enrollment: spends the enrollment token and stores the record in one
-    /// transaction (any classic password goes with it). Fails with a validation error on
+    /// transaction. Fails with a validation error on
     /// `registration` for an unknown, expired, or used state, and on `enrollment` when the
     /// token was spent, expired, or replaced by a newer one meanwhile. No session: the person
     /// signs in with the new password next, so a second factor still applies.
@@ -622,9 +517,18 @@ impl OpaqueService {
         Ok(())
     }
 
-    /// Deletes server states of protocol runs and enrollments that expired; returns how many.
+    /// Deletes server states of protocol runs and enrollments that expired, and the sign-in
+    /// failures of usernames without an account that no longer count
+    /// ([`crate::Lockout::is_stale`]); returns how many rows in all.
     pub async fn purge(&self) -> AuthResult<u64> {
-        self.records.purge(self.ports.clock.now()).await
+        let now = self.ports.clock.now();
+        let states = self.records.purge(now).await?;
+        let names = self
+            .ports
+            .users
+            .prune(now - self.config.failure_window())
+            .await?;
+        Ok(states + names)
     }
 
     /// Whether `record` was made by this server's suite and setup. Any other is treated as
@@ -736,16 +640,6 @@ impl OpaqueService {
             identifier,
             record,
             at: self.ports.clock.now(),
-        }
-    }
-
-    fn classic(&self) -> AuthResult<()> {
-        if self.config.password_protocol().classic() {
-            Ok(())
-        } else {
-            Err(AuthError::ProtocolDisabled {
-                protocol: self.config.password_protocol().as_str(),
-            })
         }
     }
 }

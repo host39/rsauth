@@ -4,7 +4,6 @@
 //! usernames without one, and identity links with first-run setup).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -13,10 +12,9 @@ use chrono::{DateTime, Utc};
 
 use crate::entities::{
     Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
-    Lockout, MfaChallenge, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
-    OpaqueRecord, OpaqueState, Passkey, PasswordCredential, Purpose, RegisterPolicy, Removal,
-    Reservation, Session, SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
-    Verdict,
+    Lockout, MfaChallenge, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord,
+    OpaqueState, Passkey, Purpose, RegisterPolicy, Removal, Reservation, Session, SignupRequest,
+    Subject, TotpFactor, User, UserPatch, Vault, VaultStatus, Verdict,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -31,7 +29,6 @@ use crate::values::{
 #[derive(Debug, Default)]
 struct State {
     users: HashMap<UserId, User>,
-    credentials: HashMap<UserId, PasswordCredential>,
     sessions: HashMap<SessionId, Session>,
     /// Lockout state of usernames without an account, by lowercase username.
     names: HashMap<String, Lockout>,
@@ -108,25 +105,6 @@ impl State {
             .values()
             .filter(|user| user.is_active_administrator())
             .count() as u64
-    }
-
-    fn insert(
-        &mut self,
-        user: NewUser,
-        role: Role,
-        pending: bool,
-        credential: NewPassword,
-    ) -> AuthResult<User> {
-        let user = self.add(user, role, pending)?;
-        self.credentials.insert(
-            user.id,
-            PasswordCredential {
-                user_id: user.id,
-                hash: credential.hash,
-                changed_at: credential.changed_at,
-            },
-        );
-        Ok(user)
     }
 
     /// Adds an account without a credential, pending since its creation when `pending` is set.
@@ -219,9 +197,10 @@ impl MemoryStore {
         self.state().enrollments.values().cloned().collect()
     }
 
-    /// The account's classic password credential, for tests.
-    pub fn credential(&self, user: UserId) -> Option<PasswordCredential> {
-        self.state().credentials.get(&user).cloned()
+    /// Adds an account without a credential (as by an identity provider's sign-in), for tests.
+    pub fn create(&self, user: NewUser) -> AuthResult<User> {
+        let role = user.role;
+        self.open()?.add(user, role, false)
     }
 
     /// The account's OPAQUE record, for tests.
@@ -252,22 +231,6 @@ impl MemoryStore {
 
 #[async_trait]
 impl UserRepository for MemoryStore {
-    async fn register(
-        &self,
-        user: NewUser,
-        credential: NewPassword,
-        policy: RegisterPolicy,
-    ) -> AuthResult<User> {
-        let mut state = self.open()?;
-        let admission = policy.decide(state.administrators())?;
-        state.insert(user, admission.role, admission.pending, credential)
-    }
-
-    async fn create(&self, user: NewUser, credential: NewPassword) -> AuthResult<User> {
-        let role = user.role;
-        self.open()?.insert(user, role, false, credential)
-    }
-
     async fn get(&self, id: UserId) -> AuthResult<Option<User>> {
         Ok(self.open()?.users.get(&id).cloned())
     }
@@ -282,19 +245,6 @@ impl UserRepository for MemoryStore {
             .collect();
         users.sort_by_key(|user| user.id);
         Ok(users)
-    }
-
-    async fn find(
-        &self,
-        username: &Username,
-    ) -> AuthResult<Option<(User, Option<PasswordCredential>)>> {
-        let state = self.open()?;
-        let canonical = username.canonical();
-        Ok(state
-            .users
-            .values()
-            .find(|user| user.username.canonical() == canonical)
-            .map(|user| (user.clone(), state.credentials.get(&user.id).cloned())))
     }
 
     async fn list(&self, page: Page) -> AuthResult<(Vec<User>, u64)> {
@@ -328,7 +278,6 @@ impl UserRepository for MemoryStore {
         };
         user.ensure_admin_remains(None, others)?;
         state.users.remove(&id);
-        state.credentials.remove(&id);
         state.sessions.retain(|_, session| session.user_id != id);
         state.identities.retain(|_, user| *user != id);
         state.vaults.remove(&id);
@@ -360,22 +309,6 @@ impl UserRepository for MemoryStore {
 
     /// Also deletes the account's OPAQUE record and pending enrollment, as the Postgres adapter
     /// does in the same transaction.
-    async fn set_password(&self, user: UserId, hash: String, at: DateTime<Utc>) -> AuthResult<()> {
-        let mut state = self.open()?;
-        state.user(user)?;
-        state.records.remove(&user);
-        state.enrollments.remove(&user);
-        state.credentials.insert(
-            user,
-            PasswordCredential {
-                user_id: user,
-                hash,
-                changed_at: at,
-            },
-        );
-        Ok(())
-    }
-
     async fn reserve(
         &self,
         subject: &Subject,
@@ -548,7 +481,6 @@ impl OpaqueRepository for MemoryStore {
         state
             .records
             .insert(user, to_record(user, record, created_at));
-        state.credentials.remove(&user);
         state.enrollments.remove(&user);
         Ok(())
     }
@@ -566,7 +498,6 @@ impl OpaqueRepository for MemoryStore {
         let user = enrollment.user_id;
         state.user(user)?;
         state.records.remove(&user);
-        state.credentials.remove(&user);
         state.enrollments.insert(user, enrollment.clone());
         Ok(())
     }
@@ -612,33 +543,7 @@ impl OpaqueRepository for MemoryStore {
         state
             .records
             .insert(user, to_record(user, record, created_at));
-        state.credentials.remove(&user);
         Ok(true)
-    }
-
-    async fn release(
-        &self,
-        user: UserId,
-        ip: IpAddr,
-        at: DateTime<Utc>,
-    ) -> AuthResult<Vec<OpaqueState>> {
-        let mut state = self.open()?;
-        let matches = |opaque: &OpaqueState| {
-            opaque.user_id == Some(user)
-                && opaque.purpose == OpaquePurpose::Login
-                && opaque.ip.is_some_and(|(key, _)| key == ip)
-                && opaque.expires_at > at
-        };
-        let hashes: Vec<TokenHash> = state
-            .opaque_states
-            .values()
-            .filter(|opaque| matches(opaque))
-            .map(|opaque| opaque.token_hash)
-            .collect();
-        Ok(hashes
-            .iter()
-            .filter_map(|hash| state.opaque_states.remove(hash))
-            .collect())
     }
 
     async fn start(&self, opaque: &OpaqueState) -> AuthResult<()> {
@@ -1525,11 +1430,31 @@ mod tests {
         }
     }
 
-    fn password() -> NewPassword {
-        NewPassword {
-            hash: "fake$password".to_owned(),
-            changed_at: DateTime::UNIX_EPOCH,
+    fn record() -> NewRecord {
+        NewRecord {
+            suite: "fake-v1".to_owned(),
+            server_key: "key".to_owned(),
+            identifier: b"identifier".to_vec(),
+            record: b"record".to_vec(),
+            at: DateTime::UNIX_EPOCH,
         }
+    }
+
+    fn enrollment(user: UserId) -> OpaqueEnrollment {
+        let mut hash = [0; 32];
+        hash[..16].copy_from_slice(user.as_uuid().as_bytes());
+        OpaqueEnrollment {
+            user_id: user,
+            token_hash: TokenHash::new(hash),
+            created_at: DateTime::UNIX_EPOCH,
+            expires_at: DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(1),
+        }
+    }
+
+    async fn create(store: &MemoryStore, username: &str) -> AuthResult<User> {
+        let user = new_user(username);
+        let id = user.id;
+        store.invite(user, &enrollment(id)).await
     }
 
     /// What a service decides while it still sees zero users.
@@ -1542,13 +1467,13 @@ mod tests {
     async fn decides_the_first_administrator_under_its_lock() {
         let store = MemoryStore::new();
         let first = store
-            .register(new_user("alice"), password(), STALE_FIRST)
+            .sign_up(new_user("alice"), record(), STALE_FIRST)
             .await
             .expect("first");
         assert_eq!(first.role, Role::Administrator);
         // A second caller that also saw zero users, with the right setup token, is refused.
         let second = store
-            .register(new_user("bob"), password(), STALE_FIRST)
+            .sign_up(new_user("bob"), record(), STALE_FIRST)
             .await
             .expect_err("closed");
         assert!(matches!(second, AuthError::RegistrationClosed));
@@ -1558,7 +1483,7 @@ mod tests {
             ..STALE_FIRST
         };
         let third = store
-            .register(new_user("carol"), password(), open)
+            .sign_up(new_user("carol"), record(), open)
             .await
             .expect("open");
         assert_eq!(third.role, Role::User);
@@ -1567,31 +1492,22 @@ mod tests {
     #[tokio::test]
     async fn compares_usernames_case_insensitively() {
         let store = MemoryStore::new();
-        store
-            .create(new_user("Alice"), password())
-            .await
-            .expect("created");
-        let duplicate = store
-            .create(new_user("aLiCe"), password())
-            .await
-            .expect_err("taken");
+        create(&store, "Alice").await.expect("created");
+        let duplicate = create(&store, "aLiCe").await.expect_err("taken");
         assert!(matches!(duplicate, AuthError::UsernameTaken));
         let username = Username::new("ALICE").expect("valid");
-        let (user, credential) = UserRepository::find(&store, &username)
+        let (user, record) = OpaqueRepository::find(&store, &username)
             .await
             .expect("found")
             .expect("exists");
         assert_eq!(user.username.as_str(), "Alice");
-        assert!(credential.is_some());
+        assert!(record.is_none(), "an invited account has no record yet");
     }
 
     #[tokio::test]
     async fn locks_once_for_concurrent_failures() {
         let store = MemoryStore::new();
-        let user = store
-            .create(new_user("alice"), password())
-            .await
-            .expect("created");
+        let user = create(&store, "alice").await.expect("created");
         let subject = Subject::User(user.id);
         let at = DateTime::UNIX_EPOCH;
         let since = at - chrono::TimeDelta::minutes(15);

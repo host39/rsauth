@@ -14,8 +14,7 @@
 //! are email sign-in's.
 //!
 //! Built by `AuthService::new` only while `password` and `email` are enabled,
-//! `AUTH_PASSWORD_RECOVERY_URL` is set (`AuthConfig::recovery`), and the password protocol
-//! includes OPAQUE. A reset leaves the account's second factors in place (the next sign-in still
+//! `AUTH_PASSWORD_RECOVERY_URL` is set (`AuthConfig::recovery`). A reset leaves the account's second factors in place (the next sign-in still
 //! asks for one) and cannot recover an end-to-end encrypted vault: its data key needs another
 //! slot.
 
@@ -110,12 +109,12 @@ impl RecoveryService {
     /// attempts, an address without an account) is `InvalidCode` and counts against the
     /// client's IP.
     ///
-    /// The reset deletes the account's password (OPAQUE record and any classic one), stores a
-    /// new enrollment in place of any earlier one, revokes every session, clears the lockout,
-    /// and ends open second-step challenges, as an administrator's reset does
-    /// (`AdminService::enroll`). The answer's token registers the new password with
+    /// The reset offers the account an OPAQUE enrollment in place of any earlier one, revokes
+    /// every session, clears the lockout, and ends open second-step challenges. Unlike an
+    /// administrator's reset (`AdminService::enroll`) it keeps the old password until the
+    /// enrollment is used. The answer's token registers the new password with
     /// `OpaqueService::enroll_start` and `enroll_finish`; it works for the mail's lifetime
-    /// (`AUTH_EMAIL_TTL_MINUTES`) and is the only way back in, so hand it to the person only.
+    /// (`AUTH_EMAIL_TTL_MINUTES`), so hand it to the person only.
     /// Two-factor authentication stays: the next sign-in still asks for the second step. The
     /// address must still be the account's verified address (`InvalidCode` otherwise), and a
     /// disabled account fails with `Forbidden`.

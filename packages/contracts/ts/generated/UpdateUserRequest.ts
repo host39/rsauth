@@ -3,14 +3,11 @@ import type { UserRole } from "./UserRole";
 
 /**
  * `PATCH /admin/users/{id}`: every field is optional and only the given ones change. Any change
- * signs the account out everywhere; a new password also clears a lockout.
+ * signs the account out everywhere. A new password is an enrollment
+ * (`POST /admin/users/{id}/enroll`).
  */
 export type UpdateUserRequest = { 
 /**
  * 1 to 80 characters.
  */
-displayName?: string, role?: UserRole, disabled?: boolean, 
-/**
- * A new password (12 to 256 bytes); also unlocks the account.
- */
-password?: string, };
+displayName?: string, role?: UserRole, disabled?: boolean, };
