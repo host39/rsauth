@@ -17,7 +17,7 @@
 //! nothing in this module runs: no route reaches it, no mail is sent, and the sessions it issued
 //! no longer verify.
 
-mod message;
+pub(crate) mod message;
 mod recovery;
 
 use std::sync::Arc;

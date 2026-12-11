@@ -15,12 +15,13 @@ use crate::entities::{
     Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
     Lockout, MfaChallenge, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
     OpaqueRecord, OpaqueState, Passkey, PasswordCredential, Purpose, RegisterPolicy, Removal,
-    Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Reservation, Session, SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Verdict,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
     EmailRepository, IdentityRepository, OpaqueRepository, PasskeyRepository, ReplayRepository,
-    SessionRepository, UserRepository, VaultRepository,
+    SessionRepository, SignupRepository, UserRepository, VaultRepository,
 };
 use crate::values::{
     Assurance, AuthMethod, ChallengeId, Email, Page, PasskeyId, Role, SessionId, SlotId, TokenHash,
@@ -62,6 +63,8 @@ struct State {
     opaque_states: HashMap<TokenHash, OpaqueState>,
     /// Pending OPAQUE enrollments, by account.
     enrollments: HashMap<UserId, OpaqueEnrollment>,
+    /// Requests of pending accounts for approval, by account.
+    signups: HashMap<UserId, SignupRequest>,
 }
 
 impl State {
@@ -343,6 +346,7 @@ impl UserRepository for MemoryStore {
             .opaque_states
             .retain(|_, opaque| opaque.user_id != Some(id));
         state.enrollments.remove(&id);
+        state.signups.remove(&id);
         Ok(true)
     }
 
@@ -446,6 +450,63 @@ fn to_record(user: UserId, record: NewRecord, created_at: DateTime<Utc>) -> Opaq
         record: record.record,
         created_at,
         changed_at: record.at,
+    }
+}
+
+#[async_trait]
+impl SignupRepository for MemoryStore {
+    async fn save(&self, request: &SignupRequest) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        if !state
+            .users
+            .get(&request.user_id)
+            .is_some_and(User::is_pending)
+        {
+            return Ok(false);
+        }
+        state.signups.insert(request.user_id, request.clone());
+        Ok(true)
+    }
+
+    async fn get(&self, user: UserId) -> AuthResult<Option<SignupRequest>> {
+        Ok(self.open()?.signups.get(&user).cloned())
+    }
+
+    async fn find(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(SignupRequest, Verdict)>> {
+        let state = self.open()?;
+        Ok(state
+            .signups
+            .values()
+            .filter(|request| request.expires_at > at)
+            .find_map(|request| {
+                if request.approve_hash == *hash {
+                    Some((request.clone(), Verdict::Approve))
+                } else if request.reject_hash == *hash {
+                    Some((request.clone(), Verdict::Reject))
+                } else {
+                    None
+                }
+            }))
+    }
+
+    async fn delete(&self, user: UserId) -> AuthResult<bool> {
+        Ok(self.open()?.signups.remove(&user).is_some())
+    }
+
+    async fn administrators(&self) -> AuthResult<Vec<Email>> {
+        let state = self.open()?;
+        let mut emails: Vec<Email> = state
+            .users
+            .values()
+            .filter(|user| user.is_active_administrator())
+            .filter_map(|user| user.verified_email().cloned())
+            .collect();
+        emails.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(emails)
     }
 }
 
@@ -1547,7 +1608,10 @@ mod tests {
         assert!(store.lock(&subject, seen, until).await.expect("locked"));
         // A second failure that saw the same state does not lock again.
         assert!(!store.lock(&subject, seen, until).await.expect("not locked"));
-        let stored = store.get(user.id).await.expect("read").expect("exists");
+        let stored = UserRepository::get(&store, user.id)
+            .await
+            .expect("read")
+            .expect("exists");
         assert_eq!(stored.lockout.lockouts, 1);
         // A correct password cannot clear it while it lasts.
         let locked = store.clear(&subject, at).await.expect("ok");

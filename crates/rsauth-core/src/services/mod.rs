@@ -25,6 +25,7 @@ mod password;
 mod sessions;
 mod setup;
 mod shared;
+mod signup;
 mod stepup;
 mod vault;
 
@@ -43,6 +44,7 @@ pub use crate::services::oidc::OidcService;
 pub use crate::services::opaque::OpaqueService;
 pub use crate::services::password::PasswordService;
 pub use crate::services::sessions::SessionService;
+pub use crate::services::signup::{Decided, Notice, Review, SignupInput, SignupService};
 pub use crate::services::vault::{
     KdfInput, NewVault, Rotation, SlotInput, VaultChange, VaultService,
 };

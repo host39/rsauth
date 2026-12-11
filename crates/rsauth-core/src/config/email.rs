@@ -419,7 +419,7 @@ impl EmailBuilder {
 /// Whether `value` is a page a link may point at: `https://` with a host (or `http://` to the
 /// loopback host, for development), an optional query, no fragment, no user info, at most 512
 /// characters.
-fn link_url(value: &str) -> bool {
+pub(crate) fn link_url(value: &str) -> bool {
     let (base, query) = value.split_once('?').unwrap_or((value, ""));
     value.chars().count() <= MAX_URL_CHARS
         && !value.contains('#')

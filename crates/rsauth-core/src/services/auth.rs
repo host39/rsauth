@@ -21,6 +21,7 @@ use crate::services::opaque::OpaqueService;
 use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::signup::SignupService;
 use crate::services::stepup::StepUp;
 use crate::services::vault::VaultService;
 use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
@@ -36,6 +37,7 @@ pub struct AuthService {
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
     recovery: Option<Arc<RecoveryService>>,
+    signup: Option<Arc<SignupService>>,
     vault: Option<Arc<VaultService>>,
     mfa: Option<Arc<MfaService>>,
 }
@@ -138,6 +140,10 @@ impl AuthService {
                 )),
                 _ => None,
             };
+        let signup = match config.signup() {
+            Some(settings) => Some(Arc::new(SignupService::new(&ports, settings)?)),
+            None => None,
+        };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
@@ -149,6 +155,7 @@ impl AuthService {
             oidc,
             email,
             recovery,
+            signup,
             vault,
             mfa,
         })
@@ -188,6 +195,12 @@ impl AuthService {
     /// `AUTH_PASSWORD_RECOVERY_URL` is set.
     pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
         self.recovery.as_ref()
+    }
+
+    /// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set:
+    /// a pending account's request, the approval mail, and the decision links.
+    pub fn signup(&self) -> Option<&Arc<SignupService>> {
+        self.signup.as_ref()
     }
 
     /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).

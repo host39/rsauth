@@ -16,6 +16,7 @@ mod opaque;
 mod passkeys;
 mod replays;
 mod sessions;
+mod signups;
 mod tokens;
 mod users;
 mod vaults;
@@ -33,6 +34,7 @@ pub use crate::ports::opaque::{OpaqueRepository, OpaqueServer};
 pub use crate::ports::passkeys::{PasskeyRepository, PasskeyVerifier};
 pub use crate::ports::replays::ReplayRepository;
 pub use crate::ports::sessions::SessionRepository;
+pub use crate::ports::signups::SignupRepository;
 pub use crate::ports::tokens::TokenIssuer;
 pub use crate::ports::users::UserRepository;
 pub use crate::ports::vaults::{Digest, VaultRepository};
@@ -44,7 +46,7 @@ pub use crate::ports::vaults::{Digest, VaultRepository};
 /// optional and set with their own methods ([`Ports::identities`], [`Ports::microsoft`],
 /// [`Ports::oidc`], [`Ports::replays`], [`Ports::emails`], [`Ports::mailer`], [`Ports::keyed`], [`Ports::vaults`], [`Ports::digest`], [`Ports::mfa`],
 /// [`Ports::mfa_crypto`], [`Ports::passkeys`], [`Ports::webauthn`], [`Ports::opaque_records`],
-/// [`Ports::opaque`]),
+/// [`Ports::opaque`], [`Ports::signups`]),
 /// so code
 /// that builds it keeps compiling. A service is only built for an enabled method, and only that
 /// service receives the method's ports.
@@ -94,6 +96,9 @@ pub struct Ports {
     /// The server side of OPAQUE; needed while the protocol includes OPAQUE (the `rsauth`
     /// facade fills it from its `opaque` feature when it is not set).
     pub opaque: Option<Arc<dyn OpaqueServer>>,
+    /// The requests of pending accounts for approval; needed while self-signup is on
+    /// (`AUTH_SIGNUP_LINK_URL`, ADR-014), together with [`Ports::mailer`].
+    pub signups: Option<Arc<dyn SignupRepository>>,
 }
 
 impl Ports {
@@ -125,7 +130,15 @@ impl Ports {
             webauthn: None,
             opaque_records: None,
             opaque: None,
+            signups: None,
         }
+    }
+
+    /// The requests of pending accounts for approval, for self-signup.
+    #[must_use]
+    pub fn signups(mut self, signups: Arc<dyn SignupRepository>) -> Self {
+        self.signups = Some(signups);
+        self
     }
 
     /// The identity link storage of Microsoft sign-in.

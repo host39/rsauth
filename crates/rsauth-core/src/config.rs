@@ -8,6 +8,7 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
+mod signup;
 mod webauthn;
 
 use std::borrow::Borrow;
@@ -28,6 +29,7 @@ pub use crate::config::microsoft::{
 pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
 pub(crate) use crate::config::opaque::OpaqueSetup;
 pub use crate::config::opaque::PasswordProtocol;
+pub use crate::config::signup::{SignupBuilder, SignupConfig};
 pub use crate::config::webauthn::{WebAuthnBuilder, WebAuthnConfig};
 
 const METHODS: &str = "AUTH_METHODS";
@@ -47,7 +49,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 56] = [
+const ORDER: [&str; 62] = [
     METHODS,
     opaque::PROTOCOL,
     opaque::SETUP,
@@ -89,6 +91,12 @@ const ORDER: [&str; 56] = [
     email::PER_HOUR,
     email::IP_PER_HOUR,
     email::MAX_ATTEMPTS,
+    signup::LINK_URL,
+    signup::NOTIFY,
+    signup::TTL_DAYS,
+    signup::TOKEN_ONLY,
+    signup::PER_HOUR,
+    signup::IP_PER_HOUR,
     mfa::MFA,
     mfa::KEY,
     mfa::KEY_PREVIOUS,
@@ -135,6 +143,7 @@ pub struct AuthConfig {
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
     email: Option<EmailConfig>,
+    signup: Option<SignupConfig>,
     mfa: Option<MfaConfig>,
     registration: Signups,
     vault: bool,
@@ -163,6 +172,7 @@ impl Default for AuthConfig {
             microsoft: None,
             oidc: None,
             email: None,
+            signup: None,
             mfa: None,
             registration: Signups::Off,
             vault: false,
@@ -221,6 +231,7 @@ impl AuthConfig {
         } else {
             None
         };
+        let signup = SignupConfig::parse(&mut reader);
         // The password protocol is read only while password sign-in is enabled, and the OPAQUE
         // setup only while the protocol includes OPAQUE.
         let password_protocol = if methods.contains(&AuthMethod::Password) {
@@ -290,6 +301,9 @@ impl AuthConfig {
         }
         if let Some(email) = email {
             builder = builder.email(email);
+        }
+        if let Some(signup) = signup {
+            builder = builder.signup(signup);
         }
         if let Some(mfa) = mfa {
             builder = builder.mfa(mfa);
@@ -372,6 +386,11 @@ impl AuthConfig {
         self.oidc
             .as_ref()
             .filter(|_| self.enabled(AuthMethod::Oidc))
+    }
+
+    /// The self-signup settings (`AUTH_SIGNUP_LINK_URL` and the rest, ADR-014), while set.
+    pub fn signup(&self) -> Option<&SignupConfig> {
+        self.signup.as_ref()
     }
 
     /// The email sign-in settings, while `email` is enabled.
@@ -493,6 +512,7 @@ impl fmt::Debug for AuthConfig {
             .field("oidc", &self.oidc())
             .field("email", &self.email())
             .field("registration", &self.registration)
+            .field("signup", &self.signup)
             .field("vault", &self.vault)
             .field("mfa", &self.mfa)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
@@ -568,6 +588,12 @@ impl AuthConfigBuilder {
     /// The OpenID Connect sign-in settings, used while [`AuthMethod::Oidc`] is enabled.
     pub fn oidc(mut self, oidc: OidcConfig) -> Self {
         self.config.oidc = Some(oidc);
+        self
+    }
+
+    /// Turns on self-signup notifications and approval links with these settings (ADR-014).
+    pub fn signup(mut self, signup: SignupConfig) -> Self {
+        self.config.signup = Some(signup);
         self
     }
 

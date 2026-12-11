@@ -1,6 +1,7 @@
 //! `Email`: an email address, normalised to one key per mailbox.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::error::{AuthError, AuthResult};
 
@@ -14,6 +15,14 @@ use crate::error::{AuthError, AuthResult};
 /// in a log in full; [`Email::as_str`] is for storage and mail only.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct Email(String);
+
+impl FromStr for Email {
+    type Err = AuthError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
 
 impl Email {
     pub const MAX_CHARS: usize = 254;
