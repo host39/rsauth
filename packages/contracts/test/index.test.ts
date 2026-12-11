@@ -30,8 +30,8 @@ import {
   opaqueLoginStartRequestSchema,
   opaquePasswordStartBodySchema,
   opaqueRegisterFinishRequestSchema,
-  opaqueRegisterStartRequestSchema,
   opaqueRegisterStartBodySchema,
+  opaqueRegisterStartRequestSchema,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
   recoveryCodesBodySchema,
@@ -717,4 +717,3 @@ test("enrollments carry no password and parse", () => {
     false
   );
 });
-
