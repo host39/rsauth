@@ -146,6 +146,7 @@ pub(crate) async fn sign_in(
             client,
         )
         .await
+        .map(|signed| signed.outcome)
 }
 
 /// Signs in with `password` from `client`, without a second step (`MfaRequired` when one is

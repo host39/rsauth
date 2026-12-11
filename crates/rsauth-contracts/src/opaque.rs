@@ -1,6 +1,7 @@
 //! DTOs for the `/auth/opaque/*` routes of OPAQUE password authentication (ADR-011):
-//! registration, sign-in, password changes, and the enrollment of an account an administrator
-//! invited or reset. Each operation is
+//! registration, sign-in, password changes, the enrollment of an account an administrator
+//! invited or reset, and the move of a record to the current server setup (ADR-017). Each
+//! operation is
 //! two round trips: a `start` that answers with a token and the server's message, and a
 //! `finish` that sends the token back with the client's next message.
 //!
@@ -380,6 +381,54 @@ impl fmt::Debug for OpaqueEnrollFinishRequest {
     }
 }
 
+/// `POST /auth/opaque/rekey/start` (signed in): the `rekey` token of the sign-in (from
+/// `SignInResponse` or `MfaChallengeResponse`) and the client's registration request for the
+/// same password (`client.startRegistration`: `registrationRequest`). The answer is an
+/// `OpaqueRegisterStartResponse`.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueRekeyStartRequest)]
+pub struct OpaqueRekeyStartRequest {
+    pub rekey: String,
+    /// base64url.
+    pub registration_request: String,
+}
+
+impl fmt::Debug for OpaqueRekeyStartRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueRekeyStartRequest")
+            .field("rekey", &REDACTED)
+            .field("registration_request", &REDACTED)
+            .finish()
+    }
+}
+
+/// `POST /auth/opaque/rekey/finish` (signed in): the `registration` token of the start and the
+/// client's registration record (`registrationRecord` of `client.finishRegistration`, with the
+/// same password). The record replaces the one under the previous setup; sessions stay. The
+/// registration gives a new export key: wrap a vault password slot again with it.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueRekeyFinishRequest)]
+pub struct OpaqueRekeyFinishRequest {
+    pub registration: String,
+    /// base64url.
+    pub registration_record: String,
+}
+
+impl fmt::Debug for OpaqueRekeyFinishRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpaqueRekeyFinishRequest")
+            .field("registration", &REDACTED)
+            .field("registration_record", &REDACTED)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +471,16 @@ mod tests {
             registration: "secret-token".to_owned(),
             registration_record: "c2VjcmV0LXJlY29yZA".to_owned(),
         };
-        let debug = format!("{enroll:?} {finish:?}");
+        let rekey: OpaqueRekeyStartRequest = serde_json::from_value(serde_json::json!({
+            "rekey": "secret-rekey",
+            "registrationRequest": "c2VjcmV0LXJlcXVlc3Q",
+        }))
+        .expect("reads");
+        let moved = OpaqueRekeyFinishRequest {
+            registration: "secret-token".to_owned(),
+            registration_record: "c2VjcmV0LXJlY29yZA".to_owned(),
+        };
+        let debug = format!("{enroll:?} {finish:?} {rekey:?} {moved:?}");
         assert!(
             !debug.contains("secret") && !debug.contains("c2VjcmV0"),
             "{debug}"

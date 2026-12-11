@@ -888,7 +888,7 @@ async fn password_slots_are_bound_to_the_current_password() {
         .identifier(
             setup.caller.user_id,
             setup.harness.opaque.suite(),
-            setup.harness.opaque.server_key(),
+            &[setup.harness.opaque.server_key().to_owned()],
         )
         .await
         .expect("read")
@@ -981,6 +981,80 @@ async fn a_record_of_another_setup_counts_as_missing() {
         .await
         .expect_err("no usable record");
     assert_eq!(field(&error), "replace[0].kind");
+}
+
+/// During a rotation of the OPAQUE setup (ADR-017), a record under the previous setup still
+/// signs in with the same export key, so its slot stays fresh; the rekey after that sign-in
+/// makes a new record (a new export key), and the slot reads stale until the client rewraps it.
+#[tokio::test]
+async fn a_rekey_makes_the_slot_stale_until_it_is_rewrapped() {
+    use crate::ports::OpaqueRepository;
+    use crate::services::fixture::{PASSWORD, client};
+    use crate::testing::FakeOpaque;
+
+    let setup = with_password().await;
+    // The record was made under a setup that is now the previous one.
+    let previous = encode(&[6; 128]);
+    let store = setup.harness.fakes.store.clone();
+    let (_, record) = OpaqueRepository::find(store.as_ref(), &setup.caller.username)
+        .await
+        .expect("read")
+        .expect("an account");
+    let record = record.expect("a record");
+    let moved = crate::entities::NewRecord {
+        suite: record.suite.clone(),
+        server_key: encode(&[6; 32]),
+        identifier: record.identifier.clone(),
+        record: record.record.clone(),
+        at: record.changed_at,
+    };
+    OpaqueRepository::save(store.as_ref(), setup.caller.user_id, moved)
+        .await
+        .expect("saved");
+    let harness = Harness::on(
+        setup.harness.fakes.clone(),
+        AuthConfig::builder().vault(true).opaque_previous(previous),
+    )
+    .await;
+    let vault = harness.auth.vault().expect("vault on").clone();
+    let stored = vault.get(&setup.caller).await.expect("stored");
+    assert!(
+        !password_slot(&stored).stale,
+        "the previous setup still opens it"
+    );
+
+    let step = harness
+        .opaque
+        .login_start("root", &FakeOpaque::request(), &client())
+        .await
+        .expect("answered");
+    let proven = harness
+        .opaque
+        .login_finish(
+            step.token.expose(),
+            &FakeOpaque::finalization(PASSWORD),
+            &client(),
+        )
+        .await
+        .expect("signs in");
+    let token = proven.rekey.clone().expect("a rekey");
+    let signed = proven.session().expect("a session");
+    let caller = harness.principal(&signed).await;
+    let start = harness
+        .opaque
+        .rekey_start(&caller, token.expose(), &FakeOpaque::request())
+        .await
+        .expect("starts");
+    harness
+        .opaque
+        .rekey_finish(&caller, start.token.expose(), &FakeOpaque::upload(PASSWORD))
+        .await
+        .expect("moved");
+    let stored = vault.get(&caller).await.expect("stored");
+    assert!(password_slot(&stored).stale, "a new export key");
+    let rewrap = VaultChange::new(1, proof(1), seal(2)).replace(password(PASSWORD_SLOT, 6));
+    let changed = vault.change(&caller, rewrap).await.expect("rewrapped");
+    assert!(!password_slot(&changed).stale);
 }
 
 #[tokio::test]

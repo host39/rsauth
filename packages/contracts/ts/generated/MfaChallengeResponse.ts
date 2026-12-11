@@ -15,4 +15,10 @@ challenge: string,
  * The kinds the account can verify with (empty for enrollment). A kind this release does
  * not know is skipped when reading.
  */
-factors: Array<MfaFactor>, expiresAt: string, };
+factors: Array<MfaFactor>, expiresAt: string, 
+/**
+ * Only from `POST /auth/opaque/login/finish`, while the account's password record was made
+ * under the previous server setup (ADR-017): keep it (and the password) through the second
+ * step, then use it as `SignInResponse::rekey` with the session that step answers.
+ */
+rekey?: string, };

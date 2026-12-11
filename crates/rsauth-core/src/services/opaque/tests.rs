@@ -18,7 +18,7 @@ use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, client_a
 use crate::services::{AdminService, AuthService, Invitee, MfaService, UserChanges};
 use crate::testing::{FakeOpaque, Fakes};
 use crate::totp;
-use crate::values::{Assurance, TokenHash};
+use crate::values::{Assurance, TokenHash, base64};
 
 const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -75,6 +75,7 @@ async fn login_from(
             client,
         )
         .await
+        .map(|signed| signed.outcome)
 }
 
 async fn login(opaque: &OpaqueService, username: &str, password: &str) -> AuthResult<SignIn> {
@@ -345,7 +346,8 @@ async fn the_start_that_fills_the_window_locks_until_it_proves_the_password() {
                 &client(),
             )
             .await
-            .expect("proven"),
+            .expect("proven")
+            .outcome,
     );
     assert!(lockout(&harness, "root").await.is_clear());
 }
@@ -717,7 +719,8 @@ async fn a_proven_password_gives_back_the_slot_of_its_start() {
                 &roaming,
             )
             .await
-            .expect("signs in"),
+            .expect("signs in")
+            .outcome,
     );
     opaque
         .login_start("root", &FakeOpaque::request(), &home)
@@ -1045,7 +1048,13 @@ impl OpaqueRepository for Sealed {
     async fn find(&self, _: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
-    async fn identifier(&self, _: UserId, _: &str, _: &str) -> AuthResult<Option<Vec<u8>>> {
+    async fn identifier(&self, _: UserId, _: &str, _: &[String]) -> AuthResult<Option<Vec<u8>>> {
+        panic!("OPAQUE storage was called while password sign-in is off")
+    }
+    async fn count(&self, _: &str, _: &str) -> AuthResult<u64> {
+        panic!("OPAQUE storage was called while password sign-in is off")
+    }
+    async fn rekey(&self, _: UserId, _: &str, _: &[u8], _: NewRecord) -> AuthResult<bool> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn sign_up(&self, _: NewUser, _: NewRecord, _: RegisterPolicy) -> AuthResult<User> {

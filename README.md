@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use rsauth::{
-    AuthConfig, AuthError, ClientInfo, OpaqueStep, Principal, Role, RsAuth, SignIn, bearer,
+    AuthConfig, AuthError, ClientInfo, OpaqueSignIn, OpaqueStep, Principal, Role, RsAuth, bearer,
     client_ip,
 };
 
@@ -81,12 +81,13 @@ async fn sign_in_start(
 }
 
 /// The second handler checks the client's finalization: a session (send `token.expose()` to the
-/// client), or a second step while `AUTH_MFA` is on.
+/// client), or a second step while `AUTH_MFA` is on. While a setup rotation runs, a record under
+/// the previous setup also gets a `rekey` token: send it too, so the client moves the record.
 async fn sign_in_finish(
     auth: &RsAuth,
     client: &ClientInfo,
     (login, finalization): (&str, &[u8]),
-) -> Result<SignIn, AuthError> {
+) -> Result<OpaqueSignIn, AuthError> {
     auth.limiter().check(client.ip())?;
     let opaque = auth.opaque().ok_or(AuthError::MethodDisabled { method: "password" })?;
     opaque.login_finish(login, finalization, client).await

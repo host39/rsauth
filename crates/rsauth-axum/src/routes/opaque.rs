@@ -1,6 +1,6 @@
-//! `/auth/opaque/*` routes of password sign-in, which always runs OPAQUE (ADR-011). Mounted only
-//! while password sign-in is enabled. No route takes a password: only OPAQUE messages and
-//! tokens.
+//! `/auth/opaque/*` routes of password sign-in, which always runs OPAQUE (ADR-011), including the
+//! move of a record to the current server setup after a rotation (ADR-017). Mounted only while
+//! password sign-in is enabled. No route takes a password: only OPAQUE messages and tokens.
 
 use axum::Json;
 use axum::extract::State;
@@ -12,12 +12,13 @@ use rsauth_contracts::{
     OpaqueEnrollStartRequest, OpaqueEnrollStartResponse, OpaqueLoginFinishRequest,
     OpaqueLoginStartRequest, OpaqueLoginStartResponse, OpaquePasswordFinishRequest,
     OpaquePasswordStartRequest, OpaquePasswordStartResponse, OpaqueRegisterFinishRequest,
-    OpaqueRegisterStartRequest, OpaqueRegisterStartResponse, SignInResponse,
+    OpaqueRegisterStartRequest, OpaqueRegisterStartResponse, OpaqueRekeyFinishRequest,
+    OpaqueRekeyStartRequest, SignInResponse,
 };
 
 use crate::error::HttpError;
 use crate::extract::{AuthUser, Client, JsonBody};
-use crate::routes::convert::{to_outcome, to_sign_in};
+use crate::routes::convert::{to_password, to_sign_in};
 use crate::state::AuthState;
 
 type Details<T> = Json<DetailsResponse<T>>;
@@ -57,7 +58,9 @@ pub(crate) async fn login_start(
 
 /// Finishes an OPAQUE sign-in with the client's credential finalization. While two-factor
 /// authentication is on, an account with a second factor (or whose role requires one) gets
-/// `202` with a challenge instead of a session.
+/// `202` with a challenge instead of a session. While the account's record was made under the
+/// previous server setup (`AUTH_OPAQUE_SETUP_PREVIOUS`), either body carries `rekey`: register
+/// the same password again with `POST /auth/opaque/rekey/start` and `/finish`.
 #[utoipa::path(
     post,
     path = "/auth/opaque/login/finish",
@@ -84,7 +87,66 @@ pub(crate) async fn login_finish(
         .opaque()?
         .login_finish(&body.login, &finalization, &client)
         .await?;
-    Ok(to_outcome(outcome)?)
+    Ok(to_password(outcome)?)
+}
+
+/// Starts moving the caller's password record to the current server setup (ADR-017): the
+/// `rekey` token of the sign-in under the previous setup, from that sign-in's session (or one
+/// created after it), and a registration request for the same password. Nothing counts toward
+/// the lockout: the sign-in proved the password.
+#[utoipa::path(
+    post,
+    path = "/auth/opaque/rekey/start",
+    operation_id = "rsauth_opaque_rekey_start",
+    tag = "rsauth.auth",
+    security(("bearerAuth" = [])),
+    request_body = OpaqueRekeyStartRequest,
+    responses(
+        (status = 200, description = "The registration response", body = DetailsResponse<OpaqueRegisterStartResponse>),
+        (status = 400, description = "An unknown, expired, or spent `rekey`, one from another account or an older session, a record already on the current setup (`VALIDATION_ERROR` on `rekey`), or a malformed request (`VALIDATION_ERROR` on `registrationRequest`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn rekey_start(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<OpaqueRekeyStartRequest>,
+) -> Result<Details<OpaqueRegisterStartResponse>, HttpError> {
+    let request = decode("registrationRequest", &body.registration_request)?;
+    let step = state
+        .opaque()?
+        .rekey_start(&user, &body.rekey, &request)
+        .await?;
+    Ok(details(OpaqueRegisterStartResponse::from(&step)))
+}
+
+/// Finishes the move with the start's `registration` token (never the sign-in's `rekey`): the
+/// new record replaces the one the sign-in proved under the previous setup. Sessions stay;
+/// the new export key replaces the old one, so wrap a vault password slot again right after.
+#[utoipa::path(
+    post,
+    path = "/auth/opaque/rekey/finish",
+    operation_id = "rsauth_opaque_rekey_finish",
+    tag = "rsauth.auth",
+    security(("bearerAuth" = [])),
+    request_body = OpaqueRekeyFinishRequest,
+    responses(
+        (status = 204, description = "The record uses the current setup"),
+        (status = 400, description = "A malformed record (`VALIDATION_ERROR` on `registrationRecord`), an unknown, expired, or spent `registration` (the sign-in's `rekey` is not one), a session other than a password session of that sign-in, or a record that changed meanwhile (`VALIDATION_ERROR` on `rekey`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn rekey_finish(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    JsonBody(body): JsonBody<OpaqueRekeyFinishRequest>,
+) -> Result<StatusCode, HttpError> {
+    let record = decode("registrationRecord", &body.registration_record)?;
+    state
+        .opaque()?
+        .rekey_finish(&user, &body.registration, &record)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Starts an OPAQUE registration: the server's registration response for the client's request.

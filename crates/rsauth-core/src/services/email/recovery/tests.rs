@@ -95,6 +95,7 @@ async fn login(
             from,
         )
         .await
+        .map(|signed| signed.outcome)
 }
 
 /// Registers the new password with the enrollment of a reset.

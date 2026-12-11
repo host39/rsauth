@@ -48,9 +48,10 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 63] = [
+const ORDER: [&str; 64] = [
     METHODS,
     opaque::SETUP,
+    opaque::SETUP_PREVIOUS,
     opaque::ENROLL_HOURS,
     REGISTRATION,
     VAULT,
@@ -138,6 +139,10 @@ pub struct AuthConfig {
     opaque_setup: Option<OpaqueSetup>,
     /// `AUTH_OPAQUE_SETUP` was given but does not decode (reported by `build`).
     invalid_setup: bool,
+    /// The setup before a rotation (`AUTH_OPAQUE_SETUP_PREVIOUS`, ADR-017).
+    opaque_previous: Option<OpaqueSetup>,
+    /// `AUTH_OPAQUE_SETUP_PREVIOUS` was given but does not decode (reported by `build`).
+    invalid_previous: bool,
     opaque_enrollment: TimeDelta,
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
@@ -166,6 +171,8 @@ impl Default for AuthConfig {
             methods: vec![AuthMethod::Password],
             opaque_setup: None,
             invalid_setup: false,
+            opaque_previous: None,
+            invalid_previous: false,
             opaque_enrollment: TimeDelta::hours(opaque::DEFAULT_ENROLL_HOURS.into()),
             microsoft: None,
             oidc: None,
@@ -245,6 +252,9 @@ impl AuthConfig {
         } else {
             (None, opaque::DEFAULT_ENROLL_HOURS)
         };
+        // Read whatever the methods: `build` refuses a previous setup without password sign-in,
+        // since it would silently answer nothing.
+        let opaque_previous = reader.text(opaque::SETUP_PREVIOUS);
         let registration = reader.choice(REGISTRATION, defaults.registration);
         let vault = reader.flag(VAULT, defaults.vault);
         // Two-factor settings are read only while it is on.
@@ -283,6 +293,9 @@ impl AuthConfig {
         }
         if let Some(setup) = opaque_setup {
             builder = builder.opaque_setup(setup);
+        }
+        if let Some(previous) = opaque_previous {
+            builder = builder.opaque_previous(previous);
         }
         if let Some(microsoft) = microsoft {
             builder = builder.microsoft(microsoft);
@@ -351,6 +364,14 @@ impl AuthConfig {
     /// secret that only the OPAQUE port reads.
     pub(crate) fn opaque_setup(&self) -> Option<&OpaqueSetup> {
         self.opaque_setup
+            .as_ref()
+            .filter(|_| self.enabled(AuthMethod::Password))
+    }
+
+    /// The previous OPAQUE server setup (`AUTH_OPAQUE_SETUP_PREVIOUS`) during a rotation
+    /// (ADR-017): it answers only the records made under it. A root secret like the current one.
+    pub(crate) fn opaque_previous(&self) -> Option<&OpaqueSetup> {
+        self.opaque_previous
             .as_ref()
             .filter(|_| self.enabled(AuthMethod::Password))
     }
@@ -498,6 +519,7 @@ impl fmt::Debug for AuthConfig {
             .debug_struct("AuthConfig")
             .field("methods", &self.methods)
             .field("opaque_setup", &self.opaque_setup)
+            .field("opaque_previous", &self.opaque_previous)
             .field("opaque_enrollment", &self.opaque_enrollment)
             .field("microsoft", &self.microsoft())
             .field("oidc", &self.oidc())
@@ -553,6 +575,19 @@ impl AuthConfigBuilder {
         let setup = OpaqueSetup::parse(setup.as_ref());
         self.config.invalid_setup = setup.is_none();
         self.config.opaque_setup = setup;
+        self
+    }
+
+    /// The OPAQUE server setup before a rotation (`AUTH_OPAQUE_SETUP_PREVIOUS`, ADR-017), in the
+    /// form of [`AuthConfigBuilder::opaque_setup`]. Sign-in answers the records made under it
+    /// with it and asks their clients to register again under the current setup; new records
+    /// always use the current one. Must differ from the current setup and needs password
+    /// sign-in. Remove it once [`crate::AdminService::opaque_records`] counts no record under it,
+    /// or when the rest may recover their passwords.
+    pub fn opaque_previous(mut self, setup: impl AsRef<str>) -> Self {
+        let setup = OpaqueSetup::parse(setup.as_ref());
+        self.config.invalid_previous = setup.is_none();
+        self.config.opaque_previous = setup;
         self
     }
 
@@ -692,6 +727,14 @@ impl AuthConfigBuilder {
                 opaque::SETUP,
                 !config.enabled(AuthMethod::Password)
                     || (config.opaque_setup.is_some() && !config.invalid_setup),
+            ),
+            (
+                opaque::SETUP_PREVIOUS,
+                !config.invalid_previous
+                    && config.opaque_previous.as_ref().is_none_or(|previous| {
+                        config.enabled(AuthMethod::Password)
+                            && config.opaque_setup.as_ref() != Some(previous)
+                    }),
             ),
             (
                 opaque::ENROLL_HOURS,
@@ -1014,6 +1057,53 @@ mod tests {
         assert_eq!(email.opaque_enrollment(), TimeDelta::hours(72));
         let built = AuthConfig::builder().build();
         assert_eq!(built.expect_err("no setup").fields, ["AUTH_OPAQUE_SETUP"]);
+    }
+
+    #[test]
+    fn reads_a_previous_opaque_setup_and_refuses_a_misconfigured_one() {
+        let previous = crate::values::base64::encode(&[8; 128]);
+        let config =
+            AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP_PREVIOUS", &previous)])).expect("valid");
+        assert_eq!(
+            config.opaque_previous().map(|setup| setup.bytes().to_vec()),
+            Some(vec![8; 128])
+        );
+        assert!(
+            !format!("{config:?}").contains(&previous),
+            "the previous setup is redacted"
+        );
+        assert!(
+            AuthConfig::parse(&env(&[]))
+                .expect("valid")
+                .opaque_previous()
+                .is_none()
+        );
+        // Unreadable, or the current setup again.
+        for value in ["short", "not base64!", setup().as_str()] {
+            assert_eq!(
+                fields(&[("AUTH_OPAQUE_SETUP_PREVIOUS", value)]),
+                ["AUTH_OPAQUE_SETUP_PREVIOUS"],
+                "{value}"
+            );
+        }
+        assert_eq!(
+            builder()
+                .opaque_previous(setup())
+                .build()
+                .expect_err("the same setup")
+                .fields,
+            ["AUTH_OPAQUE_SETUP_PREVIOUS"]
+        );
+        // Without password sign-in it would answer nothing: refused, unlike the current setup.
+        assert_eq!(
+            fields(&[
+                ("AUTH_METHODS", "email"),
+                ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
+                ("AUTH_EMAIL_SECRET", "q7Zt3vLx9Rk2Wm8Pn4Hd6Fj1Bc5Gs0Ya"),
+                ("AUTH_OPAQUE_SETUP_PREVIOUS", &previous),
+            ]),
+            ["AUTH_OPAQUE_SETUP_PREVIOUS"]
+        );
     }
 
     const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";

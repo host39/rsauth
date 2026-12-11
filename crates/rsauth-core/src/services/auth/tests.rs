@@ -84,8 +84,22 @@ impl OpaqueRepository for Sealed {
         &self,
         _user: UserId,
         _suite: &str,
-        _server_key: &str,
+        _keys: &[String],
     ) -> AuthResult<Option<Vec<u8>>> {
+        self.touched()
+    }
+
+    async fn count(&self, _suite: &str, _server_key: &str) -> AuthResult<u64> {
+        self.touched()
+    }
+
+    async fn rekey(
+        &self,
+        _user: UserId,
+        _from: &str,
+        _proved: &[u8],
+        _record: NewRecord,
+    ) -> AuthResult<bool> {
         self.touched()
     }
 

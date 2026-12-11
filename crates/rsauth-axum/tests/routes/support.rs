@@ -32,12 +32,13 @@ pub struct App {
 impl App {
     /// The router on fresh fakes with `config` plus the test setup token and OPAQUE setup.
     pub async fn with(config: AuthConfigBuilder) -> Self {
-        let config = config
-            .setup_token(SETUP)
-            .opaque_setup(Fakes::SETUP)
-            .build()
-            .expect("valid config");
-        let fakes = Fakes::new();
+        Self::on(Fakes::new(), config.opaque_setup(Fakes::SETUP)).await
+    }
+
+    /// The router on `fakes` with `config` (its own OPAQUE setup) plus the test setup token: a
+    /// restart with other settings over the same storage.
+    pub async fn on(fakes: Fakes, config: AuthConfigBuilder) -> Self {
+        let config = config.setup_token(SETUP).build().expect("valid config");
         let limiter = RateLimiter::new(fakes.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(fakes.ports(), &config);
         let auth = AuthService::new(fakes.ports(), config)

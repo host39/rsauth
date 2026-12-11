@@ -45,6 +45,7 @@ pub(crate) async fn sign_in(
             client,
         )
         .await
+        .map(|signed| signed.outcome)
 }
 
 /// Signs in with [`PASSWORD`], expecting a session without a second step.

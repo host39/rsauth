@@ -70,16 +70,21 @@ pub trait OpaqueRepository: Send + Sync {
     async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>>;
 
     /// The credential identifier of the account's record, random per registration (a sign-up,
-    /// a password change, or an enrollment), when the record was made with `suite` and the
-    /// server key `server_key` (base64url) of this server's setup; `None` while the account has
-    /// no record or only one of another suite or setup, which no sign-in accepts. The vault binds
-    /// password slots to its digest (ADR-016).
+    /// a password change, an enrollment, or a rekey), when the record was made with `suite` and
+    /// one of the server keys `keys` (base64url) of this server's setups (the current one, and
+    /// the previous one during a rotation); `None` while the account has no record or only one
+    /// of another suite or setup, which no sign-in accepts. The vault binds password slots to
+    /// its digest (ADR-016).
     async fn identifier(
         &self,
         user: UserId,
         suite: &str,
-        server_key: &str,
+        keys: &[String],
     ) -> AuthResult<Option<Vec<u8>>>;
+
+    /// How many records of `suite` carry the server key `server_key` (base64url): the accounts
+    /// still on a setup (ADR-017).
+    async fn count(&self, suite: &str, server_key: &str) -> AuthResult<u64>;
 
     /// Self-registration with an OPAQUE record, in one transaction: take a fixed advisory lock
     /// (the one `UserRepository::update` takes), count the active administrators
@@ -98,6 +103,19 @@ pub trait OpaqueRepository: Send + Sync {
     /// Stores the account's record (or replaces it, keeping `created_at`) and deletes any
     /// pending enrollment, in one transaction. `NotFound` when the account is missing.
     async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()>;
+
+    /// Moves the account's record to the current setup after a sign-in under the previous one
+    /// (ADR-017): replaces it with `record` (keeping `created_at`) only while it is still the
+    /// record the sign-in proved (of `record.suite`, with the server key `from` and the
+    /// credential identifier `proved`), under the account's row lock; `false` (nothing changed)
+    /// when the record changed meanwhile or is gone. Pending enrollments stay.
+    async fn rekey(
+        &self,
+        user: UserId,
+        from: &str,
+        proved: &[u8],
+        record: NewRecord,
+    ) -> AuthResult<bool>;
 
     /// Creates an account an administrator invites: no credential, only `enrollment` (for
     /// `user.id`), in one transaction. `UsernameTaken` when the username is in use.

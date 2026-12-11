@@ -62,10 +62,11 @@
 //! let opaque = auth.opaque().ok_or("password sign-in is off")?; // `AUTH_METHODS`
 //! let step = opaque.login_start("alice", &request, &client).await?;
 //! // ... the client finishes its half with `step.response` ...
-//! let signed = match opaque
+//! let proven = opaque
 //!     .login_finish(step.token.expose(), &finalization, &client)
-//!     .await?
-//! {
+//!     .await?;
+//! // `proven.rekey`: the record predates a setup rotation; register it again (ADR-017).
+//! let signed = match proven.outcome {
 //!     SignIn::Session(signed) => signed,
 //!     _ => return Err("a second step follows (`AUTH_MFA`)".into()),
 //! };
@@ -156,9 +157,13 @@ pub mod base64url {
     pub use rsauth_core::values::base64::{decode, encode};
 }
 /// Password sign-in over OPAQUE (ADR-011): [`OpaqueService`] at `auth.opaque()` while `password`
-/// is enabled, what the round trips return, and the enrollments administrators hand out
-/// ([`AdminService::invite`], [`AdminService::enroll`]).
-pub use rsauth_core::{Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueStep};
+/// is enabled, what the round trips return (a sign-in's [`OpaqueSignIn`] carries the rekey token
+/// of a rotation, ADR-017), the enrollments administrators hand out ([`AdminService::invite`],
+/// [`AdminService::enroll`]), and the records per server setup
+/// ([`AdminService::opaque_records`]).
+pub use rsauth_core::{
+    Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueSignIn, OpaqueStep, RecordCounts,
+};
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{
@@ -195,9 +200,9 @@ pub mod contracts {
         DetailsResponse, EmailConfirmRequest, EmailSetupRequest, EmailStartRequest,
         EmailStartResponse, EmailVerifyRequest, EnrollmentResponse, ErrorResponse,
         InviteUserRequest, ListResponse, ListUsersQuery, MicrosoftSetupRequest,
-        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, SessionResponse,
-        SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest, UpdateUserRequest,
-        UserResponse, UserRole,
+        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, OpaqueRecordsResponse,
+        SessionResponse, SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest,
+        UpdateUserRequest, UserResponse, UserRole,
     };
     pub use rsauth_contracts::{
         MfaChallengeResponse, MfaCodeRequest, MfaFactor, MfaStatus, MfaSummaryResponse,
@@ -209,6 +214,7 @@ pub mod contracts {
         OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
         OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
         OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
+        OpaqueRekeyFinishRequest, OpaqueRekeyStartRequest,
     };
     pub use rsauth_contracts::{
         PUBLIC_KEY, PasskeyBeginResponse, PasskeyFinishRequest, PasskeyRenameRequest,

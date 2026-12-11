@@ -69,6 +69,21 @@ impl fmt::Debug for EnrollmentResponse {
     }
 }
 
+/// `GET /admin/opaque/records`: how many OPAQUE password records each server setup answers
+/// (ADR-017). During a rotation `previous` falls as people sign in; at `0` the operator removes
+/// `AUTH_OPAQUE_SETUP_PREVIOUS`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::OpaqueRecordsResponse)]
+pub struct OpaqueRecordsResponse {
+    /// Records under `AUTH_OPAQUE_SETUP`.
+    pub current: u64,
+    /// Records under `AUTH_OPAQUE_SETUP_PREVIOUS`; absent while none is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<u64>,
+}
+
 /// `PATCH /admin/users/{id}`: every field is optional and only the given ones change. Any change
 /// signs the account out everywhere. A new password is an enrollment
 /// (`POST /admin/users/{id}/enroll`).

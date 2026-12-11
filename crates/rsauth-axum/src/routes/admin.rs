@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_contracts::{
     DetailsResponse, EnrollmentResponse, ErrorResponse, InviteUserRequest, ListResponse,
-    ListUsersQuery, UpdateUserRequest, UserResponse,
+    ListUsersQuery, OpaqueRecordsResponse, UpdateUserRequest, UserResponse,
 };
 use rsauth_core::{DisplayName, Invitee, Page, UserChanges, UserId};
 
@@ -172,6 +172,32 @@ pub(crate) async fn update(
         .update(&user, UserId::from(id), changes)
         .await?;
     Ok(details(to_user(&account)))
+}
+
+/// How many OPAQUE password records the current server setup and, during a rotation, the
+/// previous one (`AUTH_OPAQUE_SETUP_PREVIOUS`) answer (ADR-017). Remove the previous setup once
+/// `previous` reaches `0`, or when the rest may recover their passwords.
+#[utoipa::path(
+    get,
+    path = "/admin/opaque/records",
+    operation_id = "rsauth_count_opaque_records",
+    tag = "rsauth.admin",
+    security(("bearerAuth" = [])),
+    responses(
+        (status = 200, description = "The records per setup", body = DetailsResponse<OpaqueRecordsResponse>),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no `aal2` session while the administrator has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator (`FORBIDDEN`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn records(
+    State(state): State<AuthState>,
+    user: AuthUser,
+) -> Result<Details<OpaqueRecordsResponse>, HttpError> {
+    let counts = state.admin().opaque_records(&user).await?;
+    Ok(details(OpaqueRecordsResponse {
+        current: counts.current,
+        previous: counts.previous,
+    }))
 }
 
 /// Clears the account's lockout so the person can sign in again at once.

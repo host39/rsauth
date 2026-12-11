@@ -35,8 +35,8 @@ pub use crate::services::auth::AuthService;
 pub use crate::services::email::{Delivery, EmailService, RecoveryService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
-    Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, OidcProvider, OpaqueChange, OpaqueStep,
-    PasskeyStart, SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
+    Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, OidcProvider, OpaqueChange, OpaqueSignIn,
+    OpaqueStep, PasskeyStart, RecordCounts, SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
 };
 pub use crate::services::limiter::RateLimiter;
 pub use crate::services::mfa::MfaService;

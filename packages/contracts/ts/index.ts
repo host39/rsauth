@@ -45,9 +45,12 @@ import type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartRespon
 import type { OpaquePasswordFinishRequest } from "#generated/OpaquePasswordFinishRequest";
 import type { OpaquePasswordStartRequest } from "#generated/OpaquePasswordStartRequest";
 import type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStartResponse";
+import type { OpaqueRecordsResponse } from "#generated/OpaqueRecordsResponse";
 import type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
 import type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
 import type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+import type { OpaqueRekeyFinishRequest } from "#generated/OpaqueRekeyFinishRequest";
+import type { OpaqueRekeyStartRequest } from "#generated/OpaqueRekeyStartRequest";
 import type { PasskeyBeginResponse } from "#generated/PasskeyBeginResponse";
 import type { PasskeyFinishRequest } from "#generated/PasskeyFinishRequest";
 import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
@@ -121,9 +124,12 @@ export type { OpaqueLoginStartResponse } from "#generated/OpaqueLoginStartRespon
 export type { OpaquePasswordFinishRequest } from "#generated/OpaquePasswordFinishRequest";
 export type { OpaquePasswordStartRequest } from "#generated/OpaquePasswordStartRequest";
 export type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStartResponse";
+export type { OpaqueRecordsResponse } from "#generated/OpaqueRecordsResponse";
 export type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
 export type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
 export type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+export type { OpaqueRekeyFinishRequest } from "#generated/OpaqueRekeyFinishRequest";
+export type { OpaqueRekeyStartRequest } from "#generated/OpaqueRekeyStartRequest";
 export type { PasskeyBeginResponse } from "#generated/PasskeyBeginResponse";
 export type { PasskeyFinishRequest } from "#generated/PasskeyFinishRequest";
 export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
@@ -184,7 +190,8 @@ export const REQUEST_ID_HEADER = "X-Request-Id";
  * `mfa*`, `totp*`, and `recoveryCodes` routes only while the server turns on two-factor
  * authentication, the `webauthn*` routes only while it also turns on security keys
  * (`MfaSummaryResponse.factors` may then list `webauthn`). Passwords use OPAQUE only: the
- * `opaque*`, `inviteUser`, and `enrollUser` routes exist while the server enables `password`.
+ * `opaque*`, `inviteUser`, `enrollUser`, and `opaqueRecords` routes exist while the server enables
+ * `password`.
  * `passkeyBegin` and `passkeyFinish` exist while it enables `passkey` (sign-in passkeys register
  * through `webauthnRegisterBegin` with `passkey: true`), and `resetUserMfa` while
  * `AUTH_MFA_ADMIN_RESET` is on.
@@ -209,6 +216,7 @@ export const authRoutes = {
   inviteUser: "/admin/users/invite",
   enrollUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/enroll`,
   resetUserMfa: (id: string) => `/admin/users/${encodeURIComponent(id)}/mfa`,
+  opaqueRecords: "/admin/opaque/records",
   microsoftSetup: "/auth/microsoft/setup",
   oidcSession: "/auth/oidc/session",
   oidcSetup: "/auth/oidc/setup",
@@ -246,6 +254,8 @@ export const authRoutes = {
   opaquePasswordFinish: "/auth/opaque/password/finish",
   opaqueEnrollStart: "/auth/opaque/enroll/start",
   opaqueEnrollFinish: "/auth/opaque/enroll/finish",
+  opaqueRekeyStart: "/auth/opaque/rekey/start",
+  opaqueRekeyFinish: "/auth/opaque/rekey/finish",
 } as const;
 
 /** Error codes the auth routes answer with. New codes may appear; handle unknown ones generically. */
@@ -566,10 +576,17 @@ export const emailSetupRequestSchema = z.object({
   setupToken: z.string().min(1),
 }) satisfies z.ZodType<EmailSetupRequest>;
 
+/**
+ * A new session. `rekey` comes only from `POST /auth/opaque/login/finish` while the account's
+ * password record was made under the server's previous OPAQUE setup: register the same password
+ * again with `authRoutes.opaqueRekeyStart` and `opaqueRekeyFinish`, then wrap a vault password
+ * slot again with the new export key.
+ */
 export const signInResponseSchema = z.object({
   token: z.string(),
   expiresAt: timestamp,
   user: userResponseSchema,
+  rekey: z.string().optional(),
 }) satisfies z.ZodType<SignInResponse>;
 
 /** Which second step a sign-in needs. */
@@ -588,6 +605,7 @@ export const mfaChallengeResponseSchema = z.object({
   challenge: z.string(),
   factors: responseFactors,
   expiresAt: timestamp,
+  rekey: z.string().optional(),
 }) satisfies z.ZodType<MfaChallengeResponse>;
 
 /**
@@ -718,6 +736,25 @@ export const opaqueEnrollFinishRequestSchema = z.object({
   registration: opaqueToken,
   registrationRecord: opaqueMessage,
 }) satisfies z.ZodType<OpaqueEnrollFinishRequest>;
+
+/**
+ * `POST /auth/opaque/rekey/start` (signed in with the session of the sign-in that answered
+ * `rekey`): `registrationRequest` of `client.startRegistration` with the same password. The
+ * answer parses with `opaqueRegisterStartBodySchema`.
+ */
+export const opaqueRekeyStartRequestSchema = z.object({
+  rekey: opaqueToken,
+  registrationRequest: opaqueMessage,
+}) satisfies z.ZodType<OpaqueRekeyStartRequest>;
+
+/**
+ * `POST /auth/opaque/rekey/finish`: `registrationRecord` of `client.finishRegistration`. Its
+ * `exportKey` replaces the one of the sign-in: wrap a vault password slot again with it.
+ */
+export const opaqueRekeyFinishRequestSchema = z.object({
+  registration: opaqueToken,
+  registrationRecord: opaqueMessage,
+}) satisfies z.ZodType<OpaqueRekeyFinishRequest>;
 
 /** The only WebAuthn credential type. */
 const publicKey = z.literal("public-key");
@@ -1000,6 +1037,15 @@ export const enrollmentResponseSchema = z.object({
   expiresAt: timestamp,
 }) satisfies z.ZodType<EnrollmentResponse>;
 
+/**
+ * `GET /admin/opaque/records`: the password records under the current OPAQUE setup and, during a
+ * rotation, under the previous one (absent otherwise).
+ */
+export const opaqueRecordsResponseSchema = z.object({
+  current: z.number().int().nonnegative(),
+  previous: z.number().int().nonnegative().optional(),
+}) satisfies z.ZodType<OpaqueRecordsResponse>;
+
 export const updateUserRequestSchema = z.object({
   displayName: displayName.optional(),
   role: userRoleSchema.optional(),
@@ -1229,7 +1275,7 @@ export const passkeyListBodySchema = listResponseSchema(passkeyResponseSchema);
 export const passkeyBeginBodySchema = detailsResponseSchema(passkeyBeginResponseSchema);
 /** `POST /auth/opaque/login/start` */
 export const opaqueLoginStartBodySchema = detailsResponseSchema(opaqueLoginStartResponseSchema);
-/** `POST /auth/opaque/register/start` */
+/** `POST /auth/opaque/register/start` and `POST /auth/opaque/rekey/start` */
 export const opaqueRegisterStartBodySchema = detailsResponseSchema(
   opaqueRegisterStartResponseSchema
 );
@@ -1239,6 +1285,8 @@ export const opaquePasswordStartBodySchema = detailsResponseSchema(
 );
 /** `POST /auth/opaque/enroll/start` */
 export const opaqueEnrollStartBodySchema = detailsResponseSchema(opaqueEnrollStartResponseSchema);
+/** `GET /admin/opaque/records` */
+export const opaqueRecordsBodySchema = detailsResponseSchema(opaqueRecordsResponseSchema);
 /**
  * `POST /admin/users/invite` (`201`), `POST /admin/users/{id}/enroll`, and
  * `POST /auth/password/reset`

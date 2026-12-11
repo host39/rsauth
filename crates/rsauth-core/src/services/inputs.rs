@@ -103,6 +103,36 @@ impl SignIn {
     }
 }
 
+/// The outcome of a proven OPAQUE password ([`crate::OpaqueService::login_finish`]): the
+/// [`SignIn`] every method answers, and while the account's record was made under the previous
+/// server setup (`AUTH_OPAQUE_SETUP_PREVIOUS`, ADR-017), a rekey token. With it, the client
+/// registers the same password under the current setup once it holds the session
+/// ([`crate::OpaqueService::rekey_start`]), and then wraps a vault password slot again with
+/// the new export key. Shown to the client once; only its hash is stored. `Debug` hides it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct OpaqueSignIn {
+    pub outcome: SignIn,
+    pub rekey: Option<SessionToken>,
+}
+
+impl OpaqueSignIn {
+    /// The session, when no second step is needed.
+    pub fn session(self) -> Option<SignedIn> {
+        self.outcome.session()
+    }
+}
+
+/// How many OPAQUE records each server setup answers ([`crate::AdminService::opaque_records`],
+/// ADR-017): `current` under `AUTH_OPAQUE_SETUP`, and `previous` under
+/// `AUTH_OPAQUE_SETUP_PREVIOUS` (`None` while none is set).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct RecordCounts {
+    pub current: u64,
+    pub previous: Option<u64>,
+}
+
 /// The server's answer to the first message of an OPAQUE run (ADR-011): the token that names
 /// the server's state (shown to the client once; only its hash is stored), the protocol
 /// message for the client, and when the state expires.

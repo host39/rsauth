@@ -205,7 +205,7 @@ impl fmt::Debug for MicrosoftSetupRequest {
 
 /// A new session after registration or sign-in.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::SignInResponse)]
 pub struct SignInResponse {
@@ -215,6 +215,13 @@ pub struct SignInResponse {
     /// up to the absolute session lifetime.
     pub expires_at: DateTime<Utc>,
     pub user: UserResponse,
+    /// Only from `POST /auth/opaque/login/finish`, while the account's password record was made
+    /// under the previous server setup (ADR-017): register the same password again under the
+    /// current setup with `POST /auth/opaque/rekey/start` and `/finish` (with this session),
+    /// then wrap a vault password slot again with the new export key. Returned only here;
+    /// valid for the recent sign-in window (`AUTH_RECENT_SIGNIN_MINUTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey: Option<String>,
 }
 
 impl fmt::Debug for SignInResponse {
@@ -224,6 +231,7 @@ impl fmt::Debug for SignInResponse {
             .field("token", &REDACTED)
             .field("expires_at", &self.expires_at)
             .field("user", &self.user)
+            .field("rekey", &self.rekey.as_ref().map(|_| REDACTED))
             .finish()
     }
 }
@@ -286,6 +294,7 @@ mod tests {
                 updated_at: at,
                 mfa: None,
             },
+            rekey: Some("secret-rekey".to_owned()),
         };
         let setup = MicrosoftSetupRequest {
             setup_token: "secret-setup-token".to_owned(),

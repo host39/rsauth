@@ -127,6 +127,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | --- | --- | --- |
 | `AUTH_METHODS` | `password` | Enabled sign-in methods, comma-separated: `password`, `microsoft`, `oidc` (for example `password,oidc`). A method that is off has no routes and its tokens are refused unread |
 | `AUTH_OPAQUE_SETUP` | required while `password` is enabled | The OPAQUE server setup, base64url (step 16); password sign-in is OPAQUE only |
+| `AUTH_OPAQUE_SETUP_PREVIOUS` | unset | The setup `AUTH_OPAQUE_SETUP` replaced, while records still move off it ([Rotate the Setup](#rotate-the-setup)); refused at startup when unreadable, equal to the current setup, or set while password sign-in is off |
 | `AUTH_OPAQUE_ENROLL_HOURS` | `72` | How long an enrollment link from an administrator stays valid, 1 to 720 hours (step 16; read only while `password` is enabled) |
 | `AUTH_REGISTRATION` | `off` | Password sign-ups after the first (administrator) account: `off`, `pending` (the account waits for an administrator's approval), or `open` |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
@@ -179,12 +180,13 @@ Every operation is a method on `auth.service()` (`AuthService`, what every sign-
 | Sign out | `sessions().logout(&principal)` | signed in |
 | Own account | `service().me(&principal)`, `service().update_profile(&principal, display_name)` | signed in |
 | Change password | `opaque().change_start(&principal, credential_request, registration_request, &client)`, then `change_finish(&principal, change, finalization, record, &client)` | signed in; revokes the other sessions |
+| Move a record to the current setup | `opaque().rekey_start(&principal, rekey, registration_request)`, then `rekey_finish(&principal, registration, record)` | signed in, right after a sign-in that answered `rekey` |
 | Own sessions (devices) | `sessions().list(&principal)`, `sessions().revoke(&principal, id)`, `sessions().revoke_others(&principal)` | signed in |
-| Account administration | `admin().list`, `get`, `invite`, `enroll`, `update`, `unlock`, `delete`, each with the caller's `&principal` first | administrator (the service checks) |
+| Account administration | `admin().list`, `get`, `invite`, `enroll`, `update`, `unlock`, `delete`, `opaque_records`, each with the caller's `&principal` first | administrator (the service checks) |
 | Accounts for background work | `service().user(id)`, `service().users(&ids)` | the application itself |
 | Cleanup | `service().purge()` | the application itself |
 
-The requests, records, and finalizations are OPAQUE protocol messages from the client (step 16); the server never sees a password. `login_finish` returns a `SignIn`: `SignIn::Session(signed)` with the session token (`signed.token.expose()`, sent to the client once and stored only as a hash), the session, and the user, or a second step while `AUTH_MFA` is on (step 15). `register_finish` returns `SignedIn`.
+The requests, records, and finalizations are OPAQUE protocol messages from the client (step 16); the server never sees a password. `login_finish` returns an `OpaqueSignIn`: its `outcome` is a `SignIn`, and its `rekey` is a token while the record still uses the previous setup ([Rotate the Setup](#rotate-the-setup)). The `SignIn` is `SignIn::Session(signed)` with the session token (`signed.token.expose()`, sent to the client once and stored only as a hash), the session, and the user, or a second step while `AUTH_MFA` is on (step 15). `register_finish` returns `SignedIn`.
 
 ### Read a Request
 
@@ -193,7 +195,7 @@ Three things come from each request: the bearer token, the client address, and t
 ```rust
 use std::net::IpAddr;
 
-use rsauth::{AuthError, ClientInfo, OpaqueStep, Principal, RsAuth, SignIn, bearer, client_ip};
+use rsauth::{AuthError, ClientInfo, OpaqueSignIn, OpaqueStep, Principal, RsAuth, bearer, client_ip};
 
 /// Where a request came from. `peer` is the address of the connection itself, never a header;
 /// `forwarded_for` holds every `X-Forwarded-For` header value in the order they arrived.
@@ -216,10 +218,10 @@ async fn sign_in_start(auth: &RsAuth, client: &ClientInfo, username: &str, reque
     opaque.login_start(username, request, client).await // answer step.response and step.token.expose()
 }
 
-async fn sign_in_finish(auth: &RsAuth, client: &ClientInfo, login: &str, finalization: &[u8]) -> Result<SignIn, AuthError> {
+async fn sign_in_finish(auth: &RsAuth, client: &ClientInfo, login: &str, finalization: &[u8]) -> Result<OpaqueSignIn, AuthError> {
     auth.limiter().check(client.ip())?;
     let opaque = auth.opaque().ok_or(AuthError::MethodDisabled { method: "password" })?;
-    opaque.login_finish(login, finalization, client).await
+    opaque.login_finish(login, finalization, client).await // answer signed.outcome, and signed.rekey when set
 }
 ```
 
@@ -1271,10 +1273,13 @@ Native Rust clients use the same policy through `rsauth::vault::prf` (`Setup::op
 
 With password sign-in on (OPAQUE, see [OPAQUE Password Authentication](#16-opaque-password-authentication)), the sign-in password can be a slot of its own ([ADR-016](./adr/016-vault-password-slots.md)). Every OPAQUE registration and sign-in gives the client a 64-byte export key that the server never sees; a `password` slot wraps the data key under `HKDF-SHA256(export_key, salt, "rsauth/vault/kek/password/v1")`. Nothing changes on the server beyond running the migration `20261218120000_add_vault_password_slots`. While password sign-in is off, the server refuses the kind (`400 VALIDATION_ERROR` on the slot's `kind`).
 
+A password slot is only as strong as the sign-in password against a compromise of the server: whoever holds the database and `AUTH_OPAQUE_SETUP` (or `AUTH_OPAQUE_SETUP_PREVIOUS` during a rotation) can test password guesses offline, each at the cost of an Argon2id run, and a right guess unwraps the slot. The database alone is not enough. Tell people who need more to keep a passphrase, recovery key, or security key slot and leave the password slot out.
+
 - **Add it.** After a sign-in, `passwordSlot(keys, newSlotId(), label, exportKey)` (`Keys::password` in Rust) and `change(keys, header, { insert: [slot] }, seen)`. `exportKey` is the `exportKey` of `@serenity-kit/opaque`'s `finishLogin` or `finishRegistration` (`LoggedIn::export_key` and `Registered::export_key` in `rsauth::opaque`). A vault needs another slot beside it: the server refuses a vault whose only slot is a password slot (`400 VALIDATION_ERROR` on `slots`), because a reset would lose the data for good.
 - **Unlock.** After each sign-in, `findPasswordSlot(header)` and `open(header, slot.id, { kind: "password", exportKey }, seen)`. No second prompt.
 - **Change the password.** The change's finish gives the new export key. Right after it, rewrap the slot under the same id: `change(keys, header, { replace: [passwordSlot(keys, slot.id, slot.label, newExportKey)] }, seen)`. The change revokes the other sessions, but the device that changed the password keeps its session and its keys.
-- **Stale slots.** `GET /auth/vault` marks a password slot `stale: true` when its wrap no longer matches the account's password: the rewrap after a change was lost, an administrator enrolled the account again, or the person recovered the password by email. Do not offer a stale slot; unlock with another slot, then replace it with a new wrap from the current export key. The flag is a hint (not sealed); an unwrap that fails throws `StalePassword` (`VaultError::StalePassword`), and the client handles it the same way.
+- **Rekey.** A rekey after a sign-in under the previous setup ([Rotate the Setup](#rotate-the-setup)) gives a new export key, as a password change does: rewrap the slot under the same id in the same step, with `finishRegistration`'s `exportKey`. A rekey without the rewrap leaves the slot stale.
+- **Stale slots.** `GET /auth/vault` marks a password slot `stale: true` when its wrap no longer matches the account's password: the rewrap after a change or a rekey was lost, an administrator enrolled the account again, or the person recovered the password by email. Do not offer a stale slot; unlock with another slot, then replace it with a new wrap from the current export key. The flag is a hint (not sealed); an unwrap that fails throws `StalePassword` (`VaultError::StalePassword`), and the client handles it the same way.
 
 ```ts
 // `login` is the result of `opaque.client.finishLogin` (see Browsers under OPAQUE Password Authentication).
@@ -1305,13 +1310,13 @@ While `AUTH_MFA` is off (the default), `auth.mfa()` is `None`, no MFA route exis
 
 ### Sign In in Two Steps
 
-`OpaqueService::login_finish` and `EmailService::redeem_code` / `redeem_token` return a `SignIn` outcome instead of a session:
+`OpaqueService::login_finish` (its `outcome`) and `EmailService::redeem_code` / `redeem_token` return a `SignIn` outcome instead of a session:
 
 ```rust,ignore
 use rsauth::SignIn;
 
 // `login` and `finalization` come from the request body of the second OPAQUE round trip.
-match auth.opaque().expect("password enabled").login_finish(&login, &finalization, &client).await? {
+match auth.opaque().expect("password enabled").login_finish(&login, &finalization, &client).await?.outcome {
     SignIn::Session(signed) => { /* no second step: answer the token as before */ }
     SignIn::MfaRequired(step) => {
         // answer step.challenge.expose(), step.factors, and step.expires_at; then:
@@ -1516,7 +1521,7 @@ AUTH_OPAQUE_SETUP=...         # cargo run -p rsauth --example opaque-setup
 
 Without it, a server with password sign-in on does not start (`build()` fails with `rsauth.opaque.setup-missing`). Administrators invite and enroll instead of choosing passwords (see below); unlock clears a lockout.
 
-`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
+`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it outright makes every OPAQUE password fail; to replace it, see [Rotate the Setup](#rotate-the-setup). The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
 
 ### Browsers
 
@@ -1612,13 +1617,56 @@ let opaque = auth.opaque().expect("password sign-in on");
 auth.limiter().check(client.ip())?;
 let step = opaque.login_start(&body.username, &decode("credentialRequest", &body.credential_request)?, &client).await?;
 // answer { "data": OpaqueLoginStartResponse::from(&step) }
-let outcome = opaque.login_finish(&body.login, &decode("credentialFinalization", &body.credential_finalization)?, &client).await?;
-// SignIn::Session, or a second step while AUTH_MFA is on (step 15)
+let signed = opaque.login_finish(&body.login, &decode("credentialFinalization", &body.credential_finalization)?, &client).await?;
+// signed.outcome: SignIn::Session, or a second step while AUTH_MFA is on (step 15);
+// signed.rekey: answer it as `rekey` while the record uses the previous setup
 ```
 
 The core has no rate limit on `register_start` and `enroll_start` (they prove nothing, so no failure counts): call `auth.limiter().check(client.ip())?` (or your own limit) before them, as before `login_start`. Administrators call `auth.admin().invite(&actor, Invitee::new(username, display_name, role)?)` and `auth.admin().enroll(&actor, id)`; answer the `Enrollment` they return as `EnrollmentResponse` (`user`, `enrollment` from `token.expose()`, `expiresAt`), and never log it.
 
 `auth.service().purge()` also deletes expired OPAQUE states and expired enrollments; run it on a schedule as for sessions. With the `testing` feature, `Fakes::new().ports()` wires `FakeOpaque`, a transparent stand-in (`FakeOpaque::request()`, `upload(password)`, `finalization(password)`); set `ports.opaque` to `rsauth::opaque::Server::new()` to run the real protocol in tests.
+
+### Rotate the Setup
+
+One previous setup can stay readable while records move to a new one ([ADR-017](./adr/017-opaque-setup-rotation.md)). Each record keeps the public key of the setup it was made under: a record under the current setup gets the current setup's answer, one under `AUTH_OPAQUE_SETUP_PREVIOUS` gets the previous setup's answer, and an unknown username or a record under any other setup gets the fake record of the current setup. The answers look alike either way.
+
+1. Generate a new setup (`cargo run -p rsauth --example opaque-setup`).
+2. On every instance at once, move the current value of `AUTH_OPAQUE_SETUP` to `AUTH_OPAQUE_SETUP_PREVIOUS` and set the new one as `AUTH_OPAQUE_SETUP`. The server refuses to start while the previous setup is unreadable, equals the current one, or is set while password sign-in is off.
+3. Watch `GET authRoutes.opaqueRecords` (`auth.admin().opaque_records(&actor)`, administrators, a recent step-up while `AUTH_MFA` is on): `{ current, previous }` counts the records under each setup (`previous` is absent without a previous setup). `previous` falls as people sign in.
+4. Remove `AUTH_OPAQUE_SETUP_PREVIOUS` once `previous` reaches `0`, or when the remaining accounts may recover their passwords. Their records then get the fake answer (logged as `rsauth.opaque.setup-changed`) and need a recovery by email or an administrator's enrollment.
+
+After a rotation after a suspected leak of the setup, keep step 3 short: until a record moves, a holder of the old setup and of the record table can still attack it offline.
+
+A sign-in whose record uses the previous setup answers as usual, plus a `rekey` token (`signInBodySchema` and `mfaChallengeBodySchema` both carry it as `data.rekey`; with a second step it is the same token, usable once the step finishes). The client then registers the same password again, with the new session, before it forgets the password. Nothing counts toward the lockout (the sign-in proved the password), and the other sessions stay. The token is single use, belongs to that sign-in's account and session (or a later one of the same account), and expires after `AUTH_RECENT_SIGNIN_MINUTES`:
+
+```ts
+import { authRoutes, opaqueRegisterStartBodySchema } from "@rsauth/contracts";
+
+// `signedIn` is the parsed sign-in body; `session` its token; `password` still in memory.
+if (signedIn.data.rekey) {
+  const authorized = (route: string, body: unknown) =>
+    fetch(`/api${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${session}` },
+      body: JSON.stringify(body),
+    });
+  const { clientRegistrationState, registrationRequest } = opaque.client.startRegistration({ password });
+  const started = opaqueRegisterStartBodySchema.parse(
+    await (await authorized(authRoutes.opaqueRekeyStart, { rekey: signedIn.data.rekey, registrationRequest })).json()
+  );
+  const { registrationRecord, exportKey } = opaque.client.finishRegistration({
+    clientRegistrationState,
+    registrationResponse: started.data.registrationResponse,
+    password,
+  });
+  await authorized(authRoutes.opaqueRekeyFinish, { registration: started.data.registration, registrationRecord });
+  // 204: the record uses the current setup. Rewrap a vault password slot with `exportKey` now.
+}
+```
+
+Rust clients read `SignInResponse::rekey` (or `MfaChallengeResponse::rekey`) and run `rsauth::opaque::Registration::start(password)` and `finish` the same way; the new record's `Registered::export_key` replaces the old export key. The export key changes with the setup, so a vault password slot must be rewrapped in the same step ([Unlock With the Sign-In Password](#unlock-with-the-sign-in-password)); without it, the slot reads `stale: true`. A client that ignores `rekey` keeps working until the previous setup goes.
+
+A start fails with `400 VALIDATION_ERROR` on `rekey` for an unknown, expired, or spent token, one from another account or an older session, or a record already on the current setup; a finish fails the same way when the record changed meanwhile (a password change, an enrollment). A password change of a record under the previous setup works too and puts the new record under the current setup. Without axum, call `auth.opaque().rekey_start(&principal, &rekey, &request)` and `rekey_finish(&principal, &registration, &record)` behind your session check, and answer `OpaqueSignIn::rekey` (`token.expose()`) beside the sign-in.
 
 ## 17. Upgrade
 
@@ -1641,7 +1689,7 @@ The core has no rate limit on `register_start` and `enroll_start` (they prove no
 - [ ] With OpenID Connect sign-in: a public client with PKCE `S256` and an asymmetric ID token algorithm; `AUTH_OIDC_ISSUER` exactly as the provider states it; outbound HTTPS to the provider; the web app checks `state`, sends the nonce with the ID token, and handles `pending` and `ACCOUNT_PENDING`.
 - [ ] With the key vault (`AUTH_VAULT=true`): clients use `rsauth::vault` (feature `vault`), remember the highest epoch seen per account and call `Keys::current`, and urge two slots of different kinds; the application's server refuses plaintext and other key ids while `auth.vault().status` is `Some`; `VAULT_CONFLICT`, `PROOF_INVALID`, and `REAUTH_REQUIRED` are handled; removing a slot is not treated as revoking it (rotate instead).
 - [ ] With two-factor authentication (`AUTH_MFA=true`): a random `AUTH_MFA_KEY` from the secret store, the same on every instance and backed up; sign-in code handles the `SignIn` outcome (or the `202` answer); the web app handles `MFA_LOCKED`, `STEP_UP_REQUIRED`, and `LAST_FACTOR`, and urges people to keep their recovery codes.
-- [ ] With password sign-in (OPAQUE only): the facade's `opaque` feature (default); `AUTH_OPAQUE_SETUP` from the secret store, the same on every instance and backed up; browsers on `@serenity-kit/opaque` with its default key stretching and no custom identifiers; the client checks the password policy (`newPasswordSchema`); invitation and reset links carry the enrollment token in the fragment and are never logged; without axum, `register_start` and `enroll_start` run behind a rate limit.
+- [ ] With password sign-in (OPAQUE only): the facade's `opaque` feature (default); `AUTH_OPAQUE_SETUP` from the secret store, the same on every instance and backed up; browsers on `@serenity-kit/opaque` with its default key stretching and no custom identifiers; the client checks the password policy (`newPasswordSchema`); invitation and reset links carry the enrollment token in the fragment and are never logged; without axum, `register_start` and `enroll_start` run behind a rate limit. Clients act on `rekey` after a sign-in (register the same password again and rewrap a vault password slot), so a setup rotation moves records without lockouts.
 - [ ] With security keys (`AUTH_MFA_WEBAUTHN=true`): the facade's `webauthn` feature; `AUTH_WEBAUTHN_RP_ID` set to the domain you will keep and `AUTH_WEBAUTHN_ORIGINS` to the web app's exact origins; the web app offers `webauthn` when the challenge lists it and sends `credential.toJSON()` back.
 - [ ] Without axum: every protected request goes through `bearer` and `verify`; the public operations run `auth.limiter().check` first; the client address comes from `client_ip` with the connection's own peer address; errors answer with `status()`, `public_message()`, `code()`, and the `WWW-Authenticate` and `Retry-After` headers.
 - [ ] With axum: `auth.router()` merged into the API router and its OpenAPI document; `auth.guard()` in front of every other protected route; served with `into_make_service_with_connect_info`.
