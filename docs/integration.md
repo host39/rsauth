@@ -771,10 +771,29 @@ The `cors` block lets the browser call the token endpoint from the web app's ori
 | `AUTH_OIDC_CLOCK_SKEW_SECS` | `60` | Allowed clock difference for `exp`, `nbf`, and `iat` (0 to 600) |
 | `AUTH_OIDC_KEYS_URL` | empty | Only for providers that publish their keys on another origin than the issuer: the exact `jwks_uri` to trust |
 | `AUTH_OIDC_NEW_ACCOUNTS` | `pending` | `pending`: a first sign-in creates an account that waits for approval; `active`: it can use the application at once |
+| `AUTH_OIDC_ISSUER_ALIASES` | empty | Other `iss` values to accept, for providers that write their issuer in more than one form (at most 4); accounts stay linked under `AUTH_OIDC_ISSUER` |
+| `AUTH_OIDC_HOSTED_DOMAINS` | empty | Domains the ID token's `hd` claim must name (at most 32, any letter case); set, a token without `hd` or with another domain is refused |
 
 The server reads `<issuer>/.well-known/openid-configuration` on the first sign-in, requires its `issuer` to equal `AUTH_OIDC_ISSUER` exactly (a trailing slash counts), and fetches the signing keys from its `jwks_uri`, which must have the issuer's origin unless `AUTH_OIDC_KEYS_URL` names it. Keys refresh daily and when a token names an unknown key. The server needs outbound HTTPS to the provider and honours `HTTPS_PROXY` and `NO_PROXY` like Microsoft sign-in; to fetch with the application's own client, pass a `rsauth::oidc::DocumentSource` to `RsAuth::builder().oidc_documents(...)`. Configuration in code: `OidcConfig::builder(issuer, client_id)` and `AuthConfig::builder().oidc(...)`; the builder also sets `max_age`, how old an ID token may be at the exchange (default ten minutes).
 
 The facade feature `oidc` (opt-in) holds the verifier: `features = ["axum", "oidc", "postgres"]`. Like `microsoft`, it fetches over hybrid post-quantum TLS on rustls's `aws-lc-rs` provider ([TLS and Build Requirements](#tls-and-build-requirements)).
+
+### Sign In With Google
+
+Google is a standard OpenID Connect provider, so it uses the `oidc` method; there is no separate `google` method. Create an OAuth client of type "Web application" in the Google Cloud console with the web app's origin and callback URL, then:
+
+```sh
+AUTH_METHODS=oidc
+AUTH_OIDC_ISSUER=https://accounts.google.com
+AUTH_OIDC_CLIENT_ID=<client id>.apps.googleusercontent.com
+AUTH_OIDC_NAME=Google
+AUTH_OIDC_KEYS_URL=https://www.googleapis.com/oauth2/v3/certs
+AUTH_OIDC_ISSUER_ALIASES=accounts.google.com
+# Only Google Workspace accounts of these domains; leave empty to allow every Google account.
+AUTH_OIDC_HOSTED_DOMAINS=example.com
+```
+
+Google publishes its keys on another origin than the issuer, hence `AUTH_OIDC_KEYS_URL`, and its ID tokens state the issuer with or without `https://`, hence the alias. `AUTH_OIDC_HOSTED_DOMAINS` checks the `hd` claim, which Google sets for Workspace and Cloud Identity accounts only; consumer accounts have no `hd` and are refused while it is set. The `hd` request parameter of Google's authorization URL only preselects an account and is no check: the server's `hd` check is. Google requires a client secret at its token endpoint even with PKCE for "Web application" clients, so a web app without a back end of its own may need a library or a small token proxy for the code exchange; RsAuth needs only the resulting ID token and nonce.
 
 ### Sign In From the Web App
 

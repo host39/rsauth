@@ -157,6 +157,84 @@ async fn refuses_tokens_whose_claims_do_not_qualify() {
 }
 
 #[tokio::test]
+async fn accepts_issuer_aliases_and_links_under_the_issuer() {
+    let provider = provider().await;
+    let alias = provider.issuer.trim_start_matches("http://").to_owned();
+    let config = OidcConfig::builder(provider.issuer.clone(), CLIENT)
+        .aliases(vec![alias.clone()])
+        .build()
+        .expect("valid");
+    let source = Arc::new(HttpsDocuments::new().expect("client"));
+    let verifier = OidcVerifier::with_source(&config, source);
+    let now = now();
+    for issuer in [provider.issuer.clone(), alias] {
+        let claims = changed(&provider, now, |claims| {
+            claims["iss"] = issuer.clone().into()
+        });
+        let identity = verifier
+            .verify(&rs256("rsa-1", &claims), at(now))
+            .await
+            .expect(&issuer);
+        assert_eq!(identity.key.tenant, provider.issuer);
+    }
+    let other = changed(&provider, now, |claims| {
+        claims["iss"] = "https://evil.example.com".into();
+    });
+    refused(&verifier, &rs256("rsa-1", &other), now).await;
+    let none = changed(&provider, now, |claims| claims["iss"] = Value::Null);
+    refused(&verifier, &rs256("rsa-1", &none), now).await;
+}
+
+#[tokio::test]
+async fn hosted_domains_require_a_matching_hd_claim() {
+    let provider = provider().await;
+    let config = OidcConfig::builder(provider.issuer.clone(), CLIENT)
+        .domains(vec!["example.com".to_owned()])
+        .build()
+        .expect("valid");
+    let source = Arc::new(HttpsDocuments::new().expect("client"));
+    let checked = OidcVerifier::with_source(&config, source);
+    let now = now();
+    for domain in ["example.com", "Example.COM"] {
+        let claims = changed(&provider, now, |claims| claims["hd"] = domain.into());
+        checked
+            .verify(&rs256("rsa-1", &claims), at(now))
+            .await
+            .expect(domain);
+    }
+    let cases: Vec<(&str, Change)> = vec![
+        ("no hd", Box::new(|_| {})),
+        (
+            "other domain",
+            Box::new(|claims| claims["hd"] = "example.org".into()),
+        ),
+        (
+            "subdomain",
+            Box::new(|claims| claims["hd"] = "mail.example.com".into()),
+        ),
+        (
+            "hd of the wrong type",
+            Box::new(|claims| claims["hd"] = 1.into()),
+        ),
+    ];
+    for (case, change) in cases {
+        let claims = changed(&provider, now, change);
+        let error = checked
+            .verify(&rs256("rsa-1", &claims), at(now))
+            .await
+            .expect_err(case);
+        assert!(matches!(error, AuthError::Unauthorized), "{case}");
+    }
+    // Without hosted domains, `hd` is not read.
+    let plain = verifier(&provider);
+    let claims = changed(&provider, now, |claims| claims["hd"] = "example.org".into());
+    plain
+        .verify(&rs256("rsa-1", &claims), at(now))
+        .await
+        .expect("hd ignored");
+}
+
+#[tokio::test]
 async fn tolerates_the_configured_clock_skew() {
     let provider = provider().await;
     let verifier = verifier(&provider);

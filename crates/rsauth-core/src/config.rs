@@ -48,7 +48,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 61] = [
+const ORDER: [&str; 63] = [
     METHODS,
     opaque::SETUP,
     opaque::ENROLL_HOURS,
@@ -78,6 +78,8 @@ const ORDER: [&str; 61] = [
     oidc::CLOCK_SKEW_SECS,
     oidc::KEYS_URL,
     oidc::NEW_ACCOUNTS,
+    oidc::ISSUER_ALIASES,
+    oidc::HOSTED_DOMAINS,
     oidc::MAX_AGE,
     email::LINK_URL,
     email::SECRET,
@@ -1459,6 +1461,8 @@ mod tests {
             ("AUTH_OIDC_CLOCK_SKEW_SECS", "30"),
             ("AUTH_OIDC_KEYS_URL", "https://keys.example.com/jwks"),
             ("AUTH_OIDC_NEW_ACCOUNTS", "active"),
+            ("AUTH_OIDC_ISSUER_ALIASES", "auth.example.com"),
+            ("AUTH_OIDC_HOSTED_DOMAINS", "Example.com, example.org"),
         ]))
         .expect("valid");
         assert!(config.sessions());
@@ -1470,6 +1474,8 @@ mod tests {
         assert_eq!(oidc.clock_skew(), TimeDelta::seconds(30));
         assert_eq!(oidc.keys_url(), Some("https://keys.example.com/jwks"));
         assert_eq!(oidc.new_accounts(), NewAccounts::Active);
+        assert_eq!(oidc.aliases(), ["auth.example.com"]);
+        assert_eq!(oidc.domains(), ["example.com", "example.org"]);
     }
 
     #[test]
