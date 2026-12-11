@@ -17,6 +17,7 @@ rsauth-axum = { path = "crates/rsauth-axum" }
 rsauth-contracts = { path = "crates/rsauth-contracts" }
 rsauth-core = { path = "crates/rsauth-core" }
 rsauth-crypto = { path = "crates/rsauth-crypto" }
+rsauth-https = { path = "crates/rsauth-https" }
 rsauth-microsoft = { path = "crates/rsauth-microsoft" }
 rsauth-oidc = { path = "crates/rsauth-oidc" }
 rsauth-opaque = { path = "crates/rsauth-opaque" }
@@ -51,7 +52,7 @@ http-body-util = "0.1.3"
 # Mozilla roots, no native TLS.
 lettre = { version = "0.11.26", default-features = false }
 # hyper, hyper-util, hyper-rustls, rustls, and the root certificates serve only the provider key
-# fetches (`rsauth-microsoft`, `rsauth-oidc`). Their TLS runs on rustls's aws-lc-rs provider with
+# fetches (`rsauth-https`, shared by `rsauth-microsoft` and `rsauth-oidc`). Their TLS runs on rustls's aws-lc-rs provider with
 # `prefer-post-quantum` (hybrid X25519MLKEM768 key exchange first), which builds aws-lc-sys (a C
 # compiler, and cmake on some targets); ring has no ML-KEM.
 hyper = { version = "1.13.0", default-features = false }

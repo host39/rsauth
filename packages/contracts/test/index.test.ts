@@ -70,6 +70,7 @@ const admin = {
   displayName: "Admin",
   role: "administrator",
   disabled: false,
+  pending: false,
   createdAt: "2026-11-26T18:15:34.353004Z",
   updatedAt: "2026-11-26T18:15:34.353004Z",
 };
@@ -111,16 +112,14 @@ describe("responses", () => {
     assert.equal(body.data.oidc?.clientId, "my-app");
   });
 
-  test("an older server's setup status means password sign-in", () => {
-    const body = setupStatusBodySchema.parse({
-      data: { needsSetup: true, registration: "off", passwordRecovery: false },
-    });
-    assert.deepEqual(body.data.methods, ["password"]);
+  test("setup status must list the sign-in methods", () => {
+    const status = { needsSetup: true, registration: "off", passwordRecovery: false };
+    assert.equal(setupStatusBodySchema.safeParse({ data: status }).success, false);
   });
 
-  test("setup status names who may register, and an older server's boolean fails", () => {
+  test("setup status names who may register, and a boolean fails", () => {
     const status = setupStatusBodySchema.parse({
-      data: { needsSetup: false, registration: "pending", passwordRecovery: true },
+      data: { needsSetup: false, registration: "pending", methods: [], passwordRecovery: true },
     });
     assert.equal(status.data.registration, "pending");
     assert.equal(status.data.passwordRecovery, true);
@@ -129,9 +128,12 @@ describe("responses", () => {
     assert.equal(setupStatusBodySchema.safeParse({ data: closed }).success, false);
   });
 
-  test("pending accounts, and an older server's users are approved", () => {
+  test("users say whether they are pending", () => {
     assert.equal(userBodySchema.parse({ data: { ...admin, pending: true } }).data.pending, true);
-    assert.equal(userBodySchema.parse({ data: admin }).data.pending, false);
+    assert.equal(
+      userBodySchema.safeParse({ data: { ...admin, pending: undefined } }).success,
+      false
+    );
   });
 
   test("sign-in with a nanosecond expiry", () => {
@@ -176,6 +178,7 @@ describe("responses", () => {
           displayName: "Widget Maker",
           role: "manager",
           disabled: false,
+          pending: false,
           lockedUntil: "2026-11-26T18:30:35.746530Z",
           createdAt: "2026-11-26T18:15:34.739332Z",
           updatedAt: "2026-11-26T18:15:34.739332Z",
@@ -769,6 +772,7 @@ test("enrollments carry no password and parse", () => {
         displayName: "Bob",
         role: "user",
         disabled: false,
+        pending: false,
         createdAt: "2026-12-06T18:15:34Z",
         updatedAt: "2026-12-06T18:15:34Z",
       },

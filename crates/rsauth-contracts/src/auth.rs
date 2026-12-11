@@ -81,7 +81,7 @@ pub struct SetupStatusResponse {
     pub registration: Signups,
     /// The sign-in methods this server accepts, so a client offers only those. A method this
     /// release does not know (from a newer server) is skipped when reading.
-    #[serde(default, deserialize_with = "known_methods")]
+    #[serde(deserialize_with = "known_methods")]
     pub methods: Vec<SignInMethod>,
     /// The OpenID Connect provider to sign in with, while `oidc` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_status_lists_lowercase_methods_and_reads_older_servers() {
+    fn setup_status_lists_lowercase_methods() {
         let status = SetupStatusResponse {
             needs_setup: false,
             registration: Signups::Off,
@@ -320,11 +320,13 @@ mod tests {
                 "passwordRecovery": false,
             })
         );
-        let older: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":true,"registration":"off","passwordRecovery":false}"#,
-        )
-        .expect("reads");
-        assert!(older.methods.is_empty());
+        assert!(
+            serde_json::from_str::<SetupStatusResponse>(
+                r#"{"needsSetup":true,"registration":"off","passwordRecovery":false}"#,
+            )
+            .is_err(),
+            "methods are required"
+        );
         let newer: SetupStatusResponse = serde_json::from_str(
             r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"methods":["saml","microsoft"]}"#,
         )
