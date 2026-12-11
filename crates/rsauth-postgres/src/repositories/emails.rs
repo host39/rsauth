@@ -100,10 +100,9 @@ impl EmailRepository for SqlxEmailRepository {
             Self::lock(&mut tx, &format!("account:{user}"), KEY).await?;
         }
         Self::lock(&mut tx, &mailbox, KEY).await?;
-        // Rows written before `mailbox` existed count by their address.
         let recent: i64 = sqlx::query_scalar(concat!(
             "SELECT count(*) FROM auth.email_challenges ",
-            "WHERE coalesce(mailbox, email) = $1 AND created_at > $2"
+            "WHERE mailbox = $1 AND created_at > $2"
         ))
         .bind(&mailbox)
         .bind(since)

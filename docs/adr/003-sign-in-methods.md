@@ -53,7 +53,6 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 
 ### Neutral
 
-- The upgrade harness seeds and checks Microsoft-linked accounts (manifest format 2), so later releases must keep them working.
 - Pending accounts exist only through identity provider sign-in; password registration still creates approved accounts.
 
 ## Alternatives Considered

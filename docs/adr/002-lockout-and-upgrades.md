@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted for brute-force protection. The upgrade policy is **deferred until after the first release past 1.0.0**: until then RsAuth keeps no backward compatibility (no expand then contract, deprecation periods, rollbacks across releases, or upgrade testing), the migrations were squashed into one baseline, and the upgrade harness, its CI job, and `allow_newer_schema` were removed ([#31](https://github.com/host39/rsauth/issues/31)). The reasoning below stays as the plan for after 1.0.
 
 ## Context
 

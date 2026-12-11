@@ -66,8 +66,8 @@ pub struct Slot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// The relying party id the security key's credential is bound to (ADR-012), set by
-    /// [`crate::Keys::security_key`] on every new slot (or [`Slot::bind`] on an older one).
-    /// Sealed when present; slots of earlier clients have none.
+    /// [`crate::Keys::security_key`]: required on security key slots, absent on the others.
+    /// Sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
 }
@@ -157,26 +157,12 @@ pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
 }
 
 impl Slot {
-    /// The same security key slot bound to `rp_id`, the relying party id its credential belongs
-    /// to, so clients offer it only where that credential works. The header's seal covers it.
-    pub fn bind(mut self, rp_id: &str) -> Result<Self, VaultError> {
-        if self.kind != SlotKind::SecurityKey {
-            return Err(VaultError::invalid(
-                "only security key slots have a relying party id",
-            ));
-        }
-        check_rp_id(rp_id)?;
-        self.rp_id = Some(rp_id.to_owned());
-        Ok(self)
-    }
-
     /// Whether a client at relying party `rp_id` may offer this slot: a security key slot of the
-    /// scheme `rsauth/v1` bound to `rp_id`, or one with no relying party id (from a client before
-    /// ADR-012). A slot of another scheme is left to its own handler.
+    /// scheme `rsauth/v1` bound to `rp_id`.
     pub fn serves(&self, rp_id: &str) -> bool {
         self.kind == SlotKind::SecurityKey
             && self.scheme == SCHEME
-            && self.rp_id.as_deref().is_none_or(|bound| bound == rp_id)
+            && self.rp_id.as_deref() == Some(rp_id)
     }
 
     /// The decoded credential id of a security key slot.

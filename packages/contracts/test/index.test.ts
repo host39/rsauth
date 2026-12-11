@@ -395,6 +395,10 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
   const bound = vaultSlotRequestSchema.safeParse({ ...slot, rpId: "vault.example.com" });
   assert.equal(bound.success, false);
   assert.deepEqual(bound.error?.issues[0]?.path, ["rpId"]);
+  // Security key slots need one.
+  const missing = vaultSlotRequestSchema.safeParse({ ...key, rpId: undefined });
+  assert.equal(missing.success, false);
+  assert.deepEqual(missing.error?.issues[0]?.path, ["rpId"]);
   const change = { epoch: 1, proof: "AAAA", seal: "BBBB", remove: [slot.id] };
   assert.equal(changeVaultRequestSchema.safeParse(change).success, true);
   assert.equal(changeVaultRequestSchema.safeParse({ ...change, passphrase: "x" }).success, false);

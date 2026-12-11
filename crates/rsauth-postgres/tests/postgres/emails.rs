@@ -205,20 +205,11 @@ async fn limits_challenges_per_address(pool: PgPool) {
 #[ignore = "requires Postgres: run make test-db"]
 async fn plus_addressed_variants_share_the_limit(pool: PgPool) {
     let emails = SqlxEmailRepository::new(pool.clone());
-    // A row from before the `mailbox` column counts by its address.
-    sqlx::query(concat!(
-        "INSERT INTO auth.email_challenges (created_at, expires_at, attempts, id, code_hash, ",
-        "token_hash, purpose, email) VALUES ($1, $2, 0, gen_random_uuid(), $3, $4, 'sign_in', $5)"
-    ))
-    .bind(at(0))
-    .bind(at(15))
-    .bind(vec![50u8; TokenHash::LEN])
-    .bind(vec![150u8; TokenHash::LEN])
-    .bind(JANE)
-    .execute(&pool)
-    .await
-    .expect("legacy row");
-    for (seed, address) in [(1, "jane+one@example.com"), (2, "jane+two@example.com")] {
+    for (seed, address) in [
+        (1, "jane+one@example.com"),
+        (2, "jane+two@example.com"),
+        (6, "jane@example.com"),
+    ] {
         assert!(
             emails
                 .issue(&challenge(address, seed, 1), at(-59), 3)

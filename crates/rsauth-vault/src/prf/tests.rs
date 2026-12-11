@@ -222,16 +222,6 @@ fn request_options_map_each_credential_to_its_salt() {
     );
 }
 
-/// A slot as a client before ADR-012 made it: no relying party id.
-fn legacy(keys: &Keys, id: &str) -> Slot {
-    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
-    let mut slot = keys
-        .security_key(&mut stream(1), id, "Old key", &target, &[0; 32], RP)
-        .expect("slot");
-    slot.rp_id = None;
-    slot
-}
-
 #[test]
 fn new_slots_need_a_relying_party() {
     let keys = keys();
@@ -258,18 +248,23 @@ fn new_slots_need_a_relying_party() {
 }
 
 #[test]
-fn slots_without_a_relying_party_serve_every_one() {
+fn slots_serve_only_their_relying_party() {
     let keys = keys();
-    let legacy = legacy(&keys, BLUE_ID);
-    assert!(legacy.serves(RP) && legacy.serves("example.org"));
-    let bound = legacy.clone().bind(RP).expect("bound");
+    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
+    let bound = keys
+        .security_key(&mut stream(1), BLUE_ID, "Key", &target, &[0; 32], RP)
+        .expect("slot");
     assert!(bound.serves(RP) && !bound.serves("example.org"));
+    let mut unbound = bound.clone();
+    unbound.rp_id = None;
+    assert!(
+        !unbound.serves(RP),
+        "a slot without a relying party serves none"
+    );
     let recovery = keys
         .recovery(&mut stream(1), RECOVERY_ID, "", &RecoveryKey::new([5; 32]))
         .expect("slot");
     assert!(!recovery.serves(RP));
-    assert!(recovery.bind(RP).is_err(), "only security key slots");
-    assert!(legacy.bind("localhost").is_ok());
 }
 
 #[test]
@@ -457,16 +452,7 @@ fn the_seal_covers_the_relying_party() {
     let mut dropped = vault.header.clone();
     dropped.slots[position].rp_id = None;
     assert_eq!(vault.keys.check(&dropped), Err(VaultError::Seal));
-    // Adding one to a slot sealed without it breaks the seal too.
     let keys = keys();
-    let header = keys
-        .create(vec![legacy(&keys, BLUE_ID)], 1)
-        .expect("created")
-        .header();
-    keys.check(&header).expect("sealed without one");
-    let mut added = header.clone();
-    added.slots[0].rp_id = Some(RP.to_owned());
-    assert_eq!(keys.check(&added), Err(VaultError::Seal));
     // The JSON field is rpId, and the server rules hold on every set.
     let json = serde_json::to_value(&vault.header).expect("json");
     assert!(
@@ -658,11 +644,8 @@ fn damaged_or_foreign_slots_are_skipped() {
     let found = Target::slots(RP, &slots).expect("the others still unlock");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].credential_id, [2; 16]);
-    slots[green].scheme = "example/legacy".to_owned();
-    assert!(
-        !slots[green].serves(RP),
-        "another scheme has its own handler"
-    );
+    slots[green].scheme = "example/other".to_owned();
+    assert!(!slots[green].serves(RP), "only rsauth/v1 slots open");
     assert_eq!(Target::slots(RP, &slots).map(|found| found.len()), Ok(0));
     assert_eq!(
         request_options(

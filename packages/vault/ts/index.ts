@@ -274,8 +274,7 @@ export function recoverySlot(keys: Keys, id: string, label: string, recovery: st
 
 /**
  * A security key slot: `output` is the credential's WebAuthn PRF output on `prfSalt` (32 bytes),
- * bound to `rpId`, the relying party id of the credential (required; sealed with the slot). Slots
- * without one come only from clients before ADR-012 and stay readable.
+ * bound to `rpId`, the relying party id of the credential (required; sealed with the slot).
  */
 export function securityKeySlot(
   keys: Keys,

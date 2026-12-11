@@ -338,7 +338,7 @@ async fn serves_the_auth_routes_on_postgres(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires Postgres: run make test-db"]
-async fn refuses_a_newer_schema_unless_allowed(pool: PgPool) {
+async fn refuses_a_newer_schema(pool: PgPool) {
     rsauth::migrate(&pool).await.expect("migrated");
     sqlx::query(
         "INSERT INTO auth._sqlx_migrations \
@@ -348,11 +348,9 @@ async fn refuses_a_newer_schema_unless_allowed(pool: PgPool) {
     .execute(&pool)
     .await
     .expect("recorded a newer migration");
-    // The documented startup order of an older version: its migrate step runs first and must
-    // not fail, so that `build()` gets to decide.
     rsauth::migrate(&pool)
         .await
-        .expect("an older version migrates a newer schema");
+        .expect_err("an older version refuses to migrate a newer schema");
 
     let error = RsAuth::builder()
         .pool(pool.clone())
@@ -368,13 +366,6 @@ async fn refuses_a_newer_schema_unless_allowed(pool: PgPool) {
         error.to_string(),
         "Auth schema is newer than this version of rsauth"
     );
-    RsAuth::builder()
-        .pool(pool)
-        .config(config())
-        .allow_newer_schema(true)
-        .build()
-        .await
-        .expect("allowed");
 }
 
 #[sqlx::test(migrations = false)]
@@ -388,7 +379,6 @@ async fn refuses_a_changed_migration(pool: PgPool) {
     let error = RsAuth::builder()
         .pool(pool)
         .config(config())
-        .allow_newer_schema(true)
         .build()
         .await
         .expect_err("changed schema");
