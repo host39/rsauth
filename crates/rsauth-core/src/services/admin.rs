@@ -19,7 +19,8 @@ use crate::error::{AuthError, AuthResult};
 use crate::ports::{
     Clock, OpaqueRepository, Ports, SessionRepository, TokenIssuer, UserRepository,
 };
-use crate::services::inputs::{Enrollment, Invitee, UserChanges};
+use crate::services::inputs::{Enrollment, Invitee, RecordCounts, UserChanges};
+use crate::services::opaque::Setups;
 use crate::services::stepup::StepUp;
 use crate::values::{AuthMethod, Page, Role, SessionToken, UserId};
 
@@ -30,6 +31,8 @@ pub struct AdminService {
     password: bool,
     /// OPAQUE storage, while password sign-in is enabled: enrollments.
     records: Option<Arc<dyn OpaqueRepository>>,
+    /// The OPAQUE server setups, while password sign-in is enabled: counts per setup.
+    setups: Option<Setups>,
     /// Issues enrollment tokens.
     tokens: Arc<dyn TokenIssuer>,
     /// How long an enrollment stays usable (`AUTH_OPAQUE_ENROLL_HOURS`).
@@ -48,8 +51,14 @@ impl AdminService {
     pub fn new(ports: Ports, config: &AuthConfig) -> Self {
         let password = config.enabled(AuthMethod::Password);
         let step = StepUp::new(&ports, config);
+        // `AuthService::new` refuses a setup the port cannot read, so the error is not lost.
+        let setups = match (&ports.opaque, password) {
+            (Some(server), true) => Setups::load(server.as_ref(), config).ok().flatten(),
+            _ => None,
+        };
         Self {
             step,
+            setups,
             password,
             records: if password { ports.opaque_records } else { None },
             tokens: ports.tokens,
@@ -201,6 +210,33 @@ impl AdminService {
         self.records.as_ref().ok_or(AuthError::MethodDisabled {
             method: AuthMethod::Password.as_str(),
         })
+    }
+
+    /// How many OPAQUE records the current setup and, during a rotation, the previous setup
+    /// (`AUTH_OPAQUE_SETUP_PREVIOUS`) still answer (ADR-017). Each sign-in under the previous
+    /// setup moves its record once the client registers again, so `previous` falls as people
+    /// sign in; at `0` the previous setup can go. Records counted in neither already get the
+    /// answer of a missing record and need a recovery or an enrollment. The administrator's
+    /// session is checked as for [`AdminService::list`]. `MethodDisabled` while password sign-in
+    /// is off.
+    pub async fn opaque_records(&self, actor: &Principal) -> AuthResult<RecordCounts> {
+        administrator(actor)?;
+        self.step.assure(actor).await?;
+        let records = self.records()?;
+        let Some(setups) = &self.setups else {
+            return Err(AuthError::internal(
+                "rsauth.opaque.setup-missing",
+                "OPAQUE needs a readable AUTH_OPAQUE_SETUP",
+            ));
+        };
+        let current = records
+            .count(setups.suite(), setups.current().key())
+            .await?;
+        let previous = match setups.previous() {
+            Some(previous) => Some(records.count(setups.suite(), previous.key()).await?),
+            None => None,
+        };
+        Ok(RecordCounts { current, previous })
     }
 
     /// Clears the account's lockout so the user can sign in again at once. `MethodDisabled`

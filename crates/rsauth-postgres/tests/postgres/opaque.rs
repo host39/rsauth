@@ -2,7 +2,8 @@
 //! lock, a record round-trips and a replacement keeps `created_at`, states are taken once and
 //! only for their purpose before they expire, enrollments are spent once and replaced by newer
 //! ones, credential changes of one account queue on its row, purge deletes expired states and
-//! enrollments, and deleting an account takes its record, states, and enrollment.
+//! enrollments, deleting an account takes its record, states, and enrollment, and a rekey moves
+//! only a record still under the previous server key.
 
 use rsauth_core::Signups;
 use std::net::IpAddr;
@@ -133,7 +134,7 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
     assert!(none.is_none());
     assert_eq!(
         records
-            .identifier(alice.id, SUITE, KEY)
+            .identifier(alice.id, SUITE, &[KEY.to_owned()])
             .await
             .expect("reads"),
         None
@@ -141,7 +142,7 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
     records.save(alice.id, record(1, 5)).await.expect("saved");
     assert_eq!(
         records
-            .identifier(alice.id, SUITE, KEY)
+            .identifier(alice.id, SUITE, &[KEY.to_owned()])
             .await
             .expect("reads"),
         Some(vec![1; 43])
@@ -152,7 +153,7 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
         .expect("replaced");
     assert_eq!(
         records
-            .identifier(alice.id, SUITE, KEY)
+            .identifier(alice.id, SUITE, &[KEY.to_owned()])
             .await
             .expect("reads"),
         Some(vec![2; 43]),
@@ -161,7 +162,7 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
     for (suite, key) in [(SUITE, "YW5vdGhlci1rZXk"), ("opaque-v2", KEY)] {
         assert_eq!(
             records
-                .identifier(alice.id, suite, key)
+                .identifier(alice.id, suite, &[key.to_owned()])
                 .await
                 .expect("reads"),
             None,
@@ -192,6 +193,112 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
         .await
         .expect_err("an unknown suite");
     assert!(matches!(rejected, AuthError::Internal { .. }));
+}
+
+const PREVIOUS: &str = "cHJldmlvdXMta2V5";
+
+/// A record of `seed` made under the previous server key.
+fn outdated(seed: u8, minutes: i64) -> NewRecord {
+    NewRecord {
+        server_key: PREVIOUS.to_owned(),
+        ..record(seed, minutes)
+    }
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_rekey_moves_only_a_record_still_under_the_previous_key(pool: PgPool) {
+    let records = SqlxOpaqueRepository::new(pool.clone());
+    let alice = create(&pool, "alice", Role::User).await;
+    let bob = create(&pool, "bob", Role::User).await;
+    records.save(alice.id, outdated(1, 5)).await.expect("saved");
+    records.save(bob.id, outdated(2, 5)).await.expect("saved");
+    assert_eq!(records.count(SUITE, PREVIOUS).await.expect("counts"), 2);
+    assert_eq!(records.count(SUITE, KEY).await.expect("counts"), 0);
+    assert_eq!(
+        records.count("opaque-v2", PREVIOUS).await.expect("counts"),
+        0
+    );
+    let both = [KEY.to_owned(), PREVIOUS.to_owned()];
+    assert_eq!(
+        records
+            .identifier(alice.id, SUITE, &both)
+            .await
+            .expect("reads"),
+        Some(vec![1; 43]),
+        "a record under either key counts"
+    );
+
+    assert!(
+        records
+            .rekey(alice.id, PREVIOUS, record(3, 9))
+            .await
+            .expect("moves")
+    );
+    let (_, stored) = OpaqueRepository::find(&records, &Username::new("alice").expect("valid"))
+        .await
+        .expect("reads")
+        .expect("exists");
+    let stored = stored.expect("a record");
+    assert_eq!(stored.server_key, KEY);
+    assert_eq!(stored.identifier, vec![3; 43]);
+    assert_eq!((stored.created_at, stored.changed_at), (at(5), at(9)));
+    assert_eq!(records.count(SUITE, PREVIOUS).await.expect("counts"), 1);
+    assert_eq!(records.count(SUITE, KEY).await.expect("counts"), 1);
+
+    // Moved already, replaced by a change, without a record, or without an account: nothing.
+    assert!(
+        !records
+            .rekey(alice.id, PREVIOUS, record(4, 10))
+            .await
+            .expect("reads")
+    );
+    records.save(bob.id, record(5, 10)).await.expect("changed");
+    assert!(
+        !records
+            .rekey(bob.id, PREVIOUS, record(6, 11))
+            .await
+            .expect("reads")
+    );
+    let carol = create(&pool, "carol", Role::User).await;
+    assert!(
+        !records
+            .rekey(carol.id, PREVIOUS, record(7, 11))
+            .await
+            .expect("reads")
+    );
+    assert!(
+        !records
+            .rekey(UserId::generate(), PREVIOUS, record(8, 11))
+            .await
+            .expect("reads")
+    );
+    let (_, kept) = OpaqueRepository::find(&records, &Username::new("bob").expect("valid"))
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(kept.expect("a record").identifier, vec![5; 43]);
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn rekey_states_are_stored_and_taken(pool: PgPool) {
+    let records = SqlxOpaqueRepository::new(pool.clone());
+    let alice = create(&pool, "alice", Role::User).await;
+    let rekey = OpaqueState {
+        state: None,
+        locked_until: None,
+        failures: 0,
+        ip: None,
+        ..state(9, OpaquePurpose::Rekey, Some(alice.id))
+    };
+    records.start(&rekey).await.expect("stored");
+    let taken = records
+        .take(&rekey.token_hash, OpaquePurpose::Rekey, at(0))
+        .await
+        .expect("reads")
+        .expect("taken");
+    assert_eq!(taken, rekey);
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

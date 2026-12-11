@@ -1,11 +1,15 @@
 //! The OPAQUE server setup (ADR-011): the root secret of password sign-in (`AUTH_OPAQUE_SETUP`),
-//! read only while password sign-in is enabled.
+//! read only while password sign-in is enabled, and the previous one during a rotation
+//! (`AUTH_OPAQUE_SETUP_PREVIOUS`, ADR-017).
 
 use std::fmt;
 
 use crate::values::base64;
 
 pub(crate) const SETUP: &str = "AUTH_OPAQUE_SETUP";
+/// The setup before a rotation (ADR-017): it still answers the records made under it, until
+/// their owners sign in and move them to the current setup.
+pub(crate) const SETUP_PREVIOUS: &str = "AUTH_OPAQUE_SETUP_PREVIOUS";
 pub(crate) const ENROLL_HOURS: &str = "AUTH_OPAQUE_ENROLL_HOURS";
 
 /// How long an enrollment an administrator hands out stays usable by default (three days).

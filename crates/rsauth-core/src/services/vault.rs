@@ -22,10 +22,11 @@ use crate::config::AuthConfig;
 use crate::entities::{KeySlot, MAX_SLOTS, Principal, Vault, VaultStatus};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Digest, OpaqueRepository, Ports, VaultRepository};
+use crate::services::opaque::Setups;
 use crate::services::stepup::StepUp;
 use crate::values::{
     AuthMethod, CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Salt,
-    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap, base64,
+    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap,
 };
 
 /// Argon2id parameters of a passphrase slot, as the client sends them.
@@ -406,12 +407,13 @@ impl std::fmt::Debug for Rotation {
 }
 
 /// The OPAQUE records password slots are bound to (ADR-016), and what a record this server's
-/// sign-in accepts carries: the suite and the server key of `AUTH_OPAQUE_SETUP`. A record of
-/// another suite or setup counts as missing, as it does for sign-in.
+/// sign-in accepts carries: the suite and the server key of `AUTH_OPAQUE_SETUP`, or during a
+/// rotation of `AUTH_OPAQUE_SETUP_PREVIOUS` (ADR-017). A record of another suite or setup counts
+/// as missing, as it does for sign-in.
 struct Passwords {
     records: Arc<dyn OpaqueRepository>,
     suite: &'static str,
-    server_key: String,
+    keys: Vec<String>,
 }
 
 impl Passwords {
@@ -420,25 +422,23 @@ impl Passwords {
         if !config.enabled(AuthMethod::Password) {
             return Ok(None);
         }
-        let (Some(records), Some(server), Some(setup)) = (
-            ports.opaque_records.clone(),
-            ports.opaque.as_ref(),
-            config.opaque_setup(),
-        ) else {
+        let (Some(records), Some(server)) = (ports.opaque_records.clone(), ports.opaque.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(setups) = Setups::load(server.as_ref(), config)? else {
             return Ok(None);
         };
         Ok(Some(Self {
             records,
-            suite: server.suite(),
-            server_key: base64::encode(&server.public_key(setup.bytes())?),
+            suite: setups.suite(),
+            keys: setups.keys(),
         }))
     }
 
     /// The account's credential identifier, `None` without a usable record.
     async fn identifier(&self, user: UserId) -> AuthResult<Option<Vec<u8>>> {
-        self.records
-            .identifier(user, self.suite, &self.server_key)
-            .await
+        self.records.identifier(user, self.suite, &self.keys).await
     }
 }
 

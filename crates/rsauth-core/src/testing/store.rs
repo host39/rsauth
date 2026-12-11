@@ -471,14 +471,40 @@ impl OpaqueRepository for MemoryStore {
         &self,
         user: UserId,
         suite: &str,
-        server_key: &str,
+        keys: &[String],
     ) -> AuthResult<Option<Vec<u8>>> {
         Ok(self
             .open()?
             .records
             .get(&user)
-            .filter(|record| record.suite == suite && record.server_key == server_key)
+            .filter(|record| record.suite == suite && keys.contains(&record.server_key))
             .map(|record| record.identifier.clone()))
+    }
+
+    async fn count(&self, suite: &str, server_key: &str) -> AuthResult<u64> {
+        let count = self
+            .open()?
+            .records
+            .values()
+            .filter(|record| record.suite == suite && record.server_key == server_key)
+            .count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    async fn rekey(&self, user: UserId, from: &str, record: NewRecord) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        let Some(existing) = state
+            .records
+            .get(&user)
+            .filter(|existing| existing.suite == record.suite && existing.server_key == from)
+        else {
+            return Ok(false);
+        };
+        let created_at = existing.created_at;
+        state
+            .records
+            .insert(user, to_record(user, record, created_at));
+        Ok(true)
     }
 
     async fn sign_up(
@@ -1648,9 +1674,9 @@ mod tests {
     async fn fails_while_set_failing() {
         let store = MemoryStore::new();
         store.set_failing(true);
-        let error = store.count().await.expect_err("failing");
+        let error = UserRepository::count(&store).await.expect_err("failing");
         assert_eq!(error.code(), "INTERNAL_ERROR");
         store.set_failing(false);
-        assert_eq!(store.count().await.expect("works"), 0);
+        assert_eq!(UserRepository::count(&store).await.expect("works"), 0);
     }
 }

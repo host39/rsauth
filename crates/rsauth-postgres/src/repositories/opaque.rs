@@ -243,18 +243,62 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         &self,
         user: UserId,
         suite: &str,
-        server_key: &str,
+        keys: &[String],
     ) -> AuthResult<Option<Vec<u8>>> {
         sqlx::query_scalar(concat!(
             "SELECT identifier FROM auth.opaque_credentials ",
-            "WHERE user_id = $1 AND suite = $2 AND server_key = $3"
+            "WHERE user_id = $1 AND suite = $2 AND server_key = ANY($3)"
         ))
         .bind(user.as_uuid())
         .bind(suite)
-        .bind(server_key)
+        .bind(keys)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal("rsauth.opaque-credentials.identifier.failed"))
+    }
+
+    async fn count(&self, suite: &str, server_key: &str) -> AuthResult<u64> {
+        let count: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM auth.opaque_credentials ",
+            "WHERE server_key = $1 AND suite = $2"
+        ))
+        .bind(server_key)
+        .bind(suite)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal("rsauth.opaque-credentials.count.failed"))?;
+        Ok(u64::try_from(count).unwrap_or_default())
+    }
+
+    /// One transaction: the account's row lock, then an update that matches only a record still
+    /// under the previous server key.
+    async fn rekey(&self, user: UserId, from: &str, record: NewRecord) -> AuthResult<bool> {
+        const KEY: &str = "rsauth.opaque-credentials.rekey.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        match SqlxUserRepository::hold(&mut tx, user, KEY).await {
+            Err(AuthError::NotFound { .. }) => return Ok(false),
+            other => other?,
+        }
+        let moved = sqlx::query(concat!(
+            "UPDATE auth.opaque_credentials SET changed_at = $1, server_key = $2, ",
+            "identifier = $3, record = $4 ",
+            "WHERE user_id = $5 AND suite = $6 AND server_key = $7"
+        ))
+        .bind(record.at)
+        .bind(&record.server_key)
+        .bind(record.identifier.as_slice())
+        .bind(record.record.as_slice())
+        .bind(user.as_uuid())
+        .bind(&record.suite)
+        .bind(from)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal(KEY))?;
+        if moved.rows_affected() == 0 {
+            return Ok(false);
+        }
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(true)
     }
 
     async fn sign_up(

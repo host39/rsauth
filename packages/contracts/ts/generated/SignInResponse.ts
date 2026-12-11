@@ -13,4 +13,12 @@ token: string,
  * When the session ends unless it is used; each use (at most hourly) moves this forward,
  * up to the absolute session lifetime.
  */
-expiresAt: string, user: UserResponse, };
+expiresAt: string, user: UserResponse, 
+/**
+ * Only from `POST /auth/opaque/login/finish`, while the account's password record was made
+ * under the previous server setup (ADR-017): register the same password again under the
+ * current setup with `POST /auth/opaque/rekey/start` and `/finish` (with this session),
+ * then wrap a vault password slot again with the new export key. Returned only here;
+ * valid for the recent sign-in window (`AUTH_RECENT_SIGNIN_MINUTES`).
+ */
+rekey?: string, };

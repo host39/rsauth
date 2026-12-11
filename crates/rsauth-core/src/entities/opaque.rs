@@ -66,8 +66,10 @@ impl fmt::Debug for NewRecord {
     }
 }
 
-/// What a protocol run started for: a sign-in, a new account, a password change, or the first
-/// password of an account an administrator invited or reset (an enrollment).
+/// What a protocol run started for: a sign-in, a new account, a password change, the first
+/// password of an account an administrator invited or reset (an enrollment), or the move of a
+/// record to the current server setup after a sign-in under the previous one (a rekey,
+/// ADR-017).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum OpaquePurpose {
@@ -75,6 +77,7 @@ pub enum OpaquePurpose {
     Register,
     Change,
     Enroll,
+    Rekey,
 }
 
 impl OpaquePurpose {
@@ -84,6 +87,7 @@ impl OpaquePurpose {
             Self::Register => "register",
             Self::Change => "change",
             Self::Enroll => "enroll",
+            Self::Rekey => "rekey",
         }
     }
 }
@@ -103,6 +107,7 @@ impl FromStr for OpaquePurpose {
             "register" => Ok(Self::Register),
             "change" => Ok(Self::Change),
             "enroll" => Ok(Self::Enroll),
+            "rekey" => Ok(Self::Rekey),
             _ => Err(AuthError::internal(
                 "rsauth.opaque.purpose-unknown",
                 format!("unknown OPAQUE state purpose {value:?}"),
@@ -123,7 +128,7 @@ pub struct OpaqueState {
     /// The username a sign-in or a new account runs for.
     pub username: Option<Username>,
     /// A sign-in's: the record's credential identifier (a replaced record supersedes it). A
-    /// registration's: the fresh identifier of the record to come.
+    /// registration's (and a rekey's): the fresh identifier of the record to come.
     pub identifier: Option<Vec<u8>>,
     /// The serialized server login state (`ServerLogin` in opaque-ke), for a sign-in or a
     /// password change.

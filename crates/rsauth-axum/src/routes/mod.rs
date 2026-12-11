@@ -57,10 +57,11 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Password sign-in, always over OPAQUE: `POST /auth/opaque/login/start`,
 ///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`,
 ///   `POST /auth/opaque/register/finish`, `POST /auth/opaque/enroll/start`, and
-///   `POST /auth/opaque/enroll/finish` (public, rate limited), `POST /auth/opaque/password/start`
-///   and `POST /auth/opaque/password/finish` (signed in), and for administrators
-///   `POST /admin/users/invite`, `POST /admin/users/{id}/enroll`, and
-///   `POST /admin/users/{id}/unlock`.
+///   `POST /auth/opaque/enroll/finish` (public, rate limited), `POST /auth/opaque/password/start`,
+///   `POST /auth/opaque/password/finish`, `POST /auth/opaque/rekey/start`, and
+///   `POST /auth/opaque/rekey/finish` (signed in), and for administrators
+///   `POST /admin/users/invite`, `POST /admin/users/{id}/enroll`,
+///   `POST /admin/users/{id}/unlock`, and `GET /admin/opaque/records`.
 /// - Password, OpenID Connect, or email sign-in (the methods that issue sessions): `POST /auth/logout`
 ///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
 ///   `POST /auth/sessions/revoke-others`.
@@ -127,7 +128,8 @@ where
         admin = admin
             .routes(routes!(admin::invite))
             .routes(routes!(admin::enroll))
-            .routes(routes!(admin::unlock));
+            .routes(routes!(admin::unlock))
+            .routes(routes!(admin::records));
     }
     if sessions {
         pending = pending.routes(routes!(sessions::logout));
@@ -237,7 +239,9 @@ fn opaque_routes() -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
         .routes(routes!(opaque::enroll_finish));
     let signed_in = OpenApiRouter::default()
         .routes(routes!(opaque::password_start))
-        .routes(routes!(opaque::password_finish));
+        .routes(routes!(opaque::password_finish))
+        .routes(routes!(opaque::rekey_start))
+        .routes(routes!(opaque::rekey_finish));
     (public, signed_in)
 }
 

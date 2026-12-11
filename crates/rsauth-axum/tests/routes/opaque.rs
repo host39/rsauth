@@ -1,10 +1,10 @@
 //! OPAQUE routes (ADR-011) over the transparent `FakeOpaque`: mounted only with password
 //! sign-in, registration and sign-in in two round trips, malformed messages, no classic route,
-//! password changes, administrators' invitations and resets to an enrollment, and no route
-//! taking or logging a password.
+//! password changes, administrators' invitations and resets to an enrollment, the rotation of
+//! the server setup (ADR-017), and no route taking or logging a password.
 
 use axum::http::StatusCode;
-use rsauth_core::testing::FakeOpaque;
+use rsauth_core::testing::{FakeOpaque, Fakes};
 use rsauth_core::values::base64;
 use rsauth_core::{AuthConfig, AuthMethod, EmailConfig};
 use serde_json::{Value, json};
@@ -98,10 +98,14 @@ async fn only_password_sign_in_mounts_the_opaque_routes() {
         "/auth/opaque/password/finish",
         "/auth/opaque/enroll/start",
         "/auth/opaque/enroll/finish",
+        "/auth/opaque/rekey/start",
+        "/auth/opaque/rekey/finish",
     ] {
         let reply = app.send(post(route).json(json!({}))).await;
         unmounted(reply.status, route);
     }
+    let counts = app.send(get("/admin/opaque/records")).await;
+    unmounted(counts.status, "/admin/opaque/records");
     let status = app.send(get("/auth/setup")).await;
     assert!(status.body["data"].get("passwordProtocol").is_none());
 }
@@ -378,6 +382,118 @@ async fn the_enrollment_routes_are_rate_limited() {
 }
 
 /// Field names that would carry a password in a request body.
+/// The setup before the rotation in [`a_rotated_record_signs_in_and_moves_to_the_current_setup`].
+fn old_setup() -> String {
+    base64::encode(&[6; 128])
+}
+
+async fn records(app: &App, token: &str) -> crate::support::Reply {
+    app.send(get("/admin/opaque/records").token(token)).await
+}
+
+#[tokio::test]
+async fn a_rotated_record_signs_in_and_moves_to_the_current_setup() {
+    let fakes = Fakes::new();
+    let before = App::on(
+        fakes.clone(),
+        AuthConfig::builder().opaque_setup(old_setup()),
+    )
+    .await;
+    register(&before, "root", PASSWORD).await;
+    let app = App::on(
+        fakes,
+        AuthConfig::builder()
+            .opaque_setup(Fakes::SETUP)
+            .opaque_previous(old_setup()),
+    )
+    .await;
+
+    let signed = login(&app, "root", PASSWORD).await;
+    assert_eq!(signed.status, StatusCode::OK, "{}", signed.body);
+    let rekey = signed.body["data"]["rekey"]
+        .as_str()
+        .expect("asked to register again")
+        .to_owned();
+    let token = signed.token();
+    let counts = records(&app, &token).await;
+    assert_eq!(counts.status, StatusCode::OK, "{}", counts.body);
+    assert_eq!(counts.body["data"], json!({ "current": 0, "previous": 1 }));
+
+    // Signed in only, and with the sign-in's token only.
+    let anonymous = app
+        .send(post("/auth/opaque/rekey/start").json(json!({
+            "rekey": rekey,
+            "registrationRequest": request(),
+        })))
+        .await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.body
+    );
+    let unknown = app
+        .send(post("/auth/opaque/rekey/start").token(&token).json(json!({
+            "rekey": "not-a-rekey-token",
+            "registrationRequest": request(),
+        })))
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST, "{}", unknown.body);
+    assert_eq!(unknown.body["field"], "rekey", "{}", unknown.body);
+    let malformed = app
+        .send(post("/auth/opaque/rekey/start").token(&token).json(json!({
+            "rekey": rekey,
+            "registrationRequest": "",
+        })))
+        .await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.body["field"], "registrationRequest");
+
+    let start = app
+        .send(post("/auth/opaque/rekey/start").token(&token).json(json!({
+            "rekey": rekey,
+            "registrationRequest": request(),
+        })))
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    assert!(start.body["data"]["registrationResponse"].is_string());
+    let finish = app
+        .send(post("/auth/opaque/rekey/finish").token(&token).json(json!({
+            "registration": start.body["data"]["registration"],
+            "registrationRecord": upload(PASSWORD),
+        })))
+        .await;
+    assert_eq!(finish.status, StatusCode::NO_CONTENT, "{}", finish.body);
+    let counts = records(&app, &token).await;
+    assert_eq!(counts.body["data"], json!({ "current": 1, "previous": 0 }));
+
+    let again = login(&app, "root", PASSWORD).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert!(again.body["data"].get("rekey").is_none(), "{}", again.body);
+    let me = app.send(get("/auth/me").token(&token)).await;
+    assert_eq!(me.status, StatusCode::OK, "the session stays");
+}
+
+#[tokio::test]
+async fn the_record_counts_are_for_administrators() {
+    let app = app().await;
+    let root = register(&app, "root", PASSWORD).await;
+    let counts = records(&app, &root).await;
+    assert_eq!(counts.status, StatusCode::OK, "{}", counts.body);
+    assert_eq!(
+        counts.body["data"],
+        json!({ "current": 1 }),
+        "no previous setup"
+    );
+    app.create(&root, "member", "user").await;
+    let member = login(&app, "member", PASSWORD).await.token();
+    assert_eq!(records(&app, &member).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.send(get("/admin/opaque/records")).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 fn is_password_field(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("password") || name == "current" || name == "new" || name == "passphrase"

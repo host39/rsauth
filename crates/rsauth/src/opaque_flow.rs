@@ -417,3 +417,130 @@ async fn a_password_vault_slot_follows_the_password() {
     .expect("opens");
     assert_eq!(opened.key(), keys.key());
 }
+
+/// The services over `fakes` with `setup` as the OPAQUE setup and `previous` as the previous one.
+async fn restart(fakes: &Fakes, setup: &str, previous: Option<&str>) -> Result<RsAuth, BuildError> {
+    let mut config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .registration(crate::Signups::Open)
+        .opaque_setup(setup);
+    if let Some(previous) = previous {
+        config = config.opaque_previous(previous);
+    }
+    let mut ports = fakes.ports();
+    ports.opaque = Some(Arc::new(Server::new()));
+    RsAuth::builder()
+        .ports(ports)
+        .config(config.build().expect("valid config"))
+        .build()
+        .await
+}
+
+/// Signs in with the real protocol and answers the sign-in, the client's result, and the
+/// server's answer.
+async fn prove(
+    opaque: &OpaqueService,
+    username: &str,
+    password: &str,
+) -> (crate::OpaqueSignIn, crate::opaque::LoggedIn) {
+    let (login, request) = Login::start(password).expect("starts");
+    let step = opaque
+        .login_start(username, &request, &client())
+        .await
+        .expect("answered");
+    let logged = login
+        .finish(password, &step.response)
+        .expect("the password");
+    let proven = opaque
+        .login_finish(step.token.expose(), &logged.finalization, &client())
+        .await
+        .expect("signs in");
+    (proven, logged)
+}
+
+/// A rotation of the server setup (ADR-017) with the real protocol: a record under the previous
+/// setup signs in with it (the same export key as before), the client registers the same
+/// password under the current setup with the rekey token, which gives a new export key and the
+/// current server key, and once the previous setup is gone the moved record still signs in
+/// while one left behind gets the fake answer.
+#[tokio::test]
+async fn a_rotated_setup_moves_records_with_the_real_protocol() {
+    let fakes = Fakes::new();
+    let (old, new) = (generate_setup(), generate_setup());
+    let before = restart(&fakes, &old, None).await.expect("built");
+    let opaque = before.opaque().expect("OPAQUE on");
+    register(opaque, "root", PASSWORD).await;
+    let (_, first) = prove(opaque, "root", PASSWORD).await;
+    register(opaque, "later", PASSWORD).await;
+
+    let during = restart(&fakes, &new, Some(&old)).await.expect("built");
+    let opaque = during.opaque().expect("OPAQUE on");
+    let (proven, logged) = prove(opaque, "root", PASSWORD).await;
+    assert_eq!(
+        logged.export_key, first.export_key,
+        "the previous setup answers"
+    );
+    assert_eq!(
+        Some(crate::base64url::encode(&logged.server_key).as_str()),
+        opaque.previous_key()
+    );
+    let rekey = proven.rekey.clone().expect("asked to register again");
+    let signed = proven.session().expect("no second step");
+    let caller = principal(&during, &signed).await;
+    let (registration, request) = Client::start(PASSWORD).expect("starts");
+    let step = opaque
+        .rekey_start(&caller, rekey.expose(), &request)
+        .await
+        .expect("answered");
+    let registered = registration
+        .finish(PASSWORD, &step.response)
+        .expect("finishes");
+    assert_eq!(
+        crate::base64url::encode(&registered.server_key),
+        opaque.server_key()
+    );
+    assert_ne!(registered.export_key, first.export_key, "a new export key");
+    opaque
+        .rekey_finish(&caller, step.token.expose(), &registered.upload)
+        .await
+        .expect("moved");
+    let (again, logged) = prove(opaque, "root", PASSWORD).await;
+    assert!(again.rekey.is_none());
+    assert_eq!(logged.export_key, registered.export_key);
+    assert!(matches!(
+        login(opaque, "root", "a wrong password").await,
+        Err(None)
+    ));
+
+    let after = restart(&fakes, &new, None).await.expect("built");
+    let opaque = after.opaque().expect("OPAQUE on");
+    login(opaque, "root", PASSWORD).await.expect("moved before");
+    assert!(
+        matches!(login(opaque, "later", PASSWORD).await, Err(None)),
+        "left behind: the fake answer"
+    );
+}
+
+#[tokio::test]
+async fn a_previous_setup_must_be_a_readable_other_one() {
+    let fakes = Fakes::new();
+    let setup = generate_setup();
+    // The same setup again is refused by the configuration.
+    let same = AuthConfig::builder()
+        .opaque_setup(&setup)
+        .opaque_previous(&setup)
+        .build()
+        .expect_err("the same setup");
+    assert_eq!(same.fields, ["AUTH_OPAQUE_SETUP_PREVIOUS"]);
+    // Bytes the server cannot read as a setup fail at startup.
+    let unreadable = crate::base64url::encode(&[7; 64]);
+    assert!(
+        restart(&fakes, &setup, Some(&unreadable)).await.is_err(),
+        "an unreadable previous setup"
+    );
+    assert!(
+        restart(&fakes, &setup, Some(&generate_setup()))
+            .await
+            .is_ok()
+    );
+}

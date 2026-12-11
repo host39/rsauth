@@ -83,7 +83,7 @@ pub enum MfaStatus {
 /// `202` answer of `POST /auth/opaque/login/finish` and `POST /auth/email/verify` while the
 /// account needs a second step. No session yet.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::MfaChallengeResponse)]
 pub struct MfaChallengeResponse {
@@ -95,6 +95,11 @@ pub struct MfaChallengeResponse {
     #[serde(default, deserialize_with = "known_factors")]
     pub factors: Vec<MfaFactor>,
     pub expires_at: DateTime<Utc>,
+    /// Only from `POST /auth/opaque/login/finish`, while the account's password record was made
+    /// under the previous server setup (ADR-017): keep it (and the password) through the second
+    /// step, then use it as `SignInResponse::rekey` with the session that step answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey: Option<String>,
 }
 
 impl fmt::Debug for MfaChallengeResponse {
@@ -105,6 +110,7 @@ impl fmt::Debug for MfaChallengeResponse {
             .field("challenge", &REDACTED)
             .field("factors", &self.factors)
             .field("expires_at", &self.expires_at)
+            .field("rekey", &self.rekey.as_ref().map(|_| REDACTED))
             .finish()
     }
 }
@@ -270,6 +276,7 @@ mod tests {
                 MfaFactor::RecoveryCode,
             ],
             expires_at: DateTime::UNIX_EPOCH,
+            rekey: None,
         };
         let json = serde_json::to_value(&response).expect("serializes");
         assert_eq!(
@@ -282,6 +289,13 @@ mod tests {
             })
         );
         assert!(!format!("{response:?}").contains("challenge-token"));
+        let rekey = MfaChallengeResponse {
+            rekey: Some("rekey-token".to_owned()),
+            ..response
+        };
+        let json = serde_json::to_value(&rekey).expect("serializes");
+        assert_eq!(json["rekey"], "rekey-token");
+        assert!(!format!("{rekey:?}").contains("rekey-token"));
     }
 
     #[test]

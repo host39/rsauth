@@ -277,6 +277,8 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         "/api/auth/opaque/password/finish",
         "/api/auth/opaque/enroll/start",
         "/api/auth/opaque/enroll/finish",
+        "/api/auth/opaque/rekey/start",
+        "/api/auth/opaque/rekey/finish",
         "/api/auth/logout",
         "/api/auth/me",
         "/api/auth/sessions",
@@ -287,6 +289,7 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         "/api/admin/users/invite",
         "/api/admin/users/{id}/enroll",
         "/api/admin/users/{id}/unlock",
+        "/api/admin/opaque/records",
         "/api/widgets",
     ] {
         assert!(paths.contains(&path), "{path} missing from {paths:?}");
@@ -328,7 +331,7 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         .flat_map(|(_, item)| item.as_object().expect("path item").values())
         .map(|operation| operation["operationId"].as_str().expect("operation id"))
         .collect();
-    assert_eq!(operations.len(), 24);
+    assert_eq!(operations.len(), 27);
     let unique: std::collections::BTreeSet<&str> = operations.iter().copied().collect();
     assert_eq!(unique.len(), operations.len(), "{operations:?}");
     assert!(

@@ -13,12 +13,19 @@
 //! (deleted by `AuthService::purge` once it expires), so applications that call them without
 //! the axum router (whose public routes are rate limited per client IP) must limit them
 //! themselves, for example with [`crate::RateLimiter`].
+//!
+//! During a rotation of the server setup (ADR-017), `AUTH_OPAQUE_SETUP_PREVIOUS` answers the
+//! records made under it. A sign-in that proves such a record hands the client a rekey token
+//! ([`OpaqueSignIn::rekey`]), with which the signed-in client registers the same password under
+//! the current setup ([`OpaqueService::rekey_start`], [`OpaqueService::rekey_finish`]).
+
+mod setups;
 
 use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::config::{AuthConfig, OpaqueSetup};
+use crate::config::AuthConfig;
 use crate::entities::{
     Lockout, NewRecord, NewUser, OpaquePurpose, OpaqueRecord, OpaqueState, Principal,
     RegisterPolicy, Subject, User,
@@ -26,15 +33,15 @@ use crate::entities::{
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{OpaqueRepository, OpaqueServer, Ports};
 use crate::services::guard::LoginGuard;
-use crate::services::inputs::{OpaqueChange, OpaqueStep, SignIn, SignedIn};
+use crate::services::inputs::{OpaqueChange, OpaqueSignIn, OpaqueStep, SignIn, SignedIn};
 use crate::services::mfa::MfaService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
 use crate::services::shared::seconds_until;
 use crate::services::stepup::StepUp;
-use crate::values::{
-    AuthMethod, ClientInfo, DisplayName, Role, SessionToken, UserId, Username, base64,
-};
+use crate::values::{AuthMethod, ClientInfo, DisplayName, Role, SessionToken, UserId, Username};
+
+pub(crate) use crate::services::opaque::setups::Setups;
 
 /// How long the server keeps its half of a protocol run. The client stretches the password
 /// (Argon2id) between the two round trips, which takes seconds at most.
@@ -48,10 +55,9 @@ pub struct OpaqueService {
     ports: Ports,
     records: Arc<dyn OpaqueRepository>,
     server: Arc<dyn OpaqueServer>,
-    /// The OPAQUE server setup (`AUTH_OPAQUE_SETUP`).
-    secret: OpaqueSetup,
-    /// The setup's public key (base64url), which every record made here carries.
-    server_key: String,
+    /// The OPAQUE server setups (`AUTH_OPAQUE_SETUP`, and `AUTH_OPAQUE_SETUP_PREVIOUS` during a
+    /// rotation) with their public keys, which the records made under them carry.
+    setups: Setups,
     config: AuthConfig,
     /// The brute-force protection of password sign-in.
     guard: Arc<LoginGuard>,
@@ -66,7 +72,7 @@ pub struct OpaqueService {
 
 impl OpaqueService {
     /// Prepares OPAQUE: needs [`Ports::opaque_records`], [`Ports::opaque`], and a setup the
-    /// port can read.
+    /// port can read; a previous setup must be readable too and have another server key.
     pub(crate) fn new(
         ports: Ports,
         config: AuthConfig,
@@ -82,20 +88,18 @@ impl OpaqueService {
                 "OPAQUE needs Ports::opaque_records and Ports::opaque",
             ));
         };
-        let Some(secret) = config.opaque_setup().cloned() else {
+        let Some(setups) = Setups::load(server.as_ref(), &config)? else {
             return Err(AuthError::internal(
                 "rsauth.opaque.setup-missing",
                 "OPAQUE needs AUTH_OPAQUE_SETUP",
             ));
         };
-        let server_key = base64::encode(&server.public_key(secret.bytes())?);
         let step = StepUp::new(&ports, &config);
         Ok(Self {
             ports,
             records,
             server,
-            secret,
-            server_key,
+            setups,
             config,
             guard,
             setup,
@@ -108,7 +112,14 @@ impl OpaqueService {
     /// The server's public key (base64url): clients may pin it, since the protocol returns the
     /// key the record was made with.
     pub fn server_key(&self) -> &str {
-        &self.server_key
+        self.setups.current().key()
+    }
+
+    /// The public key (base64url) of the previous setup (`AUTH_OPAQUE_SETUP_PREVIOUS`) during a
+    /// rotation: records that carry it still sign in, and their clients are asked to register
+    /// again (ADR-017).
+    pub fn previous_key(&self) -> Option<&str> {
+        self.setups.previous().map(|previous| previous.key())
     }
 
     /// The protocol version and cipher suite of new records.
@@ -122,7 +133,9 @@ impl OpaqueService {
     /// client IP from here on, because the client can test its password guess against the
     /// answer alone; [`OpaqueService::login_finish`] gives it back when it proves the password.
     /// The reservation that fills the failure window locks the account at once, and its own
-    /// correct finish lifts that lock. A locked account fails with `AccountLocked` here.
+    /// correct finish lifts that lock. A locked account fails with `AccountLocked` here. A record
+    /// made under the previous setup is answered with that setup, which costs the same and
+    /// looks the same as an answer under the current one.
     pub async fn login_start(
         &self,
         username: &str,
@@ -153,14 +166,14 @@ impl OpaqueService {
         let record = found
             .as_ref()
             .and_then(|(_, record)| record.as_ref())
-            .filter(|record| self.usable(record));
-        let identifier = match record {
-            Some(record) => record.identifier.clone(),
-            None => unknown(&username),
+            .and_then(|record| Some((record, self.setups.find(record)?)));
+        let (identifier, keyed) = match record {
+            Some((record, keyed)) => (record.identifier.clone(), keyed),
+            None => (unknown(&username), self.setups.current()),
         };
         let Some((state, response)) = self.server.start(
-            self.secret.bytes(),
-            record.map(|record| record.record.as_slice()),
+            keyed.bytes(),
+            record.map(|(record, _)| record.record.as_slice()),
             request,
             &identifier,
         )?
@@ -170,7 +183,7 @@ impl OpaqueService {
         let (token, mut draft) = self.draft(OpaquePurpose::Login);
         draft.user_id = user_id;
         draft.username = Some(username);
-        draft.identifier = record.map(|record| record.identifier.clone());
+        draft.identifier = record.map(|(record, _)| record.identifier.clone());
         draft.state = Some(state);
         draft.failures = seen.failed_count;
         draft.locked_until = locked_until;
@@ -191,13 +204,15 @@ impl OpaqueService {
     /// `Forbidden` only after the correct password. While `AUTH_MFA` is on, an account that
     /// needs a second step gets its challenge instead of a session, unless its record was
     /// replaced (a password change or reset) since the start: that change revoked the
-    /// account's challenges, and this attempt proved the old password.
+    /// account's challenges, and this attempt proved the old password. A record made under the
+    /// previous setup also gets a rekey token ([`OpaqueSignIn::rekey`]), with the session or
+    /// the challenge.
     pub async fn login_finish(
         &self,
         login: &str,
         finalization: &[u8],
         client: &ClientInfo,
-    ) -> AuthResult<SignIn> {
+    ) -> AuthResult<OpaqueSignIn> {
         let now = self.ports.clock.now();
         let hash = self.ports.tokens.hash(login);
         let Some(state) = self.records.take(&hash, OpaquePurpose::Login, now).await? else {
@@ -227,26 +242,140 @@ impl OpaqueService {
             return Err(AuthError::forbidden("This account is disabled."));
         }
         if let Some(mfa) = &self.mfa {
-            if !self.unchanged(&user, state.identifier.as_deref()).await? {
+            let Some(record) = self.proved(&user, state.identifier.as_deref()).await? else {
                 tracing::info!(user_id = %user.id, "rsauth.login.superseded");
                 return Err(AuthError::InvalidCredentials);
-            }
+            };
             if let Some(step) = mfa.screen(&user, AuthMethod::Password, true).await? {
-                return Ok(step);
+                let rekey = self.offer(&user, &record, &state).await?;
+                return Ok(OpaqueSignIn {
+                    outcome: step,
+                    rekey,
+                });
             }
         }
         let signed = self
             .sessions
             .start(user, AuthMethod::Password, client)
             .await?;
-        self.confirm(&signed, state.identifier.as_deref()).await?;
+        let record = self.confirm(&signed, state.identifier.as_deref()).await?;
+        let rekey = self.offer(&signed.user, &record, &state).await?;
         tracing::info!(
             user_id = %signed.user.id,
             ip = ?client.ip(),
             protocol = "opaque",
             "rsauth.login.succeeded"
         );
-        Ok(SignIn::Session(Box::new(signed)))
+        Ok(OpaqueSignIn {
+            outcome: SignIn::Session(Box::new(signed)),
+            rekey,
+        })
+    }
+
+    /// Starts the move of the caller's record to the current setup (ADR-017), with the rekey
+    /// token its sign-in under the previous setup answered ([`OpaqueSignIn::rekey`]) and the
+    /// client's registration request for the same password. The token is spent here and works
+    /// only for the account that signed in, from a password session created by that sign-in
+    /// (or after it), within `AUTH_RECENT_SIGNIN_MINUTES`; otherwise this fails with a
+    /// validation error on `rekey`, and the client signs in again. While the account has a
+    /// second factor, the caller needs a recent `aal2` session (`StepUpRequired`), which the
+    /// second step of that sign-in gives. Nothing counts toward the lockout: the sign-in proved
+    /// the password. The answer's token goes to [`OpaqueService::rekey_finish`].
+    pub async fn rekey_start(
+        &self,
+        principal: &Principal,
+        rekey: &str,
+        request: &[u8],
+    ) -> AuthResult<OpaqueStep> {
+        self.step.check(principal).await?;
+        let grant = self
+            .take(rekey, OpaquePurpose::Rekey, Some(principal.user_id))
+            .await?
+            .ok_or_else(|| expired("rekey"))?;
+        // Bound to the sign-in that proved the password: its session (or a later one).
+        let bound = principal.method == AuthMethod::Password
+            && principal
+                .signed_in_at
+                .is_some_and(|at| at >= grant.created_at);
+        let identifier = grant.identifier.filter(|_| bound);
+        let Some(identifier) = identifier else {
+            return Err(expired("rekey"));
+        };
+        let Some((user, record)) = self.caller(principal).await? else {
+            return Err(AuthError::Unauthorized);
+        };
+        if !record.is_some_and(|record| self.setups.outdated(&record)) {
+            return Err(AuthError::validation(
+                "rekey",
+                "This password already uses the current server setup.",
+            ));
+        }
+        let Some(response) =
+            self.server
+                .register(self.setups.current().bytes(), request, &identifier)?
+        else {
+            return Err(malformed("registrationRequest"));
+        };
+        let (token, mut draft) = self.draft(OpaquePurpose::Rekey);
+        draft.user_id = Some(user.id);
+        draft.username = Some(user.username);
+        draft.identifier = Some(identifier);
+        draft.expires_at = draft.expires_at.min(grant.expires_at);
+        self.records.start(&draft).await?;
+        Ok(OpaqueStep {
+            token,
+            response,
+            expires_at: draft.expires_at,
+            username: None,
+        })
+    }
+
+    /// Finishes the move: the client's registration record (made with the same password)
+    /// replaces the record under the previous setup, which keeps the account's sessions, second
+    /// factors, and pending enrollments. When the record changed meanwhile (a password change,
+    /// a reset, or another device's move), nothing is stored and this fails with a validation
+    /// error on `rekey`. The new record gives the client a new export key: a vault password slot
+    /// must be wrapped again with it (ADR-016, ADR-017).
+    pub async fn rekey_finish(
+        &self,
+        principal: &Principal,
+        rekey: &str,
+        upload: &[u8],
+    ) -> AuthResult<()> {
+        self.step.check(principal).await?;
+        let record = self
+            .server
+            .record(upload)
+            .ok_or_else(|| malformed("registrationRecord"))?;
+        let state = self
+            .take(rekey, OpaquePurpose::Rekey, Some(principal.user_id))
+            .await?
+            .ok_or_else(|| expired("rekey"))?;
+        let identifier = state.identifier.ok_or_else(broken)?;
+        let moved = match self.setups.previous() {
+            Some(previous) => self
+                .records
+                .rekey(
+                    principal.user_id,
+                    previous.key(),
+                    self.new_record(identifier, record),
+                )
+                .await
+                .map_err(stale)?,
+            None => false,
+        };
+        if !moved {
+            return Err(AuthError::validation(
+                "rekey",
+                "The password changed meanwhile. Sign in again.",
+            ));
+        }
+        tracing::info!(
+            user_id = %principal.user_id,
+            protocol = "opaque",
+            "rsauth.password.rekeyed"
+        );
+        Ok(())
     }
 
     /// Starts the registration of a new account with the client's registration request. The
@@ -260,9 +389,9 @@ impl OpaqueService {
             return Err(AuthError::RegistrationClosed);
         }
         let identifier = self.identifier();
-        let Some(response) = self
-            .server
-            .register(self.secret.bytes(), request, &identifier)?
+        let Some(response) =
+            self.server
+                .register(self.setups.current().bytes(), request, &identifier)?
         else {
             return Err(malformed("registrationRequest"));
         };
@@ -339,8 +468,10 @@ impl OpaqueService {
     /// one round trip. The current password counts toward the lockout as at sign-in. While the
     /// account has a second factor, the caller needs a recent `aal2` session
     /// (`StepUpRequired`). An account without a usable OPAQUE record (an invited account that
-    /// has not enrolled yet, or a record of another suite or setup) fails at once with a validation error on `current`,
-    /// before anything counts: the caller is signed in, so this reveals nothing.
+    /// has not enrolled yet, or a record of another suite or of a setup this server no longer
+    /// has) fails at once with a validation error on `current`, before anything counts: the
+    /// caller is signed in, so this reveals nothing. A record under the previous setup is proven
+    /// with that setup, and the new one is made under the current setup.
     pub async fn change_start(
         &self,
         principal: &Principal,
@@ -352,7 +483,10 @@ impl OpaqueService {
         let Some((user, record)) = self.caller(principal).await? else {
             return Err(AuthError::Unauthorized);
         };
-        let Some(record) = record.filter(|record| self.usable(record)) else {
+        let Some((record, keyed)) = record.and_then(|record| {
+            let keyed = self.setups.find(&record)?;
+            Some((record, keyed))
+        }) else {
             return Err(AuthError::validation(
                 "current",
                 "This account has no OPAQUE password to change.",
@@ -364,7 +498,7 @@ impl OpaqueService {
         let counted = slot.defer();
         let locked_until = self.guard.hold(&subject, seen).await?;
         let Some((state, credential_response)) = self.server.start(
-            self.secret.bytes(),
+            keyed.bytes(),
             Some(record.record.as_slice()),
             credential_request,
             &record.identifier,
@@ -373,9 +507,11 @@ impl OpaqueService {
             return Err(malformed("credentialRequest"));
         };
         let identifier = self.identifier();
-        let Some(registration_response) =
-            self.server
-                .register(self.secret.bytes(), registration_request, &identifier)?
+        let Some(registration_response) = self.server.register(
+            self.setups.current().bytes(),
+            registration_request,
+            &identifier,
+        )?
         else {
             return Err(malformed("registrationRequest"));
         };
@@ -466,9 +602,9 @@ impl OpaqueService {
             return Err(expired_enrollment());
         };
         let identifier = self.identifier();
-        let Some(response) = self
-            .server
-            .register(self.secret.bytes(), request, &identifier)?
+        let Some(response) =
+            self.server
+                .register(self.setups.current().bytes(), request, &identifier)?
         else {
             return Err(malformed("registrationRequest"));
         };
@@ -531,20 +667,6 @@ impl OpaqueService {
         Ok(states + names)
     }
 
-    /// Whether `record` was made by this server's suite and setup. Any other is treated as
-    /// missing (logged), so the sign-in gets a fake answer and fails.
-    fn usable(&self, record: &OpaqueRecord) -> bool {
-        if record.suite != self.server.suite() {
-            tracing::warn!(user_id = %record.user_id, suite = %record.suite, "rsauth.opaque.suite-unknown");
-            return false;
-        }
-        if record.server_key != self.server_key {
-            tracing::warn!(user_id = %record.user_id, "rsauth.opaque.setup-changed");
-            return false;
-        }
-        true
-    }
-
     /// The caller's account and OPAQUE record; `None` when the session is stale.
     async fn caller(
         &self,
@@ -582,11 +704,16 @@ impl OpaqueService {
         }
     }
 
-    /// Withdraws a new session whose record was replaced while the sign-in ran (a password
-    /// change or reset revoked the account's sessions before this one existed).
-    async fn confirm(&self, signed: &SignedIn, identifier: Option<&[u8]>) -> AuthResult<()> {
-        if self.unchanged(&signed.user, identifier).await? {
-            return Ok(());
+    /// The record a new session's sign-in proved; withdraws the session when that record was
+    /// replaced while the sign-in ran (a password change or reset revoked the account's
+    /// sessions before this one existed).
+    async fn confirm(
+        &self,
+        signed: &SignedIn,
+        identifier: Option<&[u8]>,
+    ) -> AuthResult<OpaqueRecord> {
+        if let Some(record) = self.proved(&signed.user, identifier).await? {
+            return Ok(record);
         }
         self.sessions.withdraw(signed).await?;
         tracing::info!(
@@ -597,13 +724,41 @@ impl OpaqueService {
         Err(AuthError::InvalidCredentials)
     }
 
-    /// Whether `user` still has the record whose credential `identifier` the sign-in proved.
-    async fn unchanged(&self, user: &User, identifier: Option<&[u8]>) -> AuthResult<bool> {
+    /// The record whose credential `identifier` the sign-in proved, while `user` still has it.
+    async fn proved(
+        &self,
+        user: &User,
+        identifier: Option<&[u8]>,
+    ) -> AuthResult<Option<OpaqueRecord>> {
         let current = self.records.find(&user.username).await?;
-        Ok(current.is_some_and(|(found, record)| {
-            found.id == user.id
-                && record.as_ref().map(|record| record.identifier.as_slice()) == identifier
-        }))
+        Ok(current
+            .filter(|(found, _)| found.id == user.id)
+            .and_then(|(_, record)| record)
+            .filter(|record| Some(record.identifier.as_slice()) == identifier))
+    }
+
+    /// A rekey token for `user` when the sign-in `login` proved a record made under the previous
+    /// setup (ADR-017): stored with a fresh credential identifier for the record to come, dated
+    /// at the sign-in's start (so only sessions created since qualify), and valid for the
+    /// recent sign-in window, which leaves time for a second step.
+    async fn offer(
+        &self,
+        user: &User,
+        record: &OpaqueRecord,
+        login: &OpaqueState,
+    ) -> AuthResult<Option<SessionToken>> {
+        if !self.setups.outdated(record) {
+            return Ok(None);
+        }
+        let (token, mut draft) = self.draft(OpaquePurpose::Rekey);
+        draft.user_id = Some(user.id);
+        draft.username = Some(user.username.clone());
+        draft.identifier = Some(self.identifier());
+        draft.created_at = login.created_at;
+        draft.expires_at = self.ports.clock.now() + self.config.recent_sign_in();
+        self.records.start(&draft).await?;
+        tracing::info!(user_id = %user.id, "rsauth.opaque.rekey-offered");
+        Ok(Some(token))
     }
 
     /// A new state for `purpose` with its token, expiring in a minute.
@@ -636,7 +791,7 @@ impl OpaqueService {
     fn new_record(&self, identifier: Vec<u8>, record: Vec<u8>) -> NewRecord {
         NewRecord {
             suite: self.server.suite().to_owned(),
-            server_key: self.server_key.clone(),
+            server_key: self.setups.current().key().to_owned(),
             identifier,
             record,
             at: self.ports.clock.now(),
@@ -699,5 +854,7 @@ fn broken() -> AuthError {
     )
 }
 
+#[cfg(test)]
+mod rotation;
 #[cfg(test)]
 mod tests;

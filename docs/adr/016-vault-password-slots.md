@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (issue #12, "the password as an E2EE key"). Amends [ADR-007](./007-e2ee-vault.md) and [ADR-011](./011-opaque-password-authentication.md).
+Accepted (issue #12, "the password as an E2EE key"). Amends [ADR-007](./007-e2ee-vault.md) and [ADR-011](./011-opaque-password-authentication.md). Amended by [ADR-017](./017-opaque-setup-rotation.md): during a rotation of the OPAQUE setup, a record under the previous setup counts, and the rekey after a sign-in is one more step after which the client rewraps the slot.
 
 ## Context
 
@@ -29,7 +29,7 @@ The vault service gets OPAQUE storage only when password sign-in is enabled (`AU
 
 ### Stale Detection
 
-The server binds every new or rewrapped password slot to the account's current record: it stores `password_record`, the SHA-256 of the record's random credential identifier, which ADR-011 makes fresh on every registration (sign-up, change, enrollment). Only a record this server's sign-in accepts counts: `OpaqueRepository::identifier` takes the suite and the server key of `AUTH_OPAQUE_SETUP` and answers `None` for a record of another, as sign-in treats it as missing. On every read of the vault (`GET /auth/vault`, and the answers of create, change, and rotate), a password slot reads `stale: true` when its binding no longer matches the account's record, when the account has no record, or when password sign-in is off. A replace that keeps the same wrap (a relabel) keeps the binding; a new wrap takes the current one.
+The server binds every new or rewrapped password slot to the account's current record: it stores `password_record`, the SHA-256 of the record's random credential identifier, which ADR-011 makes fresh on every registration (sign-up, change, enrollment). Only a record this server's sign-in accepts counts: `OpaqueRepository::identifier` takes the suite and the server keys of `AUTH_OPAQUE_SETUP` and, during a rotation, of `AUTH_OPAQUE_SETUP_PREVIOUS` ([ADR-017](./017-opaque-setup-rotation.md)), and answers `None` for a record of another, as sign-in treats it as missing. On every read of the vault (`GET /auth/vault`, and the answers of create, change, and rotate), a password slot reads `stale: true` when its binding no longer matches the account's record, when the account has no record, or when password sign-in is off. A replace that keeps the same wrap (a relabel) keeps the binding; a new wrap takes the current one.
 
 So after a recovery reset or an administrator's enrollment the next `GET /auth/vault` shows the slot as stale, and the client offers the other slots instead of a password that no longer opens anything. The flag is a hint the server computes and does not seal; the client's unwrap is the proof: a password slot that fails to open reports `VaultError::StalePassword` ("StalePassword" in the npm package) rather than `WrongSecret`, since an export key from a finished OPAQUE exchange is right by construction.
 
@@ -38,6 +38,7 @@ So after a recovery reset or an administrator's enrollment the next `GET /auth/v
 - **Create:** after a sign-in, the client derives the key from that sign-in's export key and adds the slot with a vault `PATCH` (proof and seal as usual), or includes it in `create` or `rotate`.
 - **Unlock:** after each sign-in, `findPasswordSlot(header)` and `open` with `{ kind: "password", exportKey }`. No second prompt.
 - **Password change:** the change finish gives the client the new export key. Right after it, the client rewraps the slot (`Keys::password` with the same slot id, then a `replace`) in one `PATCH`. If that step is lost (a closed tab, a crash), the slot turns stale; the person unlocks with another slot and the client replaces it.
+- **Rekey** after a rotation of the OPAQUE setup ([ADR-017](./017-opaque-setup-rotation.md)): a sign-in under the previous setup gives the old export key (the slot opens), and the rekey that follows gives a new one. Right after `rekey_finish` the client rewraps the slot as after a password change; until then it reads stale.
 - **Reset** (enrollment or recovery by email): the client that sets the new password never held the data key, so the slot is dead. It reads stale; after unlocking with another slot the client replaces it.
 
 ### Never the Only Slot
@@ -71,7 +72,7 @@ Migration `20261218120000_add_vault_password_slots` adds `password` to `auth.vau
 ### Neutral
 
 - `stale` is in every slot answer (always `false` for other kinds) and is not sealed.
-- A new `AUTH_OPAQUE_SETUP` makes every record answer as missing, so every password slot reads stale until its owner registers again.
+- A new `AUTH_OPAQUE_SETUP` without the old one as `AUTH_OPAQUE_SETUP_PREVIOUS` makes every record answer as missing, so every password slot reads stale until its owner registers again; with it ([ADR-017](./017-opaque-setup-rotation.md)) slots stay fresh until each rekey.
 
 ## Alternatives Considered
 

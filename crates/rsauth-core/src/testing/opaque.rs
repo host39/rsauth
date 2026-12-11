@@ -4,6 +4,7 @@
 //! "record" holds the password. Tests play the client with [`FakeOpaque::request`],
 //! [`FakeOpaque::upload`], and [`FakeOpaque::finalization`].
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{AuthError, AuthResult};
@@ -12,10 +13,12 @@ use crate::ports::OpaqueServer;
 const RECORD: &[u8] = b"record:";
 const FAKE: &[u8] = b"fake-record";
 
-/// Counts the sign-ins it started, fake records included.
+/// Counts the sign-ins it started, fake records included, and remembers the public key of the
+/// setup each one answered with.
 #[derive(Debug, Default)]
 pub struct FakeOpaque {
     starts: AtomicUsize,
+    keys: Mutex<Vec<Vec<u8>>>,
 }
 
 impl FakeOpaque {
@@ -46,6 +49,14 @@ impl FakeOpaque {
     pub fn starts(&self) -> usize {
         self.starts.load(Ordering::SeqCst)
     }
+
+    /// The public keys of the setups its sign-ins answered with, in order.
+    pub fn keys(&self) -> Vec<Vec<u8>> {
+        self.keys
+            .lock()
+            .map(|keys| keys.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl OpaqueServer for FakeOpaque {
@@ -75,7 +86,7 @@ impl OpaqueServer for FakeOpaque {
 
     fn start(
         &self,
-        _setup: &[u8],
+        setup: &[u8],
         record: Option<&[u8]>,
         request: &[u8],
         _identifier: &[u8],
@@ -84,6 +95,9 @@ impl OpaqueServer for FakeOpaque {
             return Ok(None);
         }
         self.starts.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.push(self.public_key(setup)?);
+        }
         let state = record.unwrap_or(FAKE).to_vec();
         Ok(Some((state, b"response".to_vec())))
     }

@@ -29,9 +29,12 @@ import {
   opaqueLoginStartBodySchema,
   opaqueLoginStartRequestSchema,
   opaquePasswordStartBodySchema,
+  opaqueRecordsBodySchema,
   opaqueRegisterFinishRequestSchema,
   opaqueRegisterStartBodySchema,
   opaqueRegisterStartRequestSchema,
+  opaqueRekeyFinishRequestSchema,
+  opaqueRekeyStartRequestSchema,
   passkeyBeginBodySchema,
   passkeyFinishRequestSchema,
   passkeyListBodySchema,
@@ -848,4 +851,48 @@ test("self-signup requests and answers parse", () => {
   assert.equal(review.data.verdict, "approve");
   const decided = signupDecisionBodySchema.parse({ data: { user, verdict: "reject" } });
   assert.equal(decided.data.verdict, "reject");
+});
+
+test("a sign-in under the previous OPAQUE setup carries a rekey token", () => {
+  assert.equal(authRoutes.opaqueRekeyStart, "/auth/opaque/rekey/start");
+  assert.equal(authRoutes.opaqueRekeyFinish, "/auth/opaque/rekey/finish");
+  assert.equal(authRoutes.opaqueRecords, "/admin/opaque/records");
+  const session = signInBodySchema.parse({
+    data: {
+      token: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      expiresAt: "2026-12-26T18:15:34.680729334Z",
+      user: admin,
+      rekey: "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO",
+    },
+  });
+  assert.equal(session.data.rekey, "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO");
+  const step = mfaChallengeBodySchema.parse({
+    data: {
+      status: "mfa_required",
+      challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+      factors: ["totp"],
+      expiresAt: "2026-12-06T18:20:34.680729334Z",
+      rekey: "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO",
+    },
+  });
+  assert.equal(isMfaChallenge(step.data), true);
+  assert.equal(step.data.rekey, "Fv7pD5sYxL3qN8rT2wK6mH0cJ9bA4eG1uZ5yX7vQ3iO");
+  assert.equal(
+    opaqueRekeyStartRequestSchema.safeParse({ rekey: "", registrationRequest: "AQID" }).success,
+    false
+  );
+  assert.equal(
+    opaqueRekeyStartRequestSchema.safeParse({ rekey: "token", registrationRequest: "AQID" })
+      .success,
+    true
+  );
+  assert.equal(
+    opaqueRekeyFinishRequestSchema.safeParse({ registration: "token", registrationRecord: "" })
+      .success,
+    false
+  );
+  const during = opaqueRecordsBodySchema.parse({ data: { current: 12, previous: 3 } });
+  assert.equal(during.data.previous, 3);
+  const after = opaqueRecordsBodySchema.parse({ data: { current: 15 } });
+  assert.equal(after.data.previous, undefined);
 });
