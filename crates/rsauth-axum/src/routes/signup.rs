@@ -4,8 +4,7 @@
 //! A pending account sends its request to `/auth/signup`, which answers `202` and mails the
 //! administrators after the answer. The links in that mail open a page of the application, which
 //! shows the request (`review`) and POSTs the token to `decide` only when the administrator
-//! presses a button. Unless `AUTH_SIGNUP_TOKEN_ONLY` is set, both need a signed-in
-//! administrator too.
+//! presses a button. Both also need a signed-in administrator.
 
 use axum::Json;
 use axum::extract::State;

@@ -5,9 +5,9 @@
 //! administrators (or the `AUTH_SIGNUP_NOTIFY` addresses) the request with two single-use links,
 //! Approve and Reject. The link opens the application's page, which shows the request
 //! ([`SignupService::review`]) and POSTs the token only when the administrator presses a button
-//! ([`SignupService::decide`]), so mail scanners that open links spend nothing. Unless
-//! `AUTH_SIGNUP_TOKEN_ONLY` is set, both also need a signed-in administrator. The person is told
-//! the decision by mail when the request has an address.
+//! ([`SignupService::decide`]), so mail scanners that open links spend nothing. Both also need a
+//! signed-in active administrator, so access to a mailbox alone lets no one in. The person is
+//! told the decision by mail when the request has an address.
 //!
 //! Built by `AuthService::new` only while `AUTH_SIGNUP_LINK_URL` is set; needs
 //! [`Ports::signups`] and [`Ports::mailer`]. It serves every sign-in method alike and calls no
@@ -259,10 +259,9 @@ impl SignupService {
 
     /// The request a link's `token` belongs to, for the decision page; spends nothing. An
     /// unknown, expired, or spent token, or one of an account that is no longer pending, is
-    /// `InvalidCode`. Unless `AUTH_SIGNUP_TOKEN_ONLY` is set, `caller` must be a signed-in
-    /// active administrator (`Unauthorized` without one, `Forbidden` for anyone else).
+    /// `InvalidCode`. `caller` must be a signed-in active administrator (`Unauthorized` without one, `Forbidden` for anyone else).
     pub async fn review(&self, token: &str, caller: Option<&Principal>) -> AuthResult<Review> {
-        self.authorize(caller)?;
+        Self::authorize(caller)?;
         let (user, request, verdict) = self.open(token).await?;
         Ok(Review {
             user,
@@ -276,7 +275,7 @@ impl SignupService {
     /// two concurrent decisions on one request (the approve and the reject link, say), the first
     /// wins and the other is `InvalidCode`. Returns the [`Notice`] that tells the person.
     pub async fn decide(&self, token: &str, caller: Option<&Principal>) -> AuthResult<Decided> {
-        self.authorize(caller)?;
+        Self::authorize(caller)?;
         let (user, request, verdict) = self.open(token).await?;
         if !self.signups.delete(user.id).await? {
             return Err(AuthError::InvalidCode);
@@ -359,10 +358,7 @@ impl SignupService {
         })
     }
 
-    fn authorize(&self, caller: Option<&Principal>) -> AuthResult<()> {
-        if self.config.token_only() {
-            return Ok(());
-        }
+    fn authorize(caller: Option<&Principal>) -> AuthResult<()> {
         match caller {
             None => Err(AuthError::Unauthorized),
             Some(caller) if caller.role == Role::Administrator && !caller.pending => Ok(()),

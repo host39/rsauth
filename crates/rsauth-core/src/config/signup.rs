@@ -11,7 +11,6 @@ use crate::values::Email;
 pub(crate) const LINK_URL: &str = "AUTH_SIGNUP_LINK_URL";
 pub(crate) const NOTIFY: &str = "AUTH_SIGNUP_NOTIFY";
 pub(crate) const TTL_DAYS: &str = "AUTH_SIGNUP_TTL_DAYS";
-pub(crate) const TOKEN_ONLY: &str = "AUTH_SIGNUP_TOKEN_ONLY";
 pub(crate) const PER_HOUR: &str = "AUTH_SIGNUP_PER_HOUR";
 pub(crate) const IP_PER_HOUR: &str = "AUTH_SIGNUP_IP_PER_HOUR";
 
@@ -30,7 +29,6 @@ pub struct SignupConfig {
     notify: Vec<Email>,
     product: Option<String>,
     ttl: TimeDelta,
-    token_only: bool,
     per_hour: u32,
     ip_per_hour: u32,
 }
@@ -47,7 +45,6 @@ impl SignupConfig {
                 notify: Vec::new(),
                 product: None,
                 ttl: TimeDelta::days(DEFAULT_TTL_DAYS.into()),
-                token_only: false,
                 per_hour: DEFAULT_PER_HOUR,
                 ip_per_hour: DEFAULT_IP_PER_HOUR,
             },
@@ -80,13 +77,6 @@ impl SignupConfig {
         self.ttl
     }
 
-    /// Whether the link alone decides (`AUTH_SIGNUP_TOKEN_ONLY`). Default `false`: the decision
-    /// also needs a signed-in administrator, so access to the administrator's mailbox alone does
-    /// not let anyone in.
-    pub fn token_only(&self) -> bool {
-        self.token_only
-    }
-
     /// How many approval mails go out per hour in all (`AUTH_SIGNUP_PER_HOUR`). Default 20.
     pub fn per_hour(&self) -> u32 {
         self.per_hour
@@ -104,13 +94,11 @@ impl SignupConfig {
         let notify = reader.list::<Email>(NOTIFY);
         let product = reader.text(PRODUCT);
         let ttl = reader.number(TTL_DAYS, DEFAULT_TTL_DAYS, MAX_TTL_DAYS);
-        let token_only = reader.flag(TOKEN_ONLY, false);
         let per_hour = reader.number(PER_HOUR, DEFAULT_PER_HOUR, u32::MAX);
         let ip_per_hour = reader.number(IP_PER_HOUR, DEFAULT_IP_PER_HOUR, u32::MAX);
         let mut builder = Self::builder(link_url)
             .notify(notify)
             .ttl(TimeDelta::days(ttl.into()))
-            .token_only(token_only)
             .per_hour(per_hour)
             .ip_per_hour(ip_per_hour);
         if let Some(product) = product {
@@ -154,13 +142,6 @@ impl SignupBuilder {
     #[must_use]
     pub fn ttl(mut self, ttl: TimeDelta) -> Self {
         self.config.ttl = ttl;
-        self
-    }
-
-    /// Lets the link alone decide, without a signed-in administrator.
-    #[must_use]
-    pub fn token_only(mut self, token_only: bool) -> Self {
-        self.config.token_only = token_only;
         self
     }
 
@@ -225,7 +206,6 @@ mod tests {
             "https://app.example/admin/signup#token=abc"
         );
         assert_eq!(config.ttl(), TimeDelta::days(7));
-        assert!(!config.token_only());
         assert!(config.notify().is_empty());
     }
 

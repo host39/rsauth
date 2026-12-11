@@ -209,14 +209,13 @@ async fn approving_lets_the_account_in_and_tells_the_person() {
 
 #[tokio::test]
 async fn rejecting_deletes_the_account_and_tells_the_person() {
-    let harness = harness(settings().token_only(true)).await;
-    harness.root().await;
+    let harness = harness(settings()).await;
+    let root = harness.root().await;
     let (principal, _, reject) = requested(&harness, "jane").await;
     let signup = service(&harness);
-    // Token-only: no signed-in administrator needed.
-    let review = signup.review(&reject, None).await.expect("reviews");
+    let review = signup.review(&reject, Some(&root)).await.expect("reviews");
     assert_eq!(review.verdict, Verdict::Reject);
-    let decided = signup.decide(&reject, None).await.expect("decides");
+    let decided = signup.decide(&reject, Some(&root)).await.expect("decides");
     decided.notice.send().await;
     let mail = harness.fakes.mailer.last("jane@example.com").expect("told");
     assert_eq!(mail.purpose(), Purpose::Rejected);

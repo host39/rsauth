@@ -75,8 +75,7 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 ///   `POST /auth/password/reset` (public, rate limited).
 /// - Self-signup, while `AUTH_SIGNUP_LINK_URL` is set: `POST /auth/signup` (signed in, pending
 ///   accounts too), and `POST /auth/signup/review` and `POST /auth/signup/decide` (public with an
-///   approval link's token, rate limited; a signed-in administrator too unless
-///   `AUTH_SIGNUP_TOKEN_ONLY` is set).
+///   approval link's token, rate limited; a signed-in administrator too).
 /// - The vault, while `AUTH_VAULT` is on (signed in): `GET`, `POST`, and `PATCH /auth/vault`,
 ///   `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and
 ///   `POST /auth/vault/slots/{id}/used`.
