@@ -1,0 +1,32 @@
+[package]
+name = "rsauth-https"
+description = "RsAuth HTTPS fetch shared by the identity provider adapters: hyper and rustls on aws-lc-rs with hybrid post-quantum key exchange."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# hyper (which axum already brings) with rustls on aws-lc-rs, hybrid post-quantum key exchange
+# (X25519MLKEM768) first. The client gets an explicit provider, so hyper-rustls needs no provider
+# feature.
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-rustls = { workspace = true, features = ["http1", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = { workspace = true }
+tracing = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+# A local TLS server for the post-quantum key exchange test.
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+# `net` and `io-util` serve the local TLS server.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio-rustls = { workspace = true }
+
+[lints]
+workspace = true

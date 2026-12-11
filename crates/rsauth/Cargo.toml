@@ -72,7 +72,6 @@ tracing = { workspace = true }
 utoipa-axum = { workspace = true, optional = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
 http-body-util = { workspace = true }

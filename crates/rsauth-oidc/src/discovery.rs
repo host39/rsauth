@@ -3,8 +3,8 @@
 //! origin (or at the key set URL the operator pinned), so a document that names another host
 //! cannot make RsAuth fetch keys from it.
 
-use hyper::Uri;
 use rsauth_core::BoxError;
+use rsauth_https::Uri;
 use serde::Deserialize;
 
 use crate::fetch::is_loopback;
