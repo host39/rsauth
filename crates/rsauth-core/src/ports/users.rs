@@ -35,12 +35,7 @@ pub trait UserRepository: Send + Sync {
 
     /// The active administrators ([`User::is_active_administrator`]): approved, enabled
     /// accounts with the `administrator` role. While there is none, first-run setup is open.
-    ///
-    /// The default counts any account as one, the rule before accounts could be pending.
-    /// Implement it when identity provider sign-in can create pending accounts.
-    async fn administrators(&self) -> AuthResult<u64> {
-        Ok(self.count().await?.min(1))
-    }
+    async fn administrators(&self) -> AuthResult<u64>;
 
     /// Starts a password check for `subject` at `at`: applies [`Lockout::reserve`] in one
     /// atomic step (concurrent attempts queue on it, so they cannot all pass the threshold

@@ -1698,7 +1698,6 @@ dependencies = [
 name = "rsauth"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum",
  "chrono",
  "http-body-util",
@@ -1773,7 +1772,6 @@ dependencies = [
 name = "rsauth-crypto"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.23.1",
  "chacha20poly1305",
  "chrono",
@@ -1785,28 +1783,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsauth-https"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
 name = "rsauth-microsoft"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "rcgen",
  "ring",
  "rsauth-core",
- "rustls",
- "rustls-native-certs",
+ "rsauth-https",
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "tracing",
  "uuid",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1818,19 +1825,14 @@ dependencies = [
  "chrono",
  "http-body-util",
  "hyper",
- "hyper-rustls",
  "hyper-util",
- "rcgen",
  "ring",
  "rsauth-core",
- "rustls",
- "rustls-native-certs",
+ "rsauth-https",
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]

@@ -10,8 +10,8 @@
 // Request schemas repeat the server's input rules and messages for form validation; the server
 // stays the authority and answers `400 VALIDATION_ERROR` with the failing `field`. Response
 // schemas accept what a newer server may add within the same major version: unknown fields are
-// dropped, an unknown role reads as `user`, and an unknown sign-in method is skipped. They also
-// read an older server: fields it did not send yet take the value that server implied.
+// dropped, an unknown role reads as `user`, and an unknown sign-in method is skipped. A field the
+// server must send is required: there is no backward compatibility before 1.0.
 
 import { z } from "zod";
 import type { ChangeVaultRequest } from "#generated/ChangeVaultRequest";
@@ -435,8 +435,8 @@ export const userResponseSchema = z.object({
   displayName: z.string(),
   role: responseRole,
   disabled: z.boolean(),
-  /** Waits for approval; an older server has no pending accounts. */
-  pending: z.boolean().default(false),
+  /** Waits for approval. */
+  pending: z.boolean(),
   lockedUntil: timestamp.optional(),
   /** The verified email address, which email sign-in accepts. */
   email: z.string().optional(),
@@ -462,10 +462,9 @@ export const setupStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
   /** Who may sign up with a password: nobody, anyone pending approval, or anyone. */
   registration: signupsSchema,
-  /** Unknown methods (from a newer server) are skipped; an older server only had passwords. */
+  /** Unknown methods (from a newer server) are skipped. */
   methods: z
     .array(z.string())
-    .default(["password"])
     .transform((values): SignInMethod[] =>
       values.flatMap((value) => signInMethodSchema.safeParse(value).data ?? [])
     ),

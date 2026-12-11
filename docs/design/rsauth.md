@@ -61,8 +61,9 @@ rsauth/
   crates/
     rsauth-core/              domain: entities, value objects, ports, services, AuthError, request helpers
     rsauth-crypto/            token issuer, HMAC keyed hasher, digest, MFA cipher (implements core ports)
-    rsauth-microsoft/         opt-in: Microsoft access token verifier + HTTPS fetch of the tenant's keys
-    rsauth-oidc/              opt-in: OpenID Connect ID token verifier + HTTPS fetch of discovery and keys
+    rsauth-https/             internal: the HTTPS fetch of the two provider adapters (hyper, rustls on aws-lc-rs, hybrid post-quantum key exchange, proxy support)
+    rsauth-microsoft/         opt-in: Microsoft access token verifier + its key source on `rsauth-https`
+    rsauth-oidc/              opt-in: OpenID Connect ID token verifier + its document source on `rsauth-https`
     rsauth-smtp/              opt-in: SMTP `Mailer` on lettre (rustls on aws-lc-rs, `AUTH_SMTP_*` settings, development log mode)
     rsauth-opaque/            opt-in: OPAQUE server on opaque-ke (ristretto255, 3DH, SHA-512) + a Rust client of the same suite (pure, no IO)
     rsauth-webauthn/          opt-in: WebAuthn verifier of security keys and passkeys on ring (CBOR, COSE, attestation `none` and `packed`; pure, no IO)
@@ -91,7 +92,9 @@ Dependency rules (checked by `scripts/boundaries.mjs`, like the template):
 | `rsauth-vault` | every other rsauth crate, `aws-lc-rs`, `axum`, `http`, `hyper`, `reqwest`, `ring`, `rustls`, `sqlx`, `tokio`, `utoipa` (the pure client of the vault; it builds for `wasm32-unknown-unknown`) |
 | `rsauth-contracts` | `sqlx`, `axum`, `rsauth-postgres` |
 | `rsauth-axum` | `sqlx`, `rsauth-postgres`, `rsauth-microsoft`, `rsauth-oidc`, `rsauth-opaque`, `rsauth-smtp` (it talks to core services only) |
-| every library crate but `rsauth-microsoft` and `rsauth-oidc` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
+| `rsauth-https` | any other rsauth crate, `axum`, `sqlx`, `utoipa` |
+| every library crate but `rsauth-https` | HTTP clients (`hyper-util`, `hyper-rustls`, `reqwest`, `rustls-native-certs`) |
+| every library crate but `rsauth-microsoft`, `rsauth-oidc`, and the facade | `rsauth-https` |
 
 Versions match the RustInit template so applications get one copy of each crate: `axum` 0.8.9, `sqlx` 0.9.1 (Postgres, rustls with ring), `utoipa` 6.0.0, `utoipa-axum` 0.3.0, `ts-rs` 12.0.1, `tokio` 1.48, `argon2` 0.6, `sha2`, `getrandom`, `chrono`, `uuid`. Keep `reqwest`-free: the only outbound HTTP calls are `rsauth-microsoft`'s fetch of the tenant's signing keys and `rsauth-oidc`'s fetch of the provider's discovery document and keys, with hyper, hyper-util, hyper-rustls, and rustls on its aws-lc-rs provider with hybrid post-quantum key exchange ([ADR-010](../adr/010-post-quantum-tls.md)). Token signatures stay on ring. The one other outbound connection is the SMTP client of `rsauth-smtp` (lettre, rustls on aws-lc-rs with the same key exchange, [ADR-013](../adr/013-smtp-mailer.md)), only under the opt-in `smtp` feature; `make boundaries` keeps lettre out of every other crate and `scripts/check-defaults.sh` out of the facade's default features.
 

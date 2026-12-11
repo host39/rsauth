@@ -55,7 +55,6 @@ pub struct UserResponse {
     /// A first sign-in with an identity provider created the account, and it waits for
     /// approval: only `GET /auth/me` (and routes the application opens to pending accounts)
     /// answer it.
-    #[serde(default)]
     pub pending: bool,
     /// End of the most recent lockout after repeated wrong passwords. The account is locked
     /// while this lies in the future.

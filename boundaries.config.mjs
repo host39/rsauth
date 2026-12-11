@@ -13,6 +13,7 @@ const LIBRARY_CRATES = [
   "rsauth-contracts",
   "rsauth-core",
   "rsauth-crypto",
+  "rsauth-https",
   "rsauth-microsoft",
   "rsauth-oidc",
   "rsauth-opaque",
@@ -22,10 +23,13 @@ const LIBRARY_CRATES = [
   "rsauth-webauthn",
 ];
 
-/** The adapters that fetch an identity provider's signing keys, the only outbound requests. */
-const KEY_FETCHERS = ["rsauth-microsoft", "rsauth-oidc"];
+/** The HTTPS fetch of the identity provider adapters, the only outbound requests. */
+const KEY_FETCHERS = ["rsauth-https"];
 
-/** HTTP client crates. Only the key fetchers make outbound requests (provider signing keys). */
+/** The adapters that use the HTTPS fetch (provider discovery documents and signing keys). */
+const FETCH_USERS = ["rsauth-microsoft", "rsauth-oidc"];
+
+/** HTTP client crates. Only the HTTPS fetch makes outbound requests (provider signing keys). */
 const HTTP_CLIENTS = ["hyper-rustls", "hyper-util", "reqwest", "rustls-native-certs"];
 
 /** @type {{ forbidden: { name: string, severity: "error" | "warn", comment: string, from: string, to: string[] }[] }} */
@@ -304,13 +308,30 @@ export default {
         "rsauth-webauthn",
       ],
     },
+    {
+      name: "https-is-standalone",
+      severity: "error",
+      comment:
+        "rsauth-https is the HTTPS fetch alone: no rsauth crate, database, HTTP framework, or OpenAPI crate",
+      from: "rsauth-https",
+      to: [...LIBRARY_CRATES.filter((crate) => crate !== "rsauth-https"), "axum", "sqlx", "utoipa"],
+    },
     ...LIBRARY_CRATES.filter((from) => !KEY_FETCHERS.includes(from)).map((from) => ({
       name: "no-outbound-http",
       severity: "error",
       comment:
-        "only rsauth-microsoft and rsauth-oidc make outbound HTTP calls (provider signing keys); everything else stays client-free",
+        "only rsauth-https makes outbound HTTP calls (provider signing keys, for rsauth-microsoft and rsauth-oidc); everything else stays client-free",
       from,
       to: HTTP_CLIENTS,
+    })),
+    ...LIBRARY_CRATES.filter(
+      (from) => from !== "rsauth" && !KEY_FETCHERS.includes(from) && !FETCH_USERS.includes(from)
+    ).map((from) => ({
+      name: "fetch-only-for-providers",
+      severity: "error",
+      comment: "only the identity provider adapters (and the facade through them) use rsauth-https",
+      from,
+      to: KEY_FETCHERS,
     })),
     ...KEY_FETCHERS.map((from) => ({
       name: "fetch-reqwest-free",
