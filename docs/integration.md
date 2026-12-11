@@ -139,6 +139,11 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_IP_FAILURE_LIMIT` | `30` | Failed logins per client IP per 15 minutes |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 | `AUTH_VAULT` | `false` | Turns on the end-to-end encryption key vault: `auth.vault()`, the `/auth/vault` routes, and storage access ([Encrypting Application Data](#14-encrypting-application-data)) |
+| `AUTH_SIGNUP_LINK_URL` | none | Turns on self-signup notifications: your decision page for the mailed Approve and Reject links ([Self-Signup With Approval](#self-signup-with-approval)) |
+| `AUTH_SIGNUP_NOTIFY` | administrators | Addresses that get the approval mail instead of the active administrators with a verified address |
+| `AUTH_SIGNUP_TTL_DAYS` | `7` | How long the approval links work |
+| `AUTH_SIGNUP_TOKEN_ONLY` | `false` | Let the link alone decide, without a signed-in administrator |
+| `AUTH_SIGNUP_PER_HOUR` / `AUTH_SIGNUP_IP_PER_HOUR` | `20` / `3` | Approval mails per hour in all; requests per client IP per hour |
 | `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in must be for sensitive changes (an email address change or creating a vault, `REAUTH_REQUIRED` otherwise), 1 to 1440 |
 
 - The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`, and the `AUTH_OIDC_*` variables of [OpenID Connect sign-in](#12-openid-connect-sign-in) only while `oidc` is.
@@ -653,7 +658,19 @@ The first request of someone without an account creates one (role `user`), linke
   }
   ```
 
-- Or an administrator approves in the admin screens: `GET /admin/users` lists accounts with `pending`, and `POST /admin/users/{id}/approve` (`authRoutes.approveUser(id)`) approves one.
+- Or an administrator approves in the admin screens: `GET /admin/users` lists accounts with `pending`, and `POST /admin/users/{id}/approve` (`authRoutes.approveUser(id)`) approves one; `POST /admin/users/{id}/reject` (`authRoutes.rejectUser(id)`) deletes one.
+
+#### Self-Signup With Approval
+
+With `AUTH_SIGNUP_LINK_URL` set and a mailer ([ADR-014](./adr/014-self-signup.md)), pending accounts of every method (password registration with `AUTH_REGISTRATION=pending`, OpenID Connect, Microsoft, and email sign-in that create pending accounts) can ask the administrators themselves:
+
+1. After a pending sign-up, show a "waiting for approval" form. `POST authRoutes.signup` with the pending session and `{ email?, note? }` answers `202` and mails the administrators (or `AUTH_SIGNUP_NOTIFY`) the request with Approve and Reject links. Nothing is mailed until the account asks.
+2. Host the decision page at `AUTH_SIGNUP_LINK_URL`. Read the token from `location.hash`, remove it from the address bar, and `POST authRoutes.signupReview` with `{ token }` to show the request and what the link does. Only when the administrator presses the button, `POST authRoutes.signupDecide` with `{ token }`. Send the administrator's session with both unless `AUTH_SIGNUP_TOKEN_ONLY` is set; the link works once and expires after `AUTH_SIGNUP_TTL_DAYS`.
+3. The person is told the decision by mail. Approved accounts sign in as usual; rejected ones are deleted.
+
+Without axum, call `auth.signup()` (`request`, `review`, `decide`, `approve`, `reject`) and run the returned `Notice::send` after answering.
+
+With Authelia as the only identity provider, new people cannot create the Authelia user they need, since Authelia has no self-registration. Turn on `email` with `AUTH_EMAIL_NEW_ACCOUNTS=pending` next to `oidc`: new people sign up with a magic link and ask for approval, existing Authelia users keep signing in through Authelia.
 - With `AUTH_MICROSOFT_NEW_ACCOUNTS=active`, new accounts can use the application at once; restrict who may sign in in Entra ID instead.
 
 Disabling an account (`PATCH /admin/users/{id}` with `disabled: true`) refuses its next request with `403`, even while its Microsoft token is still valid. Deleting it does not keep the person out: their next token creates a new account (pending by default), so disable instead, or remove them in Entra ID.

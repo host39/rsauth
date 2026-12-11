@@ -43,6 +43,10 @@ import {
   setupStatusBodySchema,
   setupStatusResponseSchema,
   signInBodySchema,
+  signupDecisionBodySchema,
+  signupReviewBodySchema,
+  signupSubmitRequestSchema,
+  signupTokenRequestSchema,
   SIGNUPS,
   totpConfirmRequestSchema,
   totpSetupBodySchema,
@@ -790,4 +794,38 @@ test("a classic sign-in under both protocols may hint the move", () => {
     data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user },
   });
   assert.equal(older.data.passwordUpgrade, undefined);
+});
+
+test("self-signup requests and answers parse", () => {
+  assert.equal(authRoutes.signup, "/auth/signup");
+  assert.equal(authRoutes.rejectUser("a b"), "/admin/users/a%20b/reject");
+  const body = signupSubmitRequestSchema.parse({ note: "  From accounting  " });
+  assert.equal(body.note, "From accounting");
+  assert.equal(signupSubmitRequestSchema.safeParse({ note: "x".repeat(1001) }).success, false);
+  assert.equal(signupSubmitRequestSchema.safeParse({ email: "nope" }).success, false);
+  assert.equal(signupTokenRequestSchema.safeParse({ token: "" }).success, false);
+  const user = {
+    id: "0193a8a4-6f1e-7b7a-9c55-2d1f4e6b8a90",
+    username: "jane",
+    displayName: "Jane",
+    role: "user",
+    disabled: false,
+    pending: true,
+    createdAt: "2026-12-06T18:15:34Z",
+    updatedAt: "2026-12-06T18:15:34Z",
+  };
+  const review = signupReviewBodySchema.parse({
+    data: {
+      user,
+      verdict: "approve",
+      method: "password",
+      email: "jane@example.com",
+      emailVerified: false,
+      requestedAt: "2026-12-06T18:15:34Z",
+      expiresAt: "2026-12-13T18:15:34Z",
+    },
+  });
+  assert.equal(review.data.verdict, "approve");
+  const decided = signupDecisionBodySchema.parse({ data: { user, verdict: "reject" } });
+  assert.equal(decided.data.verdict, "reject");
 });

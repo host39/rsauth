@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
     MicrosoftService, OidcService, OpaqueService, PasswordService, Ports, RateLimiter,
-    RecoveryService, SessionService, VaultService,
+    RecoveryService, SessionService, SignupService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -140,6 +140,11 @@ impl RsAuth {
     /// `AUTH_PASSWORD_RECOVERY_URL` is set.
     pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
         self.auth.recovery()
+    }
+
+    /// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set.
+    pub fn signup(&self) -> Option<&Arc<SignupService>> {
+        self.auth.signup()
     }
 
     /// The end-to-end encryption vault (ADR-007), while `AUTH_VAULT` is on.

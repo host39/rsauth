@@ -129,6 +129,11 @@ pub use rsauth_core::{
     Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
     RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential, check_prf,
 };
+/// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set.
+pub use rsauth_core::{
+    Decided, MAX_NOTE_CHARS, Notice, Review, SignupBuilder, SignupConfig, SignupInput,
+    SignupRequest, SignupService, Verdict,
+};
 
 /// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
 /// vault value: `encode`, and a strict `decode` that accepts only the canonical form.
@@ -221,8 +226,8 @@ pub mod ports {
         Admission, Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
         IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
         PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, ReplayRepository,
-        Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
-        UserRepository,
+        Reservation, SessionRepository, SignupRepository, Subject, SystemClock, TokenHash,
+        TokenIssuer, UserPatch, UserRepository,
     };
     pub use rsauth_core::{
         CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,
