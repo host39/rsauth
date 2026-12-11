@@ -70,6 +70,7 @@ fn recovery(id: &str, byte: u8) -> SlotInput {
 fn security_key(id: &str, byte: u8) -> SlotInput {
     SlotInput::new(id, "security_key", "rsauth/v1", "Blue key", wrap(byte))
         .security_key(encode(&[byte; 32]), encode(&[byte; 64]))
+        .rp_id("example.com")
 }
 
 fn password(id: &str, byte: u8) -> SlotInput {
@@ -271,6 +272,13 @@ async fn slot_sets_are_checked_on_create() {
             "slots[0].rpId",
         ),
         (
+            vec![
+                SlotInput::new(KEY_SLOT, "security_key", "rsauth/v1", "Key", wrap(1))
+                    .security_key(encode(&[1; 32]), encode(&[1; 64])),
+            ],
+            "slots[0].rpId",
+        ),
+        (
             vec![security_key(KEY_SLOT, 1).rp_id("https://example.com")],
             "slots[0].rpId",
         ),
@@ -342,8 +350,7 @@ async fn slot_sets_are_checked_on_create() {
     );
 }
 
-/// A security key slot keeps the relying party id it was sent with, and one without it (from a
-/// client before ADR-012) is still accepted.
+/// A security key slot keeps the relying party id it was sent with.
 #[tokio::test]
 async fn security_key_slots_store_their_relying_party() {
     let setup = setup().await;
@@ -369,7 +376,7 @@ async fn security_key_slots_store_their_relying_party() {
         .iter()
         .map(|slot| slot.rp_id.as_ref().map(RpId::as_str))
         .collect();
-    assert_eq!(rp_ids, [Some("vault.example.com"), None]);
+    assert_eq!(rp_ids, [Some("vault.example.com"), Some("example.com")]);
 }
 
 #[tokio::test]
@@ -860,7 +867,11 @@ async fn password_slots_are_bound_to_the_current_password() {
         .harness
         .fakes
         .store
-        .identifier(setup.caller.user_id)
+        .identifier(
+            setup.caller.user_id,
+            setup.harness.opaque.suite(),
+            setup.harness.opaque.server_key(),
+        )
         .await
         .expect("read")
         .expect("a record");
@@ -917,6 +928,41 @@ async fn a_password_change_makes_the_slot_stale_until_it_is_rewrapped() {
     assert!(!password_slot(&vault).stale);
     let stored = setup.vault.get(&setup.caller).await.expect("stored");
     assert!(!password_slot(&stored).stale);
+}
+
+/// A record of another `AUTH_OPAQUE_SETUP` (or suite) is one no sign-in accepts: the slot reads
+/// stale and no new password slot binds to it.
+#[tokio::test]
+async fn a_record_of_another_setup_counts_as_missing() {
+    let setup = with_password().await;
+    let store = setup.harness.fakes.store.clone();
+    let (_, record) = crate::ports::OpaqueRepository::find(store.as_ref(), &setup.caller.username)
+        .await
+        .expect("read")
+        .expect("an account");
+    let record = record.expect("a record");
+    let moved = crate::entities::NewRecord {
+        suite: record.suite.clone(),
+        server_key: "another setup".to_owned(),
+        identifier: record.identifier.clone(),
+        record: record.record.clone(),
+        at: record.changed_at,
+    };
+    crate::ports::OpaqueRepository::save(store.as_ref(), setup.caller.user_id, moved)
+        .await
+        .expect("saved");
+    let vault = setup.vault.get(&setup.caller).await.expect("stored");
+    assert!(
+        password_slot(&vault).stale,
+        "the same identifier, another setup"
+    );
+    let replace = VaultChange::new(1, proof(1), seal(2)).replace(password(PASSWORD_SLOT, 6));
+    let error = setup
+        .vault
+        .change(&setup.caller, replace)
+        .await
+        .expect_err("no usable record");
+    assert_eq!(field(&error), "replace[0].kind");
 }
 
 #[tokio::test]

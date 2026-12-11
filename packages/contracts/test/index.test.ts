@@ -392,6 +392,10 @@ test("vault requests refuse plaintext secrets and responses parse", () => {
     rpId: "vault.example.com",
   };
   assert.equal(vaultSlotRequestSchema.safeParse(key).success, true);
+  const { rpId: _, ...unbound } = key;
+  const refused = vaultSlotRequestSchema.safeParse(unbound);
+  assert.equal(refused.success, false, "rpId is required on security key slots");
+  assert.deepEqual(refused.error?.issues[0]?.path, ["rpId"]);
   for (const rpId of ["localhost", "example.com"]) {
     assert.equal(vaultSlotRequestSchema.safeParse({ ...key, rpId }).success, true, rpId);
   }

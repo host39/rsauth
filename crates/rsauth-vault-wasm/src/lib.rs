@@ -10,7 +10,7 @@
 use js_sys::Error;
 use rsauth_vault::prf::{self, Attachment, Credential, Setup, Target};
 use rsauth_vault::{
-    Header, Keys, RecoveryKey, Secret, Slot, VaultError, new_id, new_prf_salt, password, unlock,
+    Header, Keys, RecoveryKey, Secret, Slot, VaultError, new_id, new_prf_salt, unlock,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -152,15 +152,6 @@ pub fn password_slot(
         .password(&mut system, id, label, &export_key)
         .map_err(thrown)?;
     write(&slot)
-}
-
-/// The key-encryption key of a password slot: HKDF-SHA256 of the 64-byte `export_key` with the
-/// slot's `salt` (ADR-016). A secret; `passwordSlot` and `open` derive it themselves.
-#[wasm_bindgen(js_name = passwordKek)]
-pub fn password_kek(export_key: &[u8], salt: &[u8]) -> Result<Vec<u8>, JsValue> {
-    let export_key = Zeroizing::new(export_key.to_vec());
-    let kek = password::kek(&export_key, salt).map_err(thrown)?;
-    Ok(kek.to_vec())
 }
 
 /// Who a vault-only credential is for, as the wrapper passes it.

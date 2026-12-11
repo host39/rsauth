@@ -116,6 +116,10 @@ async fn signs_up_under_the_registration_rules(pool: PgPool) {
     assert_eq!(count, 1, "nothing stored for the refused registrations");
 }
 
+/// The suite and server key of [`record`].
+const SUITE: &str = "opaque-v1";
+const KEY: &str = "c2VydmVyLWtleQ";
+
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
@@ -127,10 +131,19 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
         .expect("reads")
         .expect("exists");
     assert!(none.is_none());
-    assert_eq!(records.identifier(alice.id).await.expect("reads"), None);
+    assert_eq!(
+        records
+            .identifier(alice.id, SUITE, KEY)
+            .await
+            .expect("reads"),
+        None
+    );
     records.save(alice.id, record(1, 5)).await.expect("saved");
     assert_eq!(
-        records.identifier(alice.id).await.expect("reads"),
+        records
+            .identifier(alice.id, SUITE, KEY)
+            .await
+            .expect("reads"),
         Some(vec![1; 43])
     );
     records
@@ -138,10 +151,23 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
         .await
         .expect("replaced");
     assert_eq!(
-        records.identifier(alice.id).await.expect("reads"),
+        records
+            .identifier(alice.id, SUITE, KEY)
+            .await
+            .expect("reads"),
         Some(vec![2; 43]),
         "a new registration has another one"
     );
+    for (suite, key) in [(SUITE, "YW5vdGhlci1rZXk"), ("opaque-v2", KEY)] {
+        assert_eq!(
+            records
+                .identifier(alice.id, suite, key)
+                .await
+                .expect("reads"),
+            None,
+            "a record of another setup or suite counts as missing"
+        );
+    }
     let (_, stored) = OpaqueRepository::find(&records, &name)
         .await
         .expect("reads")

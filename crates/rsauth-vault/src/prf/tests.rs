@@ -222,8 +222,8 @@ fn request_options_map_each_credential_to_its_salt() {
     );
 }
 
-/// A slot as a client before ADR-012 made it: no relying party id.
-fn legacy(keys: &Keys, id: &str) -> Slot {
+/// A security key slot without its relying party id, which no client makes and no server takes.
+fn unbound(keys: &Keys, id: &str) -> Slot {
     let target = Target::new(&[1; 48], &[11; 32]).expect("target");
     let mut slot = keys
         .security_key(&mut stream(1), id, "Old key", &target, &[0; 32], RP)
@@ -258,18 +258,20 @@ fn new_slots_need_a_relying_party() {
 }
 
 #[test]
-fn slots_without_a_relying_party_serve_every_one() {
+fn slots_serve_only_their_relying_party() {
     let keys = keys();
-    let legacy = legacy(&keys, BLUE_ID);
-    assert!(legacy.serves(RP) && legacy.serves("example.org"));
-    let bound = legacy.clone().bind(RP).expect("bound");
+    let target = Target::new(&[1; 48], &[11; 32]).expect("target");
+    let bound = keys
+        .security_key(&mut stream(1), BLUE_ID, "Key", &target, &[0; 32], RP)
+        .expect("slot");
     assert!(bound.serves(RP) && !bound.serves("example.org"));
+    let unbound = unbound(&keys, BLUE_ID);
+    assert!(!unbound.serves(RP) && !unbound.serves("example.org"));
+    assert!(keys.create(vec![unbound], 1).is_err(), "rpId is required");
     let recovery = keys
         .recovery(&mut stream(1), RECOVERY_ID, "", &RecoveryKey::new([5; 32]))
         .expect("slot");
     assert!(!recovery.serves(RP));
-    assert!(recovery.bind(RP).is_err(), "only security key slots");
-    assert!(legacy.bind("localhost").is_ok());
 }
 
 #[test]
@@ -457,16 +459,28 @@ fn the_seal_covers_the_relying_party() {
     let mut dropped = vault.header.clone();
     dropped.slots[position].rp_id = None;
     assert_eq!(vault.keys.check(&dropped), Err(VaultError::Seal));
-    // Adding one to a slot sealed without it breaks the seal too.
+    // A relying party id moved into the password salt field is refused, though the bytes are the
+    // same: the parts are framed under their own labels, and the kind refuses a salt.
+    let mut moved = vault.header.clone();
+    let slot = &mut moved.slots[position];
+    slot.salt = Some(encode(RP.as_bytes()));
+    slot.rp_id = None;
+    assert_ne!(
+        slot.sealed_fields().expect("frames"),
+        vault.header.slots[position]
+            .sealed_fields()
+            .expect("frames"),
+        "another frame"
+    );
+    assert_eq!(vault.keys.check(&moved), Err(VaultError::Seal));
+    let output = output(&[1; 48], &[11; 32]);
+    assert_eq!(
+        crate::unlock(&moved, BLUE_ID, &Secret::SecurityKey(&output), Some(1), &[]).map(|_| ()),
+        Err(VaultError::Seal)
+    );
+    assert!(!moved.slots[position].serves(RP));
+    assert!(!moved.slots[position].serves("example.org"));
     let keys = keys();
-    let header = keys
-        .create(vec![legacy(&keys, BLUE_ID)], 1)
-        .expect("created")
-        .header();
-    keys.check(&header).expect("sealed without one");
-    let mut added = header.clone();
-    added.slots[0].rp_id = Some(RP.to_owned());
-    assert_eq!(keys.check(&added), Err(VaultError::Seal));
     // The JSON field is rpId, and the server rules hold on every set.
     let json = serde_json::to_value(&vault.header).expect("json");
     assert!(

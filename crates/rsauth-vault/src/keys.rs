@@ -256,9 +256,9 @@ impl Keys {
 
     /// A security key slot for the credential and salt of `target`: `output` is the credential's
     /// PRF output on that salt (32 bytes), and `rp_id` the relying party id the credential is
-    /// bound to (ADR-012), sealed with the slot. Every new slot is bound; slots without one exist
-    /// only from clients before ADR-012 and stay readable. [`crate::prf`] builds the WebAuthn
-    /// options and reads `output` from the browser's credential.
+    /// bound to (ADR-012), sealed with the slot; [`Keys::check`] refuses a security key slot
+    /// without one. [`crate::prf`] builds the WebAuthn options and reads `output` from the
+    /// browser's credential.
     pub fn security_key(
         &self,
         source: &mut dyn Random,
@@ -352,12 +352,17 @@ impl Keys {
         Ok(encode(&mac.finalize().into_bytes()))
     }
 
-    /// Checks a header read from the server: same key id, the verifier of this key, and a seal
-    /// made with this key over exactly these slots at this epoch. Anything else is
-    /// [`VaultError::Seal`]. Clients should also refuse an epoch lower than one they saw.
+    /// Checks a header read from the server: same key id, the verifier of this key, every slot
+    /// with exactly the optional fields of its kind (a relying party id only and always on a
+    /// security key slot, a salt only and always on a password slot), and a seal made with this
+    /// key over exactly these slots at this epoch. Anything else is [`VaultError::Seal`]. Clients
+    /// should also refuse an epoch lower than one they saw.
     pub fn check(&self, header: &Header) -> Result<(), VaultError> {
         let kid = Kid::parse(&header.kid).map_err(|_| VaultError::Seal)?;
         if kid != self.kid || header.verifier != self.verifier() {
+            return Err(VaultError::Seal);
+        }
+        if header.slots.iter().any(|slot| slot.check().is_err()) {
             return Err(VaultError::Seal);
         }
         let expected = self.seal(header.epoch, &header.verifier, &header.slots)?;
@@ -535,29 +540,12 @@ fn next(epoch: i64) -> Result<i64, VaultError> {
         .ok_or_else(|| VaultError::invalid("epoch overflow"))
 }
 
-/// A slot as the server accepts it: a canonical id, a trimmed label, a relying party id only on a
-/// security key slot, and a salt on a password slot and nowhere else.
+/// A slot as the server accepts it: a canonical id, a trimmed label, and exactly the optional
+/// fields of its kind ([`Slot::check`]).
 fn prepare(mut slot: Slot) -> Result<Slot, VaultError> {
     check_id(&slot.id)?;
     slot.label = label(&slot.label)?;
-    match (slot.kind, &slot.salt) {
-        (SlotKind::Password, Some(_)) => {
-            slot.salt_bytes()?;
-        }
-        (SlotKind::Password, None) => {
-            return Err(VaultError::invalid("a password slot needs salt"));
-        }
-        (_, Some(_)) => return Err(VaultError::invalid("only password slots have a salt")),
-        (_, None) => {}
-    }
-    if let Some(rp_id) = &slot.rp_id {
-        if slot.kind != SlotKind::SecurityKey {
-            return Err(VaultError::invalid(
-                "only security key slots have a relying party id",
-            ));
-        }
-        check_rp_id(rp_id)?;
-    }
+    slot.check()?;
     Ok(slot)
 }
 

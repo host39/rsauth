@@ -105,7 +105,7 @@ const assertion = await navigator.credentials.get({
 const { keys: unlocked, slot: used } = openWithSecurityKey(header, assertion, seenEpoch);
 ```
 
-`readCreated`, `readAsserted`, `openWithSecurityKey`, and `splitCredential` take what `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed; `null` throws `NoPrf`) and read the PRF output through `getClientExtensionResults()`; they also take the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator. `securityKeySlot` requires the relying party id: every new slot is bound to it, and slots without one, from clients before ADR-012, stay readable.
+`readCreated`, `readAsserted`, `openWithSecurityKey`, and `splitCredential` take what `navigator.credentials.create` or `get` resolved to (`Credential | null`, no cast needed; `null` throws `NoPrf`) and read the PRF output through `getClientExtensionResults()`; they also take the JSON of `credential.toJSON()`. Security keys need user verification (a PIN or a biometric), because CTAP2 `hmac-secret` gives another output without it. Pass `attachment: "security_key"` to create a non-discoverable credential on a roaming key, or `"platform"` for the device's own authenticator. `securityKeySlot` requires the relying party id: every security key slot is bound to it, and `check` and `open` refuse a header holding one without it (`Seal`).
 
 ### One Touch for Sign-In and Unlock
 
@@ -156,7 +156,7 @@ const { change: rewrap } = change(keys, header, {
 }, seenEpoch);
 ```
 
-A password change, a reset by an administrator, or a recovery by email registers the password again and gives another export key. The server then marks the slot `stale: true` (a hint it does not seal), and `open` throws `StalePassword` (`isVaultError(error, "StalePassword")`): unlock with another slot and replace the password slot. `passwordKek(exportKey, salt)` returns the slot's key-encryption key for applications that check the format.
+A password change, a reset by an administrator, or a recovery by email registers the password again and gives another export key. The server then marks the slot `stale: true` (a hint it does not seal), and `open` throws `StalePassword` (`isVaultError(error, "StalePassword")`): unlock with another slot and replace the password slot.
 
 ## Secrets in JavaScript
 

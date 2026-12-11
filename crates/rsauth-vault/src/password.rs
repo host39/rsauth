@@ -31,8 +31,12 @@ pub fn new_salt(source: &mut dyn Random) -> [u8; SALT_BYTES] {
 }
 
 /// The key-encryption key of a password slot: HKDF-SHA256 of the 64-byte `export_key` with the
-/// slot's `salt` (16 to 64 bytes). Wiped from memory when dropped.
-pub fn kek(export_key: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
+/// slot's `salt` (16 to 64 bytes). Wiped from memory when dropped. Internal to the slot's wrap,
+/// never handed out, so the key serves no other purpose.
+pub(crate) fn kek(
+    export_key: &[u8],
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; KEY_BYTES]>, VaultError> {
     if export_key.len() != EXPORT_KEY_BYTES {
         return Err(VaultError::invalid("an OPAQUE export key has 64 bytes"));
     }

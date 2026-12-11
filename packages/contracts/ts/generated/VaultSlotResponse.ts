@@ -7,7 +7,7 @@ import type { VaultSlotKind } from "./VaultSlotKind";
  */
 export type VaultSlotResponse = { id: string, kind: VaultSlotKind, scheme: string, label: string, wrap: string, kdf?: VaultKdf, prfSalt?: string, credentialId?: string, 
 /**
- * The relying party id of a security key slot's credential, when the client sent one.
+ * The relying party id of a security key slot's credential.
  */
 rpId?: string, 
 /**

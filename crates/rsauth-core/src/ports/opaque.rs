@@ -70,9 +70,16 @@ pub trait OpaqueRepository: Send + Sync {
     async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>>;
 
     /// The credential identifier of the account's record, random per registration (a sign-up,
-    /// a password change, or an enrollment); `None` while the account has no record. The vault
-    /// binds password slots to its digest (ADR-016).
-    async fn identifier(&self, user: UserId) -> AuthResult<Option<Vec<u8>>>;
+    /// a password change, or an enrollment), when the record was made with `suite` and the
+    /// server key `server_key` (base64url) of this server's setup; `None` while the account has
+    /// no record or only one of another suite or setup, which no sign-in accepts. The vault binds
+    /// password slots to its digest (ADR-016).
+    async fn identifier(
+        &self,
+        user: UserId,
+        suite: &str,
+        server_key: &str,
+    ) -> AuthResult<Option<Vec<u8>>>;
 
     /// Self-registration with an OPAQUE record, in one transaction: take a fixed advisory lock
     /// (the one `UserRepository::update` takes), count the active administrators

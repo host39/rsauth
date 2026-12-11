@@ -288,8 +288,7 @@ export function recoverySlot(keys: Keys, id: string, label: string, recovery: st
 
 /**
  * A security key slot: `output` is the credential's WebAuthn PRF output on `prfSalt` (32 bytes),
- * bound to `rpId`, the relying party id of the credential (required; sealed with the slot). Slots
- * without one come only from clients before ADR-012 and stay readable.
+ * bound to `rpId`, the relying party id of the credential (required; sealed with the slot).
  */
 export function securityKeySlot(
   keys: Keys,
@@ -316,15 +315,6 @@ export function securityKeySlot(
  */
 export function passwordSlot(keys: Keys, id: string, label: string, exportKey: Uint8Array): Slot {
   return wasm.passwordSlot(keys, id, label, exportKey);
-}
-
-/**
- * The key-encryption key of a password slot: HKDF-SHA256 of the 64-byte `exportKey` with the slot's
- * `salt` and the info `rsauth/vault/kek/password/v1`. A secret. `passwordSlot` and `open` derive it
- * themselves; this is for applications that check the format or wrap their own data with it.
- */
-export function passwordKek(exportKey: Uint8Array, salt: Uint8Array): Uint8Array {
-  return wasm.passwordKek(exportKey, salt);
 }
 
 /** The vault's password slot, if it has one. */

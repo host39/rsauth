@@ -1052,7 +1052,7 @@ export const vaultSlotRequestSchema = z
     kdf: vaultKdfSchema.optional(),
     prfSalt: base64url.optional(),
     credentialId: base64url.optional(),
-    /** Security key slots only: the relying party id of the credential (ADR-012). */
+    /** Security key slots only, and required there: the relying party id of the credential (ADR-012). */
     rpId: relyingPartyId.optional(),
     /** Password slots only: the HKDF salt of the key from the OPAQUE export key (ADR-016). */
     salt: base64url.optional(),
@@ -1070,6 +1070,13 @@ export const vaultSlotRequestSchema = z
         code: "custom",
         path: ["salt"],
         message: "Password slots need a salt.",
+      });
+    }
+    if (slot.rpId === undefined && slot.kind === "security_key") {
+      context.addIssue({
+        code: "custom",
+        path: ["rpId"],
+        message: "Security key slots need a relying party id.",
       });
     }
     if (slot.rpId !== undefined && slot.kind !== "security_key") {

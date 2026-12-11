@@ -22,7 +22,6 @@ import {
   newSlotId,
   open,
   passphraseSlot,
-  passwordKek,
   passwordSlot,
   recoverySlot,
   rotate,
@@ -254,17 +253,6 @@ describe("a vault's life", () => {
     assert.equal(
       open(edited.header, passwordId, { kind: "password", exportKey: newExport }, 2),
       keys
-    );
-
-    const salt = new Uint8Array(32).fill(0x22);
-    const kek = passwordKek(oldExport, salt);
-    assert.equal(
-      Buffer.from(kek).toString("hex"),
-      "eca35004c001f77291e79a02643f2cef6e5168aa4d4c07903222d53dcaddcb63"
-    );
-    assert.throws(
-      () => passwordKek(new Uint8Array(32), salt),
-      (error) => isVaultError(error, "Invalid")
     );
   });
 });

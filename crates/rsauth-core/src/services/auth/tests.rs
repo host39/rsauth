@@ -80,7 +80,12 @@ impl OpaqueRepository for Sealed {
         self.touched()
     }
 
-    async fn identifier(&self, _user: UserId) -> AuthResult<Option<Vec<u8>>> {
+    async fn identifier(
+        &self,
+        _user: UserId,
+        _suite: &str,
+        _server_key: &str,
+    ) -> AuthResult<Option<Vec<u8>>> {
         self.touched()
     }
 

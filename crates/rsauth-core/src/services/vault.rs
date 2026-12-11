@@ -25,7 +25,7 @@ use crate::ports::{Clock, Digest, OpaqueRepository, Ports, VaultRepository};
 use crate::services::stepup::StepUp;
 use crate::values::{
     AuthMethod, CredentialId, KdfParams, Kid, Label, PrfSalt, Proof, RpId, STRONG_MEMORY, Salt,
-    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap,
+    Scheme, Seal, SlotId, SlotKind, UserId, Verifier, Wrap, base64,
 };
 
 /// Argon2id parameters of a passphrase slot, as the client sends them.
@@ -73,7 +73,7 @@ pub struct SlotInput {
     pub prf_salt: Option<String>,
     /// Required for security key slots, refused for the others.
     pub credential_id: Option<String>,
-    /// The relying party id of a security key slot's credential (ADR-012); optional for security
+    /// The relying party id of a security key slot's credential (ADR-012); required for security
     /// key slots, refused for the others.
     pub rp_id: Option<String>,
     /// The HKDF salt of a password slot (ADR-016); required for password slots, refused for the
@@ -212,13 +212,19 @@ impl SlotInput {
         }
         match (&self.rp_id, needs_key) {
             (Some(rp_id), true) => slot = slot.rp_id(RpId::parse(rp_id, &name("rpId"))?),
+            (None, true) => {
+                return Err(AuthError::validation(
+                    name("rpId"),
+                    "A security key slot needs a relying party id.",
+                ));
+            }
             (Some(_), false) => {
                 return Err(AuthError::validation(
                     name("rpId"),
                     "Only security key slots have a relying party id.",
                 ));
             }
-            (None, _) => {}
+            (None, false) => {}
         }
         match (&self.salt, kind == SlotKind::Password) {
             (Some(salt), true) => {
@@ -400,11 +406,48 @@ impl std::fmt::Debug for Rotation {
     }
 }
 
+/// The OPAQUE records password slots are bound to (ADR-016), and what a record this server's
+/// sign-in accepts carries: the suite and the server key of `AUTH_OPAQUE_SETUP`. A record of
+/// another suite or setup counts as missing, as it does for sign-in.
+struct Passwords {
+    records: Arc<dyn OpaqueRepository>,
+    suite: &'static str,
+    server_key: String,
+}
+
+impl Passwords {
+    /// Reads the OPAQUE ports and the setup only while password sign-in is enabled.
+    fn new(ports: &Ports, config: &AuthConfig) -> AuthResult<Option<Self>> {
+        if !config.enabled(AuthMethod::Password) {
+            return Ok(None);
+        }
+        let (Some(records), Some(server), Some(setup)) = (
+            ports.opaque_records.clone(),
+            ports.opaque.as_ref(),
+            config.opaque_setup(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            records,
+            suite: server.suite(),
+            server_key: base64::encode(&server.public_key(setup.bytes())?),
+        }))
+    }
+
+    /// The account's credential identifier, `None` without a usable record.
+    async fn identifier(&self, user: UserId) -> AuthResult<Option<Vec<u8>>> {
+        self.records
+            .identifier(user, self.suite, &self.server_key)
+            .await
+    }
+}
+
 pub struct VaultService {
     vaults: Arc<dyn VaultRepository>,
     digest: Arc<dyn Digest>,
     /// The OPAQUE records, only while password sign-in is enabled (password slots, ADR-016).
-    records: Option<Arc<dyn OpaqueRepository>>,
+    passwords: Option<Passwords>,
     clock: Arc<dyn Clock>,
     /// How recent the sign-in of a caller who creates a vault must be.
     recent: TimeDelta,
@@ -413,8 +456,8 @@ pub struct VaultService {
 }
 
 impl VaultService {
-    /// Needs [`Ports::vaults`] and [`Ports::digest`]; takes [`Ports::opaque_records`] only while
-    /// password sign-in is enabled.
+    /// Needs [`Ports::vaults`] and [`Ports::digest`]; takes [`Ports::opaque_records`] and
+    /// [`Ports::opaque`] only while password sign-in is enabled.
     pub(crate) fn new(ports: &Ports, config: &AuthConfig) -> AuthResult<Self> {
         let (Some(vaults), Some(digest)) = (ports.vaults.clone(), ports.digest.clone()) else {
             return Err(AuthError::internal(
@@ -422,15 +465,10 @@ impl VaultService {
                 "the vault needs Ports::vaults and Ports::digest",
             ));
         };
-        let records = if config.enabled(AuthMethod::Password) {
-            ports.opaque_records.clone()
-        } else {
-            None
-        };
         Ok(Self {
             vaults,
             digest,
-            records,
+            passwords: Passwords::new(ports, config)?,
             clock: ports.clock.clone(),
             recent: config.recent_sign_in(),
             step: StepUp::new(ports, config),
@@ -597,10 +635,10 @@ impl VaultService {
         if !inputs.iter().any(SlotInput::is_password) {
             return Ok(Record::Off);
         }
-        let Some(records) = &self.records else {
+        let Some(passwords) = &self.passwords else {
             return Ok(Record::Off);
         };
-        Ok(match records.identifier(user).await? {
+        Ok(match passwords.identifier(user).await? {
             Some(identifier) => Record::Bound(self.digest.sha256(&identifier)),
             None => Record::Missing,
         })
@@ -618,8 +656,8 @@ impl VaultService {
         {
             return Ok(vault);
         }
-        let current = match &self.records {
-            Some(records) => records
+        let current = match &self.passwords {
+            Some(passwords) => passwords
                 .identifier(vault.user_id)
                 .await?
                 .map(|identifier| self.digest.sha256(&identifier).to_vec()),

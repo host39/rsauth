@@ -1045,7 +1045,7 @@ impl OpaqueRepository for Sealed {
     async fn find(&self, _: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
-    async fn identifier(&self, _: UserId) -> AuthResult<Option<Vec<u8>>> {
+    async fn identifier(&self, _: UserId, _: &str, _: &str) -> AuthResult<Option<Vec<u8>>> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn sign_up(&self, _: NewUser, _: NewRecord, _: RegisterPolicy) -> AuthResult<User> {

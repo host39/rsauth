@@ -1096,3 +1096,31 @@ fn password_slots_follow_the_server_rules() {
         Err(VaultError::Invalid(_))
     ));
 }
+
+#[test]
+fn headers_with_fields_of_another_kind_are_refused() {
+    let vault = with_password();
+    vault.keys.check(&vault.header).expect("sealed");
+    for (position, slot) in vault.header.slots.iter().enumerate() {
+        let mut header = vault.header.clone();
+        if slot.kind == SlotKind::Password {
+            header.slots[position].salt = None;
+        } else {
+            header.slots[position].salt = Some(encode(&[1; 32]));
+        }
+        assert_eq!(
+            vault.keys.check(&header),
+            Err(VaultError::Seal),
+            "salt on {}",
+            slot.kind.as_str()
+        );
+        let mut header = vault.header.clone();
+        header.slots[position].rp_id = Some("example.com".to_owned());
+        assert_eq!(
+            vault.keys.check(&header),
+            Err(VaultError::Seal),
+            "rpId on {}",
+            slot.kind.as_str()
+        );
+    }
+}

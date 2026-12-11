@@ -26,6 +26,10 @@ pub const PRF_OUTPUT_BYTES: usize = 32;
 pub const RP_ID_CHARS: usize = 253;
 
 const WRAP: &str = "rsauth/vault/wrap/v1";
+/// The label of a slot's relying party id in its seal frame.
+const RP_ID_PART: &str = "rsauth/vault/slot/rp_id/v1";
+/// The label of a password slot's salt in its seal frame.
+const SALT_PART: &str = "rsauth/vault/slot/salt/v1";
 
 /// A slot's way to unlock the vault.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -70,8 +74,8 @@ pub struct Slot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// The relying party id the security key's credential is bound to (ADR-012), set by
-    /// [`crate::Keys::security_key`] on every new slot (or [`Slot::bind`] on an older one).
-    /// Sealed when present; slots of earlier clients have none.
+    /// [`crate::Keys::security_key`]. Required on security key slots, refused on the others, and
+    /// sealed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
     /// The HKDF salt of a password slot (ADR-016), base64url. Sealed, and part of the wrap's
@@ -174,26 +178,43 @@ pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
 }
 
 impl Slot {
-    /// The same security key slot bound to `rp_id`, the relying party id its credential belongs
-    /// to, so clients offer it only where that credential works. The header's seal covers it.
-    pub fn bind(mut self, rp_id: &str) -> Result<Self, VaultError> {
-        if self.kind != SlotKind::SecurityKey {
-            return Err(VaultError::invalid(
-                "only security key slots have a relying party id",
-            ));
-        }
-        check_rp_id(rp_id)?;
-        self.rp_id = Some(rp_id.to_owned());
-        Ok(self)
-    }
-
     /// Whether a client at relying party `rp_id` may offer this slot: a security key slot of the
-    /// scheme `rsauth/v1` bound to `rp_id`, or one with no relying party id (from a client before
-    /// ADR-012). A slot of another scheme is left to its own handler.
+    /// scheme `rsauth/v1` bound to `rp_id`. A slot of another scheme is left to its own handler.
     pub fn serves(&self, rp_id: &str) -> bool {
         self.kind == SlotKind::SecurityKey
             && self.scheme == SCHEME
-            && self.rp_id.as_deref().is_none_or(|bound| bound == rp_id)
+            && self.rp_id.as_deref() == Some(rp_id)
+    }
+
+    /// Checks that the slot has exactly the optional fields its kind has, as the server stores
+    /// them: `kdf` on a passphrase slot; `prfSalt`, `credentialId`, and a well-formed `rpId` on
+    /// a security key slot; a well-formed `salt` on a password slot; none on a recovery key slot.
+    pub(crate) fn check(&self) -> Result<(), VaultError> {
+        let passphrase = self.kind == SlotKind::Passphrase;
+        let key = self.kind == SlotKind::SecurityKey;
+        let password = self.kind == SlotKind::Password;
+        for (present, wanted, field) in [
+            (self.kdf.is_some(), passphrase, "kdf"),
+            (self.prf_salt.is_some(), key, "prfSalt"),
+            (self.credential_id.is_some(), key, "credentialId"),
+            (self.rp_id.is_some(), key, "rpId"),
+            (self.salt.is_some(), password, "salt"),
+        ] {
+            if present != wanted {
+                let verb = if wanted { "needs" } else { "has no" };
+                return Err(VaultError::invalid(format!(
+                    "a {} slot {verb} {field}",
+                    self.kind.as_str()
+                )));
+            }
+        }
+        if let Some(rp_id) = &self.rp_id {
+            check_rp_id(rp_id)?;
+        }
+        if password {
+            self.salt_bytes()?;
+        }
+        Ok(())
     }
 
     /// The decoded credential id of a security key slot.
@@ -380,6 +401,16 @@ impl Slot {
             .as_deref()
             .map(|id| decode(id, "credentialId"))
             .transpose()?;
+        let rp_id = self
+            .rp_id
+            .as_deref()
+            .map(|rp_id| frame(RP_ID_PART, &[rp_id.as_bytes()]));
+        let salt = self
+            .salt
+            .as_deref()
+            .map(|salt| decode(salt, "salt"))
+            .transpose()?
+            .map(|salt| frame(SALT_PART, &[&salt]));
         let kdf = optional(kdf.as_deref());
         let prf = optional(prf.as_deref());
         let credential = optional(credential.as_deref());
@@ -393,21 +424,12 @@ impl Slot {
             &credential,
             self.wrap.as_bytes(),
         ];
-        // Appended only when present, so the seals of slots without one stay as they were; a
-        // server that drops or changes it still breaks the seal.
-        if let Some(rp_id) = &self.rp_id {
-            parts.push(rp_id.as_bytes());
-        }
-        // The salt of a password slot, the raw bytes, appended the same way (a password slot
-        // has no relying party id, so the ninth part is one or the other, told by the kind).
-        let salt = self
-            .salt
-            .as_deref()
-            .map(|salt| decode(salt, "salt"))
-            .transpose()?;
-        if let Some(salt) = &salt {
-            parts.push(salt);
-        }
+        // The optional parts of a kind, each framed under its own label so that one can never pass
+        // for the other (a relying party id moved into `salt` changes the frame): the relying
+        // party id of a security key slot (ADR-012) and the raw salt of a password slot
+        // (ADR-016). An absent one adds nothing.
+        parts.extend(rp_id.as_deref());
+        parts.extend(salt.as_deref());
         Ok(frame("rsauth/vault/slot/v1", &parts))
     }
 }
