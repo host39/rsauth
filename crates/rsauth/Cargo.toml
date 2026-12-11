@@ -72,7 +72,6 @@ tracing = { workspace = true }
 utoipa-axum = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The upgrade harness's stand-in for Microsoft (an `IdentityVerifier`).
 async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
@@ -86,15 +85,6 @@ tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 # `#[derive(OpenApi)]` in the README example, which runs as a doctest.
 utoipa = { workspace = true }
-
-# The upgrade harness of CI (`scripts/check-upgrade.sh`), not an integration example: the
-# previous release tag runs its `seed`, the current code its `check`.
-[[example]]
-name = "upgrade"
-# `testing` for `RsAuthBuilder::microsoft_verifier` (the harness stands in for Microsoft), `vault`
-# for the client library that builds the sample key vault, `opaque` for the Rust client that
-# registers the sample accounts' passwords.
-required-features = ["opaque", "postgres", "testing", "vault"]
 
 [lints]
 workspace = true

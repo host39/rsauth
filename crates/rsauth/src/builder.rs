@@ -23,9 +23,7 @@ pub enum BuildError {
     #[error("Auth schema is out of date: run migrations")]
     SchemaOutdated { pending: Vec<i64> },
 
-    /// The database holds migrations this version does not know, for example after a rollback
-    /// of the application. Safe to allow (`allow_newer_schema(true)`) only across releases that
-    /// only added to the schema.
+    /// The database holds migrations this version does not know (a newer version migrated it).
     #[error("Auth schema is newer than this version of rsauth")]
     SchemaNewer { unknown: Vec<i64> },
 
@@ -226,7 +224,6 @@ enum Storage {
 pub struct RsAuthBuilder {
     storage: Storage,
     config: Option<AuthConfig>,
-    allow_newer_schema: bool,
     mailer: Option<Arc<dyn Mailer>>,
     #[cfg(feature = "microsoft")]
     microsoft_keys: Option<Arc<dyn rsauth_microsoft::KeySource>>,
@@ -267,15 +264,6 @@ impl RsAuthBuilder {
     #[must_use]
     pub fn config(mut self, config: AuthConfig) -> Self {
         self.config = Some(config);
-        self
-    }
-
-    /// Starts even when the database holds `auth` migrations this version does not know (for
-    /// example after rolling the application back). Safe only across releases whose changelog
-    /// says they only added to the schema. Default `false`.
-    #[must_use]
-    pub fn allow_newer_schema(mut self, allow: bool) -> Self {
-        self.allow_newer_schema = allow;
         self
     }
 
@@ -357,7 +345,7 @@ impl RsAuthBuilder {
             Storage::Missing => return Err(BuildError::MissingStorage),
             #[cfg(feature = "postgres")]
             Storage::Pool(pool) => {
-                check_schema(&pool, self.allow_newer_schema).await?;
+                check_schema(&pool).await?;
                 postgres_ports(pool, &config)
             }
             Storage::Ports(ports) => *ports,
@@ -561,7 +549,6 @@ impl fmt::Debug for RsAuthBuilder {
             .debug_struct("RsAuthBuilder")
             .field("storage", &storage)
             .field("config", &self.config)
-            .field("allow_newer_schema", &self.allow_newer_schema)
             .field("mailer", &self.mailer.is_some())
             .finish_non_exhaustive()
     }
@@ -572,9 +559,9 @@ fn webauthn(config: &AuthConfig) -> bool {
     config.mfa().is_some_and(|mfa| mfa.webauthn().is_some())
 }
 
-/// The schema check at startup (see "Upgrades and Compatibility" in the design).
+/// The schema check at startup: the applied `auth` migrations must be exactly the embedded ones.
 #[cfg(feature = "postgres")]
-async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), BuildError> {
+async fn check_schema(pool: &sqlx::PgPool) -> Result<(), BuildError> {
     let status = rsauth_postgres::schema_status(pool).await?;
     if !status.changed.is_empty() {
         return Err(BuildError::SchemaChanged {
@@ -587,12 +574,9 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
         });
     }
     if !status.unknown.is_empty() {
-        if !allow_newer {
-            return Err(BuildError::SchemaNewer {
-                unknown: status.unknown,
-            });
-        }
-        tracing::warn!(unknown = ?status.unknown, "rsauth.schema.newer-allowed");
+        return Err(BuildError::SchemaNewer {
+            unknown: status.unknown,
+        });
     }
     Ok(())
 }

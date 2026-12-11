@@ -95,7 +95,7 @@ async fn widgets_follow_their_owner(pool: PgPool) {
 }
 ```
 
-- `RsAuth::build()` checks the schema at startup. Pending auth migrations fail it with "Auth schema is out of date: run migrations". Auth migrations the library does not know (the database is newer, for example after rolling the application back) fail it with "Auth schema is newer than this version of rsauth" unless the builder has `allow_newer_schema(true)`, which is safe only across releases whose changelog says they only added to the schema.
+- `RsAuth::build()` checks the schema at startup. Pending auth migrations fail it with "Auth schema is out of date: run migrations". Auth migrations the library does not know (the database is newer, for example after rolling the application back) fail it with "Auth schema is newer than this version of rsauth", and so does `rsauth::migrate`.
 - The pool can be the application's own (same database, separate schema, foreign keys possible) or a pool to another database (no foreign keys across databases).
 
 ## 3. Reference `auth.users` From Your Tables
@@ -1098,7 +1098,7 @@ With `AUTH_VAULT=true`, RsAuth stores a per-account key vault so the application
 
 ### Turn It On
 
-1. Set `AUTH_VAULT=true` on every instance (default `false`: no service, no routes, no table access). The migration `20261208120000_create_vaults` runs with the rest of `rsauth::migrate`, whether or not the vault is on.
+1. Set `AUTH_VAULT=true` on every instance (default `false`: no service, no routes, no table access). The `auth` migrations run with `rsauth::migrate`, whether or not the vault is on.
 2. With the default `postgres` feature nothing else is needed: `RsAuth::builder().pool(pool)` wires the vault storage and the SHA-256 digest. With custom ports, set `Ports::vaults` and `Ports::digest`, or `build()` fails with `BuildError::VaultUnavailable`.
 3. With the `axum` feature, `auth.router()` mounts the vault routes (relative to the mount point, behind the auth guard): `GET`, `POST`, and `PATCH /auth/vault`, `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and `POST /auth/vault/slots/{id}/used`. Without axum, call `auth.vault()` (an `Option<&Arc<VaultService>>`, `None` while the vault is off): `get`, `create`, `change`, `rotate`, `disable`, `used`, and `status`.
 4. In clients, depend on the facade with the `vault` feature:
@@ -1160,11 +1160,11 @@ let slot = header.slots.iter().find(|slot| slot.kind == SlotKind::Passphrase).ok
 // `seen` is the highest epoch this device stored for the account (`None` only on its first
 // read): a server that serves an older, genuinely sealed copy fails with VaultError::Rollback.
 // Store `header.epoch` after each successful unlock or check.
-let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), seen, &[])?;
+let keys = unlock(&header, &slot.id, &Secret::Passphrase(&typed), seen)?;
 
 // With a recovery key (`RecoveryKey::parse` reports a typo before any decryption):
 //   let key = RecoveryKey::parse(&typed)?;
-//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), seen, &[])?;
+//   let keys = unlock(&header, &slot.id, &Secret::RecoveryKey(&key), seen)?;
 
 // A device that already holds the keys checks each header it reads the same way:
 keys.verify(&header, seen)?;
@@ -1267,10 +1267,6 @@ if (count > 0) {
 
 Native Rust clients use the same policy through `rsauth::vault::prf` (`Setup::options`, `request_options`, `extend_request`, `extend_creation`, `split`, `Credential::created` and `asserted`, `open`) and `Keys::confirm` with a fresh assertion, passing the JSON to the platform's WebAuthn API. A client that talks CTAP2 directly must hash the salt as browsers do (`SHA-256("WebAuthn PRF" || 0x00 || salt)`).
 
-### Legacy Wraps
-
-An application that already wraps a data key in its own format can move those wraps into the vault unchanged: give each slot its own `scheme` (free text of at most 64 characters of `a-z 0-9 . _ / -`) and pass a `Legacy` handler to `unlock` (`&[&handler]`). A handler is a way in for a hostile server, because the seal is checked with whatever key it returns. It must open only formats that are authenticated encryption and bind the key id, must bound the KDF parameters it reads, and should be replaced by `rsauth/v1` slots as soon as a device can.
-
 ## 15. Two-Factor Authentication
 
 With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit code from an authenticator app (TOTP), a security key or passkey (with `AUTH_MFA_WEBAUTHN=true`, see [Security Keys and Passkeys](#security-keys-and-passkeys)), or a single-use recovery code. Microsoft and OpenID Connect sign-in are not affected; their providers enforce their own factors. The design is in [ADR-008](./adr/008-two-factor-authentication.md) and [ADR-009](./adr/009-security-keys.md).
@@ -1279,7 +1275,7 @@ With `AUTH_MFA=true`, password and email sign-in take a second step: a six-digit
 
 1. Set `AUTH_MFA=true` and `AUTH_MFA_KEY` (32 random bytes as base64url, `openssl rand -base64 32 | tr '+/' '-_'`) on every instance, from the secret store. The key encrypts authenticator secrets and keys the recovery code hashes: losing it makes every authenticator unusable. To rotate it, see [Rotate the Key](#rotate-the-key).
 2. Optional: `AUTH_MFA_ISSUER` (the name authenticator apps show, default `RsAuth`), `AUTH_MFA_REQUIRED_ROLES` (for example `administrator,manager`: these roles must enroll before they get a session or make a sensitive change), `AUTH_MFA_CHALLENGE_MINUTES` (5), `AUTH_MFA_TOTP_SKEW` (1, at most 2), `AUTH_MFA_MAX_FAILURES` (5, from 3 to 10), and `AUTH_MFA_LOCK_MINUTES` (15, at least 5; each consecutive lock doubles it, up to a day). Values outside those ranges fail at startup.
-3. The migration `20261209120000_create_mfa` runs with the rest of `rsauth::migrate`, whether or not two-factor authentication is on. With the default `postgres` and `crypto` features nothing else is needed; with custom ports, set `Ports::mfa` and `Ports::mfa_crypto`, or `build()` fails with `BuildError::MfaUnavailable`.
+3. The `auth` migrations run with `rsauth::migrate`, whether or not two-factor authentication is on. With the default `postgres` and `crypto` features nothing else is needed; with custom ports, set `Ports::mfa` and `Ports::mfa_crypto`, or `build()` fails with `BuildError::MfaUnavailable`.
 
 While `AUTH_MFA` is off (the default), `auth.mfa()` is `None`, no MFA route exists, and every sign-in answers as before.
 
@@ -1333,7 +1329,7 @@ With `AUTH_MFA_WEBAUTHN=true`, security keys and passkeys (WebAuthn) are a secon
 
 1. Turn on the facade's `webauthn` feature (`rsauth = { ..., features = ["webauthn"] }`); it brings the verifier (`rsauth-webauthn`, on ring, without OpenSSL). Without it, `build()` fails with `BuildError::MfaUnavailable` while keys are on.
 2. Set `AUTH_MFA_WEBAUTHN=true`, `AUTH_WEBAUTHN_RP_ID` (your site's domain, for example `example.com`; keys work on it and its subdomains, and changing it later makes every key unusable), and `AUTH_WEBAUTHN_ORIGINS` (the exact origins the web app runs on, for example `https://app.example.com`; `http://localhost:4000` works for development). `AUTH_WEBAUTHN_RP_NAME` defaults to `AUTH_MFA_ISSUER`.
-3. The migration `20261210120000_create_passkeys` runs with `rsauth::migrate`. With custom ports, also set `Ports::passkeys`.
+3. The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::passkeys`.
 
 A key is a primary factor like the authenticator app: recovery codes stay valid while either exists, `LAST_FACTOR` protects the last one of a required role, and a role in `AUTH_MFA_REQUIRED_ROLES` can enroll a key instead of an authenticator. Registering or removing a key signs out the other sessions; removing one needs a step-up and a fresh factor, renaming a step-up. Failed assertions count toward the same lockout as wrong codes. Turning `AUTH_MFA_WEBAUTHN` off again removes the routes, but accounts that hold keys still need their second step (fail closed): they finish it with the authenticator or a recovery code when they have one, and an account whose only factor is a key and that has no recovery codes is locked out until keys are turned back on. While keys are off, a stored key does not count as the factor that stays, so a required role cannot remove its authenticator (`LAST_FACTOR`).
 
@@ -1416,7 +1412,7 @@ In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fa
 
 ### Passkey Sign-In
 
-With `passkey` in `AUTH_METHODS`, a passkey that verifies the user signs in on its own, without a username, for a session with `methods` `{passkey}` at `aal2` (no second step) ([ADR-015](./adr/015-passkey-sign-in.md)). It needs the security keys above (`AUTH_MFA=true`, `AUTH_MFA_WEBAUTHN=true`); configuration names `AUTH_MFA_WEBAUTHN` otherwise. The migration `20261217120000_add_passkey_sign_in` runs with `rsauth::migrate`.
+With `passkey` in `AUTH_METHODS`, a passkey that verifies the user signs in on its own, without a username, for a session with `methods` `{passkey}` at `aal2` (no second step) ([ADR-015](./adr/015-passkey-sign-in.md)). It needs the security keys above (`AUTH_MFA=true`, `AUTH_MFA_WEBAUTHN=true`); configuration names `AUTH_MFA_WEBAUTHN` otherwise. The `auth` migrations run with `rsauth::migrate`.
 
 ```sh
 AUTH_METHODS=password,passkey
@@ -1496,7 +1492,7 @@ AUTH_OPAQUE_SETUP=...         # cargo run -p rsauth --example opaque-setup
 
 Without it, a server with password sign-in on does not start (`build()` fails with `rsauth.opaque.setup-missing`). Administrators invite and enroll instead of choosing passwords (see below); unlock clears a lockout.
 
-`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The migration `20261212120000_create_opaque` runs with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
+`AUTH_OPAQUE_SETUP` (128 bytes, base64url) holds the OPRF seed, the server's private key, and the public key of fake records. Generate it once with the example above, `rsauth::opaque::generate_setup()`, or `npx @serenity-kit/opaque create-server-setup`, keep it in the secret store, give every instance the same value, and back it up: every OPAQUE record depends on it, and replacing it makes every OPAQUE password fail (rotation is not built yet). The `auth` migrations run with `rsauth::migrate`. With custom ports, also set `Ports::opaque_records`.
 
 ### Browsers
 
@@ -1604,7 +1600,7 @@ The core has no rate limit on `register_start` and `enroll_start` (they prove no
 
 1. Bump the `rev` or `tag` of `rsauth` in `Cargo.toml` and of `@rsauth/contracts` in `package.json` together, in one commit.
 2. Read the "Upgrade Notes" of every release in between in [CHANGELOG.md](../CHANGELOG.md), which also spells out deploy and rollback; before `1.0`, a minor release may break and lists the exact steps.
-3. Run the migrate step: new auth migrations apply automatically. Breaking schema changes ship as expand, then contract, across two releases, so a rolling deploy keeps working; the changelog says when a release must not be skipped.
+3. Run the migrate step: new auth migrations apply automatically. Until after 1.0.0 there is no backward compatibility: a release may squash or change migrations, and its upgrade notes say when the `auth` schema must be recreated.
 4. Run the full test suite, including the database tests.
 
 ## Checklist

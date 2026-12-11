@@ -313,7 +313,7 @@ pub mod opaque {
 #[cfg(feature = "vault")]
 pub mod vault {
     pub use rsauth_vault::{
-        Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, Legacy, NewVault, Random,
+        Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, NewVault, Random,
         RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, check_rp_id, encoding,
         frame, new_id, new_prf_salt, prf, unlock,
     };

@@ -739,7 +739,7 @@ pub fn open(
         .filter(|slot| slot.kind == SlotKind::SecurityKey)
         .find(|slot| slot.credential().ok().as_deref() == Some(asserted.credential_id.as_slice()))
         .ok_or(VaultError::MissingSlot)?;
-    let keys = unlock(header, &slot.id, &asserted.output.secret(), seen, &[])?;
+    let keys = unlock(header, &slot.id, &asserted.output.secret(), seen)?;
     Ok((keys, slot.id.clone()))
 }
 

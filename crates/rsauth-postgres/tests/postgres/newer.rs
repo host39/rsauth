@@ -1,6 +1,6 @@
-//! Rows a newer release wrote on the same schema (a rolling deploy, or a rollback with
-//! `allow_newer_schema`): this release must keep serving them, reading unknown values
-//! leniently, and must not overwrite them.
+//! Rows that today's input rules or values reject (written by hand, or by another instance while
+//! a deploy rolls): this release keeps serving them, reads unknown values leniently, and does not
+//! overwrite them.
 
 use std::sync::Arc;
 

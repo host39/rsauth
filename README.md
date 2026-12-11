@@ -158,7 +158,7 @@ async fn delete_widget(user: AuthUser) -> Result<StatusCode, HttpError> {
 - `auth.router::<S>()` works with any application state `S`; the auth routes carry their own. Schemas are named `rsauth.*`, operation ids `rsauth_*`, tags `rsauth.auth` and `rsauth.admin`, and signed-in routes use the `bearerAuth` security scheme, which your guarded routes can list too.
 - `auth.guard()` loads the session and user on every request, so a disabled user or revoked session loses access at once. `auth.guard().require(Role::Manager)` answers `403` below a role, and `auth.guard().optional()` also lets anonymous requests through (read the caller with `OptionalAuthUser`).
 - `AuthUser` used on a route without a guard answers `500` and logs `rsauth.guard.missing`, so a wiring mistake shows at once.
-- `build()` refuses to start when `auth` migrations are pending ("Auth schema is out of date: run migrations") or when the database is newer than the library (unless `allow_newer_schema(true)`).
+- `build()` refuses to start when `auth` migrations are pending ("Auth schema is out of date: run migrations"), or when the database is newer than the library.
 - While no account exists and no `AUTH_SETUP_TOKEN` is set, `build()` logs a generated setup token once (`rsauth.setup.token-issued`). Set `AUTH_SETUP_TOKEN` when several instances run.
 - `auth.service()` and `auth.admin()` are the core services, also behind the routes (for example `auth.service().purge()` to delete expired sessions and stale sign-in failure records).
 
@@ -267,7 +267,6 @@ make install         # pnpm and Cargo dependencies
 make check           # format, lint, type-check, test, boundaries
 pnpm db:start        # local Postgres 18 on port 5433
 make test-db         # tests that need Postgres, one throwaway database each (DATABASE_URL overrides)
-make test-upgrade    # seed with the previous release tag, then migrate and test with this code
 make contracts       # regenerate TypeScript bindings after changing a contract
 make package         # install @rsauth/contracts from git (HEAD) into a scratch app and type-check it
 ```

@@ -55,7 +55,8 @@ fn slots() -> Vec<KeySlot> {
         .security_key(
             PrfSalt::parse(&encode(&[2; 32]), "prf").expect("prf"),
             CredentialId::parse(&encode(&[2; 64]), "credential").expect("credential"),
-        ),
+        )
+        .rp_id(RpId::parse("example.com", "rp").expect("rp")),
         KeySlot::new(
             id(3),
             SlotKind::RecoveryKey,

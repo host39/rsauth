@@ -76,7 +76,6 @@ Amended after issue #5 (Google sign-in):
 ### Neutral
 
 - One migration widens the `provider` check of `auth.identities` to allow `oidc` (expand only), and another adds `auth.oidc_exchanges` for the record of exchanged tokens (expand only).
-- The upgrade harness does not seed OpenID Connect accounts yet.
 
 ## Alternatives Considered
 

@@ -68,7 +68,7 @@ pub struct SlotInput {
     pub prf_salt: Option<String>,
     /// Required for security key slots, refused for the others.
     pub credential_id: Option<String>,
-    /// The relying party id of a security key slot's credential (ADR-012); optional for security
+    /// The relying party id of a security key slot's credential (ADR-012): required for security
     /// key slots, refused for the others.
     pub rp_id: Option<String>,
 }
@@ -137,9 +137,8 @@ impl SlotInput {
             (Some(kdf), true) => {
                 let params =
                     KdfParams::parse(&kdf.alg, kdf.m, kdf.t, kdf.p, &kdf.salt, &name("kdf"))?;
-                // Every slot the server parses is a new wrap. Slots of other schemes carry
-                // parameters an older client chose, so only `rsauth/v1` ones must be strong.
-                if self.scheme == Scheme::RSAUTH_V1 && !params.strong() {
+                // Every slot the server parses is a new wrap, so its parameters must be strong.
+                if !params.strong() {
                     return Err(AuthError::validation(
                         name("kdf.t"),
                         format!("Must be at least 2 when m is under {STRONG_MEMORY} KiB."),
@@ -196,13 +195,19 @@ impl SlotInput {
         }
         match (&self.rp_id, needs_key) {
             (Some(rp_id), true) => slot = slot.rp_id(RpId::parse(rp_id, &name("rpId"))?),
+            (None, true) => {
+                return Err(AuthError::validation(
+                    name("rpId"),
+                    "A security key slot needs a relying party id.",
+                ));
+            }
             (Some(_), false) => {
                 return Err(AuthError::validation(
                     name("rpId"),
                     "Only security key slots have a relying party id.",
                 ));
             }
-            (None, _) => {}
+            (None, false) => {}
         }
         Ok(slot)
     }

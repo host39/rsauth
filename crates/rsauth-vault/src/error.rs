@@ -35,7 +35,7 @@ pub enum VaultError {
     )]
     Rollback,
 
-    /// A slot uses a scheme no registered handler opens.
+    /// A slot uses a scheme other than `rsauth/v1`.
     #[error("Unknown key slot scheme {0}.")]
     UnknownScheme(String),
 
