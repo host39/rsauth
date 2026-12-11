@@ -34,6 +34,8 @@ The OPAQUE password as a vault slot: the client wraps the vault's data key under
 
 Rotation of the OPAQUE server setup: the previous setup keeps answering the records made under it, and clients move each record to the new setup after its next sign-in, so nobody is locked out. Design: [ADR-017](./docs/adr/017-opaque-setup-rotation.md).
 
+A written cryptography baseline: an inventory of every primitive from the code, checked against the final NIST IR 8547, with rules for algorithm agility and the move to hybrid post-quantum cryptography, and the gaps still to close. Design: [ADR-018](./docs/adr/018-crypto-baseline.md).
+
 ### Added
 
 - OpenID Connect issuer aliases and hosted domains, for Google sign-in through `oidc` (no separate `google` method, [ADR-005](./docs/adr/005-openid-connect.md)): `AUTH_OIDC_ISSUER_ALIASES` accepts other `iss` values (Google writes `accounts.google.com` and `https://accounts.google.com`; accounts stay linked under `AUTH_OIDC_ISSUER`), and `AUTH_OIDC_HOSTED_DOMAINS` requires the ID token's `hd` claim to name one of the listed domains (Google Workspace). Rust: `OidcBuilder::aliases`, `OidcBuilder::domains`, `OidcConfig::aliases`, `OidcConfig::domains`. The integration guide has a Google setup.
@@ -141,6 +143,7 @@ Rotation of the OPAQUE server setup: the previous setup keeps answering the reco
 - Contracts: `OpaqueRekeyStartRequest`, `OpaqueRekeyFinishRequest`, `OpaqueRecordsResponse`; `@rsauth/contracts` adds `opaqueRekeyStartRequestSchema`, `opaqueRekeyFinishRequestSchema`, `opaqueRecordsResponseSchema`, `opaqueRecordsBodySchema`, `authRoutes.opaqueRekeyStart`, `opaqueRekeyFinish`, and `opaqueRecords`, and `rekey` in `signInResponseSchema` and `mfaChallengeResponseSchema`.
 - Storage: `rekey-grant` and `rekey` in `auth.opaque_states.purpose`, the column `auth.opaque_states.proved`, and the index `opaque_credentials_server_key_idx` (migration `20261219120000_add_opaque_rotation`).
 - Logs: `rsauth.opaque.rekey-offered`, `rsauth.password.rekeyed`; startup errors `rsauth.opaque.setup-invalid` and `rsauth.opaque.setup-repeated` for `AUTH_OPAQUE_SETUP_PREVIOUS`.
+- Documentation: the cryptography baseline ([ADR-018](./docs/adr/018-crypto-baseline.md), #13), with every primitive the library uses (algorithm, key size, crate, quantum exposure, path to hybrid post-quantum), the rules new code follows, a check of each rule against the code, and the follow-ups it found (versioned TOTP secrets, an optional SHA-256 TOTP, a vault header scheme, a scheme for record encryption, the SMTP provider note, refusing classical TLS later, a suite for `AUTH_OPAQUE_SETUP`, one constant-time helper). No code changes.
 
 ### Changed
 
