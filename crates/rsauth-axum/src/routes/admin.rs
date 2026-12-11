@@ -236,8 +236,9 @@ pub(crate) async fn unlock(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Approves a pending account (one that a first sign-in with an identity provider created), so
-/// it can use the application. An account that is not pending is returned unchanged.
+/// Approves a pending account, so it can use the application. While self-signup is on, the
+/// person is told by mail and the account's approval links stop working. An account that is not
+/// pending is returned unchanged.
 #[utoipa::path(
     post,
     path = "/admin/users/{id}/approve",
@@ -258,8 +259,52 @@ pub(crate) async fn approve(
     user: AuthUser,
     IdPath(id): IdPath,
 ) -> Result<Details<UserResponse>, HttpError> {
-    let account = state.admin().approve(&user, UserId::from(id)).await?;
+    let id = UserId::from(id);
+    let account = match state.auth().signup() {
+        Some(signup) => {
+            // The administrator check of `AdminService` first.
+            state.admin().get(&user, id).await?;
+            let decided = signup.approve(id).await?;
+            tokio::spawn(decided.notice.send());
+            decided.user
+        }
+        None => state.admin().approve(&user, id).await?,
+    };
     Ok(details(to_user(&account)))
+}
+
+/// Rejects a pending account: deletes it. While self-signup is on, the person is told by mail.
+/// An account that is not pending is refused (delete it instead).
+#[utoipa::path(
+    post,
+    path = "/admin/users/{id}/reject",
+    operation_id = "rsauth_reject_user",
+    tag = "rsauth.admin",
+    security(("bearerAuth" = [])),
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 204, description = "Rejected and deleted"),
+        (status = 400, description = "Malformed id (`VALIDATION_ERROR`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator, or the account is not pending (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 404, description = "No such account (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn reject(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    IdPath(id): IdPath,
+) -> Result<StatusCode, HttpError> {
+    let id = UserId::from(id);
+    state.admin().get(&user, id).await?;
+    match state.auth().signup() {
+        Some(signup) => {
+            let decided = signup.reject(id).await?;
+            tokio::spawn(decided.notice.send());
+        }
+        None => state.auth().reject(id).await?,
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Deletes the account with its sessions. Application rows that reference `auth.users (id)`

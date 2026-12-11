@@ -11,6 +11,7 @@ mod mfa;
 mod oidc;
 mod opaque;
 mod recovery;
+mod signup;
 mod support;
 mod vault;
 mod webauthn;

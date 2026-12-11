@@ -46,7 +46,7 @@ fn input(email: &str, note: &str) -> SignupInput {
 /// and reject tokens from the mail to the administrator.
 async fn requested(harness: &Harness, username: &str) -> (Principal, String, String) {
     let signed = harness.register(username).await.expect("pending");
-    let principal = pending(&harness, &signed).await;
+    let principal = pending(harness, &signed).await;
     let notice = service(harness)
         .request(
             &principal,

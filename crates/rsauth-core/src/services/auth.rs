@@ -336,6 +336,27 @@ impl AuthService {
         Ok(user)
     }
 
+    /// Rejects a pending account, without a signed-in caller: deletes it. `Forbidden` for an
+    /// account that is not pending, `NotFound` when it does not exist. With self-signup on,
+    /// `SignupService::reject` does the same and also tells the person.
+    pub async fn reject(&self, id: UserId) -> AuthResult<()> {
+        let user = self
+            .users
+            .get(id)
+            .await?
+            .ok_or(AuthError::not_found("User"))?;
+        if !user.is_pending() {
+            return Err(AuthError::forbidden(
+                "This account is not waiting for approval.",
+            ));
+        }
+        if !self.users.delete(id).await? {
+            return Err(AuthError::not_found("User"));
+        }
+        tracing::info!(user_id = %id, "rsauth.user.rejected");
+        Ok(())
+    }
+
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no
     /// longer count, expired email challenges, the records of exchanged OpenID Connect ID tokens
     /// that no longer count, and (while `AUTH_MFA` is on) expired second-step challenges, stale

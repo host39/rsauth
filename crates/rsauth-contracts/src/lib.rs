@@ -18,6 +18,7 @@ pub mod envelopes;
 pub mod error;
 pub mod mfa;
 pub mod opaque;
+pub mod signup;
 pub mod user;
 pub mod vault;
 pub mod webauthn;
@@ -47,6 +48,10 @@ pub use crate::opaque::{
     OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
     OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
     OpaqueUpgradeFinishRequest, OpaqueUpgradeStartRequest, PasswordProtocol,
+};
+pub use crate::signup::{
+    SignupDecisionResponse, SignupReviewResponse, SignupSubmitRequest, SignupTokenRequest,
+    SignupVerdict,
 };
 pub use crate::user::{UserResponse, UserRole};
 pub use crate::vault::{

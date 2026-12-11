@@ -221,6 +221,20 @@ impl SignupService {
             ip = ?client.ip(),
             "rsauth.signup.requested"
         );
+        let links = (
+            self.config.link(approve.expose()),
+            self.config.link(reject.expose()),
+        );
+        self.notify(&user, &request, &links).await
+    }
+
+    /// The approval mails of a stored request, within `AUTH_SIGNUP_PER_HOUR`.
+    async fn notify(
+        &self,
+        user: &User,
+        request: &SignupRequest,
+        links: &(String, String),
+    ) -> AuthResult<Notice> {
         if self.total.check(Some(TOTAL)).is_err() {
             tracing::warn!(user_id = %user.id, "rsauth.signup.notify-limited");
             return Ok(Notice::none());
@@ -233,13 +247,9 @@ impl SignupService {
         if recipients.is_empty() {
             tracing::warn!(user_id = %user.id, "rsauth.signup.no-recipients");
         }
-        let links = (
-            self.config.link(approve.expose()),
-            self.config.link(reject.expose()),
-        );
         let mails = recipients
             .into_iter()
-            .map(|to| self.ask(to, &user, &request, &links))
+            .map(|to| self.ask(to, user, request, links))
             .collect();
         Ok(Notice {
             mailer: Some(self.mailer.clone()),
