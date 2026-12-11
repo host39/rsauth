@@ -199,6 +199,34 @@ pub(crate) async fn unlock(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Clears the account's second factors (authenticator, security keys and passkeys, recovery
+/// codes) and signs out all its sessions, for deployments without self-serve recovery. Mounted
+/// only while `AUTH_MFA_ADMIN_RESET` is on (ADR-015); needs a recent step-up, as every
+/// administrator write.
+#[utoipa::path(
+    delete,
+    path = "/admin/users/{id}/mfa",
+    operation_id = "rsauth_reset_user_mfa",
+    tag = "rsauth.admin",
+    security(("bearerAuth" = [])),
+    params(("id" = Uuid, Path, description = "User id")),
+    responses(
+        (status = 204, description = "Reset; the account's sessions ended"),
+        (status = 400, description = "Malformed id (`VALIDATION_ERROR`)", body = ErrorResponse),
+        (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up (`STEP_UP_REQUIRED`)", body = ErrorResponse),
+        (status = 403, description = "Not an administrator, or the administrator's own account (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 404, description = "No such account (`ENTITY_NOT_FOUND`)", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn reset_mfa(
+    State(state): State<AuthState>,
+    user: AuthUser,
+    IdPath(id): IdPath,
+) -> Result<StatusCode, HttpError> {
+    state.mfa()?.reset(&user, UserId::from(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Approves a pending account, so it can use the application. While self-signup is on, the
 /// person is told by mail and the account's approval links stop working. An account that is not
 /// pending is returned unchanged.

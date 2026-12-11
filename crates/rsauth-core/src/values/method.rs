@@ -9,7 +9,8 @@ use crate::error::AuthError;
 /// password and then uses an opaque session token; `microsoft` presents a Microsoft Entra ID
 /// access token on every request; `oidc` exchanges an OpenID Connect ID token once for an opaque
 /// session token; `email` redeems a code or link mailed to a verified address for an opaque
-/// session token. More come later, so match with a wildcard arm.
+/// session token; `passkey` signs in with a discoverable WebAuthn credential that verifies the
+/// user (ADR-015), a session at `aal2` on its own. More come later, so match with a wildcard arm.
 ///
 /// `totp`, `recovery_code`, and `webauthn` are second factors (ADR-008, ADR-009), not sign-in methods
 /// ([`AuthMethod::is_factor`]): they appear only in a session's `methods`, after the method it
@@ -24,6 +25,9 @@ pub enum AuthMethod {
     Microsoft,
     Oidc,
     Email,
+    /// A discoverable security key or passkey that verified the user, without a username
+    /// (ADR-015). Not a second factor: it signs in on its own, at `aal2`.
+    Passkey,
     /// A code from an authenticator app, as the second step of a sign-in or a step-up.
     Totp,
     /// A single-use recovery code, as the second step of a sign-in or a step-up.
@@ -51,6 +55,7 @@ impl AuthMethod {
             Self::Microsoft => "microsoft",
             Self::Oidc => "oidc",
             Self::Email => "email",
+            Self::Passkey => "passkey",
             Self::Totp => "totp",
             Self::RecoveryCode => "recovery_code",
             Self::WebAuthn => "webauthn",
@@ -78,9 +83,10 @@ impl FromStr for AuthMethod {
             "microsoft" => Ok(Self::Microsoft),
             "oidc" => Ok(Self::Oidc),
             "email" => Ok(Self::Email),
+            "passkey" => Ok(Self::Passkey),
             _ => Err(AuthError::validation(
                 "method",
-                "Sign-in method must be password, microsoft, oidc, or email.",
+                "Sign-in method must be password, microsoft, oidc, email, or passkey.",
             )),
         }
     }
@@ -158,6 +164,11 @@ mod tests {
             AuthMethod::Email
         );
         assert_eq!(AuthMethod::Email.to_string(), "email");
+        assert_eq!(
+            "passkey".parse::<AuthMethod>().expect("known"),
+            AuthMethod::Passkey
+        );
+        assert_eq!(AuthMethod::Passkey.to_string(), "passkey");
         assert_eq!("aal1".parse::<Assurance>().expect("known"), Assurance::Aal1);
         assert_eq!(Assurance::Aal1.to_string(), "aal1");
         assert_eq!("aal2".parse::<Assurance>().expect("known"), Assurance::Aal2);
@@ -183,7 +194,8 @@ mod tests {
     #[test]
     fn stored_unknown_values_read_as_the_lowest() {
         assert_eq!(AuthMethod::stored("password"), Some(AuthMethod::Password));
-        assert_eq!(AuthMethod::stored("passkey"), None);
+        assert_eq!(AuthMethod::stored("passkey"), Some(AuthMethod::Passkey));
+        assert_eq!(AuthMethod::stored("saml"), None);
         assert_eq!(Assurance::stored("aal1"), Assurance::Aal1);
         assert_eq!(Assurance::stored("aal2"), Assurance::Aal2);
         assert_eq!(Assurance::stored("aal3"), Assurance::Aal1);
@@ -191,7 +203,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_values() {
-        assert!("passkey".parse::<AuthMethod>().is_err());
+        assert!("saml".parse::<AuthMethod>().is_err());
         assert!("aal3".parse::<Assurance>().is_err());
     }
 }

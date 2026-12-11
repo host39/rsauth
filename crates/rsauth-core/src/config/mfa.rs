@@ -18,6 +18,7 @@ pub(crate) const CHALLENGE_MINUTES: &str = "AUTH_MFA_CHALLENGE_MINUTES";
 pub(crate) const TOTP_SKEW: &str = "AUTH_MFA_TOTP_SKEW";
 pub(crate) const MAX_FAILURES: &str = "AUTH_MFA_MAX_FAILURES";
 pub(crate) const LOCK_MINUTES: &str = "AUTH_MFA_LOCK_MINUTES";
+pub(crate) const ADMIN_RESET: &str = "AUTH_MFA_ADMIN_RESET";
 
 /// The issuer authenticator apps show unless `AUTH_MFA_ISSUER` names another.
 pub const DEFAULT_ISSUER: &str = "RsAuth";
@@ -80,6 +81,8 @@ pub struct MfaConfig {
     /// Security keys and passkeys as a second factor (`AUTH_MFA_WEBAUTHN`), with their relying
     /// party; `None` while they are off.
     webauthn: Option<WebAuthnConfig>,
+    /// Whether an administrator may clear another account's factors (`AUTH_MFA_ADMIN_RESET`).
+    admin_reset: bool,
 }
 
 impl MfaConfig {
@@ -102,6 +105,7 @@ impl MfaConfig {
                 max_failures: DEFAULT_MAX_FAILURES,
                 lock: TimeDelta::minutes(DEFAULT_LOCK_MINUTES.into()),
                 webauthn: None,
+                admin_reset: false,
             },
         }
     }
@@ -134,10 +138,22 @@ impl MfaConfig {
         self.required_roles.contains(&role)
     }
 
-    /// Whether sign-in with `method` gets a second step. Password and email sign-in do;
-    /// Microsoft and OpenID Connect sign-in leave it to the identity provider.
+    /// Whether two-factor authentication covers sign-in with `method`: password and email
+    /// sign-in get a second step, and passkey sign-in is one already (`aal2`, ADR-015), so their
+    /// sessions manage factors and step up. Microsoft and OpenID Connect sign-in leave it to the
+    /// identity provider.
     pub fn covers(&self, method: AuthMethod) -> bool {
-        matches!(method, AuthMethod::Password | AuthMethod::Email)
+        matches!(
+            method,
+            AuthMethod::Password | AuthMethod::Email | AuthMethod::Passkey
+        )
+    }
+
+    /// Whether an administrator may clear another account's second factors
+    /// (`AUTH_MFA_ADMIN_RESET`, ADR-015). Default `false`: no administrator reset, only
+    /// self-serve recovery (recovery codes, password recovery by email).
+    pub fn admin_reset(&self) -> bool {
+        self.admin_reset
     }
 
     /// How long a sign-in challenge works (`AUTH_MFA_CHALLENGE_MINUTES`). Default 5 minutes.
@@ -202,6 +218,7 @@ impl MfaConfig {
         let skew = reader.count(TOTP_SKEW, DEFAULT_SKEW, MAX_SKEW);
         let failures = reader.number(MAX_FAILURES, DEFAULT_MAX_FAILURES, MAX_FAILURES_LIMIT);
         let lock = reader.number(LOCK_MINUTES, DEFAULT_LOCK_MINUTES, MAX_LOCK_MINUTES);
+        let admin_reset = reader.flag(ADMIN_RESET, false);
         // The relying party is read only while security keys are on.
         let webauthn = reader
             .flag(WEBAUTHN, false)
@@ -211,7 +228,8 @@ impl MfaConfig {
             .challenge_ttl(TimeDelta::minutes(challenge.into()))
             .skew(skew)
             .max_failures(failures)
-            .lock(TimeDelta::minutes(lock.into()));
+            .lock(TimeDelta::minutes(lock.into()))
+            .admin_reset(admin_reset);
         if let Some(previous) = previous {
             builder = builder.previous_key(previous);
         }
@@ -313,6 +331,13 @@ impl MfaBuilder {
     #[must_use]
     pub fn webauthn(mut self, webauthn: WebAuthnConfig) -> Self {
         self.config.webauthn = Some(webauthn);
+        self
+    }
+
+    /// Lets an administrator clear another account's second factors (`AUTH_MFA_ADMIN_RESET`).
+    #[must_use]
+    pub fn admin_reset(mut self, on: bool) -> Self {
+        self.config.admin_reset = on;
         self
     }
 

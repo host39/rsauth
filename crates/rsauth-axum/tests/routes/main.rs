@@ -10,6 +10,7 @@ mod methods;
 mod mfa;
 mod oidc;
 mod opaque;
+mod passkey;
 mod recovery;
 mod signup;
 mod support;

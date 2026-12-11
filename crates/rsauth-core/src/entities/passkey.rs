@@ -13,7 +13,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 
 use crate::error::{AuthError, AuthResult};
-use crate::values::{PasskeyId, UserId, base64};
+use crate::values::{PasskeyId, TokenHash, UserId, base64};
 
 /// Security keys and passkeys an account may register.
 pub const MAX_PASSKEYS: usize = 10;
@@ -52,8 +52,12 @@ pub struct Passkey {
     /// Whether the credential is discoverable (a resident key), as the browser reported it
     /// (`credProps.rk`); `None` when it did not say. Passkey sign-in uses discoverable ones.
     pub discoverable: Option<bool>,
-    /// The WebAuthn user handle the credential was created with.
+    /// The WebAuthn user handle the credential was created with: the account's random handle
+    /// (ADR-015; keys registered before it carry the account id's 16 bytes).
     pub user_handle: Vec<u8>,
+    /// Whether the key signs in on its own (`passkey` in `AUTH_METHODS`, ADR-015): registered
+    /// as a sign-in passkey, discoverable and with the user verified.
+    pub sign_in: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -161,21 +165,47 @@ pub struct CreationOptions {
     pub exclude: Vec<KeyDescriptor>,
     /// Whether user verification (a PIN or biometric) is required; otherwise preferred.
     pub user_verification: bool,
+    /// Whether the credential must be discoverable (a sign-in passkey, ADR-015); otherwise
+    /// preferred.
+    pub resident_key: bool,
     pub timeout_ms: u32,
 }
 
 impl CreationOptions {
     /// `attestation`: RsAuth trusts no attestation, so it asks for none.
     pub const ATTESTATION: &'static str = "none";
-    /// `authenticatorSelection.residentKey`: discoverable credentials are preferred, so passkey
-    /// sign-in can use them later; `requireResidentKey` is `false`.
-    pub const RESIDENT_KEY: &'static str = "preferred";
     /// `extensions.credProps`: the browser reports whether the credential is discoverable.
     pub const CRED_PROPS: bool = true;
 
     /// `authenticatorSelection.userVerification`: `required` or `preferred`.
     pub fn verification(&self) -> &'static str {
         verification(self.user_verification)
+    }
+
+    /// `authenticatorSelection.residentKey`: `required` for a sign-in passkey, otherwise
+    /// `preferred` (discoverable credentials are preferred, so they can sign in later);
+    /// `requireResidentKey` repeats it as a boolean.
+    pub fn resident(&self) -> &'static str {
+        verification(self.resident_key)
+    }
+}
+
+/// The server side of a passkey sign-in ceremony (ADR-015): the challenge sent to the browser,
+/// with no account yet (usernameless), stored by the SHA-256 hash of the token the client holds.
+/// Taken once; it lasts as long as a WebAuthn ceremony.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PasskeyChallenge {
+    pub token_hash: TokenHash,
+    /// The random challenge the browser signs (32 bytes).
+    pub challenge: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl PasskeyChallenge {
+    /// Whether the challenge still works at `at`.
+    pub fn is_open(&self, at: DateTime<Utc>) -> bool {
+        at < self.expires_at
     }
 }
 

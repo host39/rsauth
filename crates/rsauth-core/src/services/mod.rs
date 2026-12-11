@@ -8,6 +8,7 @@
 //! `LoginGuard` is the account lockout and per-IP failure limit of password sign-in; and
 //! `RateLimiter` limits the public routes. `VaultService` keeps end-to-end encryption keys while
 //! `AUTH_VAULT` is on, and `MfaService` the second factors while `AUTH_MFA` is on.
+//! `PasskeyService` signs in with a discoverable passkey while `passkey` is enabled.
 
 mod admin;
 mod auth;
@@ -21,6 +22,7 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
+mod passkey;
 mod sessions;
 mod setup;
 mod shared;
@@ -34,13 +36,14 @@ pub use crate::services::email::{Delivery, EmailService, RecoveryService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
     Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, OidcProvider, OpaqueChange, OpaqueStep,
-    SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
+    PasskeyStart, SetupStatus, SignIn, SignedIn, TotpSetup, UserChanges,
 };
 pub use crate::services::limiter::RateLimiter;
 pub use crate::services::mfa::MfaService;
 pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
 pub use crate::services::opaque::OpaqueService;
+pub use crate::services::passkey::PasskeyService;
 pub use crate::services::sessions::SessionService;
 pub use crate::services::signup::{Decided, Notice, Review, SignupInput, SignupService};
 pub use crate::services::vault::{

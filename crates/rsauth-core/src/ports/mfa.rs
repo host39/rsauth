@@ -132,6 +132,12 @@ pub trait MfaRepository: Send + Sync {
     /// before `stale` ([`Lockout::is_stale`]); returns how many rows. A record that locked keeps
     /// its lockout count, which doubles the next lock, until a correct factor clears it.
     async fn purge(&self, expired: DateTime<Utc>, stale: DateTime<Utc>) -> AuthResult<u64>;
+
+    /// Clears every second factor of the account in one transaction (an administrator's reset,
+    /// `AUTH_MFA_ADMIN_RESET`, ADR-015): its authenticator (confirmed or not), security keys and
+    /// sign-in passkeys, recovery codes, challenges, ceremonies, and second-step failures.
+    /// Returns how many authenticators and keys it deleted.
+    async fn reset(&self, user: UserId) -> AuthResult<u64>;
 }
 
 /// The cryptography of two-factor authentication, implemented by `MfaCipher` in

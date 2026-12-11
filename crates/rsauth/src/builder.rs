@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
-    MicrosoftService, OidcService, OpaqueService, Ports, RateLimiter, RecoveryService,
-    SessionService, SignupService, VaultService,
+    MicrosoftService, OidcService, OpaqueService, PasskeyService, Ports, RateLimiter,
+    RecoveryService, SessionService, SignupService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -148,6 +148,11 @@ impl RsAuth {
     /// Two-factor authentication (ADR-008), while `AUTH_MFA` is on.
     pub fn mfa(&self) -> Option<&Arc<MfaService>> {
         self.auth.mfa()
+    }
+
+    /// Passkey sign-in (ADR-015), while `passkey` is enabled (which needs `AUTH_MFA_WEBAUTHN`).
+    pub fn passkey(&self) -> Option<&Arc<PasskeyService>> {
+        self.auth.passkey()
     }
 
     /// The sessions of password, OpenID Connect, and email sign-in (the caller's list, sign-out,

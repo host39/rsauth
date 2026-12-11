@@ -546,6 +546,37 @@ impl MfaRepository for SqlxMfaRepository {
         Ok(done.rows_affected() > 0)
     }
 
+    /// One transaction under the account's factor lock.
+    async fn reset(&self, user: UserId) -> AuthResult<u64> {
+        const KEY: &str = "rsauth.mfa.reset.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        lock_factors(&mut tx, user, KEY).await?;
+        let mut removed = 0;
+        for (statement, counts) in [
+            ("DELETE FROM auth.totp_factors WHERE user_id = $1", true),
+            ("DELETE FROM auth.passkeys WHERE user_id = $1", true),
+            ("DELETE FROM auth.recovery_codes WHERE user_id = $1", false),
+            ("DELETE FROM auth.mfa_challenges WHERE user_id = $1", false),
+            (
+                "DELETE FROM auth.webauthn_challenges WHERE user_id = $1",
+                false,
+            ),
+            ("DELETE FROM auth.mfa_failures WHERE user_id = $1", false),
+        ] {
+            let rows = sqlx::query(statement)
+                .bind(user.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .map_err(internal(KEY))?
+                .rows_affected();
+            if counts {
+                removed += rows;
+            }
+        }
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(removed)
+    }
+
     async fn purge(&self, expired: DateTime<Utc>, stale: DateTime<Utc>) -> AuthResult<u64> {
         const KEY: &str = "rsauth.mfa.purge.failed";
         let challenges = sqlx::query("DELETE FROM auth.mfa_challenges WHERE expires_at <= $1")

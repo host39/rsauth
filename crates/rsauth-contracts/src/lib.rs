@@ -56,11 +56,12 @@ pub use crate::vault::{
     VaultNextResponse, VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
 };
 pub use crate::webauthn::{
-    PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
-    WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
-    WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
-    WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
-    WebAuthnExtensionResults, WebAuthnPrfOutputs, WebAuthnRegisterBeginRequest,
-    WebAuthnRegisterRequest, WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions,
-    WebAuthnStepUpRequest, WebAuthnUser, WebAuthnVerifyRequest,
+    PUBLIC_KEY, PasskeyBeginResponse, PasskeyFinishRequest, PasskeyRenameRequest, PasskeyResponse,
+    WebAuthnAssertionResponse, WebAuthnAttestationResponse, WebAuthnAuthentication,
+    WebAuthnAuthenticatorSelection, WebAuthnBeginRequest, WebAuthnCreationExtensions,
+    WebAuthnCreationOptions, WebAuthnCredentialDescriptor, WebAuthnCredentialParameters,
+    WebAuthnCredentialProperties, WebAuthnExtensionResults, WebAuthnPrfOutputs,
+    WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest, WebAuthnRegistration,
+    WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest, WebAuthnUser,
+    WebAuthnVerifyRequest,
 };

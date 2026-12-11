@@ -1341,8 +1341,8 @@ Generate recovery codes right after the first key is registered (`mfa().generate
 
 | Operation | Method | Route (axum) |
 | --- | --- | --- |
-| Start registering a key | `mfa().register_options(&principal)`, returns `CreationOptions` | `POST /auth/mfa/webauthn/register/begin` |
-| Finish registering | `mfa().register(&principal, &attestation, label)`, returns `Passkey` | `POST /auth/mfa/webauthn/register/finish` (`201`) |
+| Start registering a key | `mfa().register_options(&principal, passkey)`, returns `CreationOptions` (`passkey`: a sign-in passkey, see below) | `POST /auth/mfa/webauthn/register/begin` |
+| Finish registering | `mfa().register(&principal, &attestation, label, passkey)`, returns `Passkey` | `POST /auth/mfa/webauthn/register/finish` (`201`) |
 | Enroll a key through an enrollment challenge | `mfa().enroll_options(&challenge, &client)` and `mfa().enroll_key(&challenge, &attestation, label, &client)` | the same routes with `challenge` |
 | Second step of sign-in | `mfa().sign_in_options(&challenge, &client)`, then `mfa().verify(&challenge, &assertion, &client)` | `POST /auth/mfa/webauthn/begin` and `/finish` |
 | Step-up, or the fresh factor of a change | `mfa().step_up_options(&principal)`, then `mfa().step_up(&principal, &assertion, &client)` or the change with `&assertion` | `POST /auth/mfa/step-up/webauthn/begin` and `/finish`, or `credential` in the change's body |
@@ -1382,7 +1382,7 @@ const session = signInBodySchema.parse(
 
 For a step-up or a change, POST to `authRoutes.webauthnStepUpBegin`, run `navigator.credentials.get` the same way, and send `{ credential }` to `authRoutes.webauthnStepUpFinish` or as the body of the change (for example `DELETE authRoutes.passkey(id)`). Each begin call opens one ceremony for 5 minutes; a newer begin of the same kind replaces it, and a finish without an open ceremony answers `INVALID_CODE`. When the options were extended with the vault's PRF inputs ("One touch for sign-in and unlock" above), send `splitCredential(credential).body` instead of `toJSON()`: a credential that carries PRF results answers `VALIDATION_ERROR`.
 
-**Without axum.** Turn on the facade's `contracts` feature: it converts the core's options into the WebAuthn Level 3 JSON the browser expects (`WebAuthnCreationOptions::from(&options)`, `WebAuthnRequestOptions::from(&options)`, with the core's policy: `attestation: "none"`, `residentKey: "preferred"`, the `credProps` extension, `userVerification: "preferred"`), and the browser's JSON back into core types with `Attestation::try_from(&credential)` and `Assertion::try_from(&credential)`. Those run the same shape checks as the axum routes (`type` is `public-key`, `id` equals `rawId`, no PRF results: `check_credential` and `check_prf`) and decode the base64url fields with their size limits, failing with `VALIDATION_ERROR` on the field. `PasskeyResponse::from(&key)` lists a key.
+**Without axum.** Turn on the facade's `contracts` feature: it converts the core's options into the WebAuthn Level 3 JSON the browser expects (`WebAuthnCreationOptions::from(&options)`, `WebAuthnRequestOptions::from(&options)`, with the core's policy: `attestation: "none"`, `residentKey: "preferred"` (`"required"` for a sign-in passkey), the `credProps` extension, `userVerification: "preferred"`), and the browser's JSON back into core types with `Attestation::try_from(&credential)` and `Assertion::try_from(&credential)`. Those run the same shape checks as the axum routes (`type` is `public-key`, `id` equals `rawId`, no PRF results: `check_credential` and `check_prf`) and decode the base64url fields with their size limits, failing with `VALIDATION_ERROR` on the field. `PasskeyResponse::from(&key)` lists a key.
 
 ```rust,ignore
 use rsauth::contracts::{
@@ -1393,12 +1393,13 @@ use rsauth::{Assertion, Attestation};
 
 let mfa = auth.mfa().expect("mfa on");
 // Registration: answer the begin request with the options JSON.
-let options = mfa.register_options(&principal).await?;
+let options = mfa.register_options(&principal, false).await?;
 let json = serde_json::to_value(WebAuthnCreationOptions::from(&options))?;
 // The finish request: `{ "credential": credential.toJSON(), "label": "..." }`.
 let body: WebAuthnRegisterRequest = serde_json::from_slice(&request_body)?;
 let response = Attestation::try_from(&body.credential)?;
-let key = mfa.register(&principal, &response, body.label.as_deref()).await?;
+let passkey = body.passkey.unwrap_or(false);
+let key = mfa.register(&principal, &response, body.label.as_deref(), passkey).await?;
 let listed = PasskeyResponse::from(&key);
 
 // Second step of sign-in.
@@ -1409,16 +1410,62 @@ let assertion = Assertion::try_from(&body.credential)?;
 let signed = mfa.verify(&body.challenge, &assertion, &client).await?;
 ```
 
-Without the `contracts` feature, read the JSON yourself, call `rsauth::check_credential(kind, id, raw_id)` first, then `Attestation::decode` or `Assertion::decode` with the base64url text fields, and build the options JSON from `CreationOptions` and `RequestOptions` with `rsauth::base64url::encode` for the binary fields and the policy constants `CreationOptions::ATTESTATION`, `CreationOptions::RESIDENT_KEY`, `CreationOptions::CRED_PROPS`, and `options.verification()`.
+Without the `contracts` feature, read the JSON yourself, call `rsauth::check_credential(kind, id, raw_id)` first, then `Attestation::decode` or `Assertion::decode` with the base64url text fields, and build the options JSON from `CreationOptions` and `RequestOptions` with `rsauth::base64url::encode` for the binary fields and the policy constants `CreationOptions::ATTESTATION`, `CreationOptions::CRED_PROPS`, `options.resident()`, `options.resident_key`, and `options.verification()`.
 
 In tests, `rsauth::testing::FakeKeys` stands in for the verifier (it is what `Fakes::new().ports()` wires): `FakeKeys::attestation` and `FakeKeys::assertion` build responses for a challenge, and `RsAuthBuilder::webauthn_verifier` (feature `testing`) uses it against a real database.
+
+### Passkey Sign-In
+
+With `passkey` in `AUTH_METHODS`, a passkey that verifies the user signs in on its own, without a username, for a session with `methods` `{passkey}` at `aal2` (no second step) ([ADR-015](./adr/015-passkey-sign-in.md)). It needs the security keys above (`AUTH_MFA=true`, `AUTH_MFA_WEBAUTHN=true`); configuration names `AUTH_MFA_WEBAUTHN` otherwise. The migration `20261217120000_add_passkey_sign_in` runs with `rsauth::migrate`.
+
+```sh
+AUTH_METHODS=password,passkey
+AUTH_MFA=true
+AUTH_MFA_WEBAUTHN=true
+```
+
+1. **Register.** While signed in, register a key with `passkey: true` (`mfa().register_options(&principal, true)` and `mfa().register(&principal, &attestation, label, true)`, or `{ "passkey": true }` in both register bodies). The options then require a discoverable credential and user verification. The key is also a second factor for password sign-in. Keys registered without the flag stay second factors; to sign in with one, remove it and register it again with the flag.
+2. **Sign in.** `passkey().begin(&client)` (`POST /auth/passkey/begin`) returns a token and request options without `allowCredentials`; pass them to `navigator.credentials.get` with `mediation: "conditional"` for autofill. `passkey().finish(&token, &assertion, &client)` (`POST /auth/passkey/finish` with `{ token, credential }`) answers like a sign-in, or `401 PASSKEY_REJECTED`. A ceremony lasts 5 minutes and is used once.
+
+```ts
+import { authRoutes, passkeyBeginBodySchema, signInBodySchema } from "@rsauth/contracts";
+
+const begin = passkeyBeginBodySchema.parse(await post(authRoutes.passkeyBegin, {}));
+const asserted = await navigator.credentials.get({
+  mediation: "conditional",
+  publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(begin.data.options),
+});
+if (!(asserted instanceof PublicKeyCredential)) throw new Error("No passkey answered.");
+const session = signInBodySchema.parse(
+  await post(authRoutes.passkeyFinish, { token: begin.data.token, credential: asserted.toJSON() })
+);
+```
+
+**Without axum** (facade features `contracts` and `webauthn`): rate limit both calls with `auth.limiter().check` first, as for every public operation.
+
+```rust,ignore
+use rsauth::contracts::{PasskeyBeginResponse, PasskeyFinishRequest};
+use rsauth::Assertion;
+
+let passkey = auth.passkey().expect("passkey sign-in on");
+// POST begin: answer with the token and the options JSON.
+let start = passkey.begin(&client).await?;
+let json = serde_json::to_value(PasskeyBeginResponse::from(&start))?;
+// POST finish: `{ "token": ..., "credential": credential.toJSON() }`.
+let body: PasskeyFinishRequest = serde_json::from_slice(&request_body)?;
+let assertion = Assertion::try_from(&body.credential)?;
+let signed = passkey.finish(&body.token, &assertion, &client).await?;
+// `signed.token` is a session token like a password sign-in's.
+```
+
+Every failure answers `PASSKEY_REJECTED` (never `MFA_LOCKED`) and counts against the client IP. Only an assertion whose signature verifies but that breaks a rule (user verification, the user handle, a counter that does not rise, a changed backup eligibility) also counts toward the account's second-step lockout; a forged signature or an unknown credential does not, and the lockout never refuses a passkey that passes. Registration requires user verification from the authenticator's signed flags, but "resident key required" rests on the browser's unsigned `credProps.rk` report (a missing report passes), so a key that is not discoverable can be registered and then is never offered for sign-in; it stays a second factor. A disabled account is refused with `FORBIDDEN`, a pending one signs in pending. The vault's PRF results are refused here as everywhere: a client that adds `extensions.prf.eval` to the options must send `splitCredential(credential).body`. `auth.service().purge()` deletes expired ceremonies.
 
 ### Know the Trade-Offs
 
 - **Enrollment-required sign-in trusts the first factor once.** For a role in `AUTH_MFA_REQUIRED_ROLES`, the first sign-in after MFA is on answers an enrollment challenge to whoever knows the password. Someone who stole the password before the owner enrolled can enroll their own authenticator first. Have those accounts enroll soon after you turn MFA on, and watch `rsauth.mfa.enrolled`.
 - **First enrollment from a fresh session needs only a recent sign-in.** An account without a factor enrolls with any session that signed in within `AUTH_RECENT_SIGNIN_MINUTES`; a freshly stolen token, or script injected into the web app, can enroll. Keep the window short and the web app free of injection.
 - **Anyone with a session can hold the second step locked.** Wrong step-up codes count toward the account's lockout like wrong sign-in codes, so whoever holds any session of the account (or knows its password, and so gets challenges) can keep the owner's second step locked, each lock longer than the one before. The owner cannot step up while it lasts, so an administrator's password reset (which revokes every session and challenge of the account) is the way out; the last lock then runs out.
-- **No administrator reset yet.** An opt-in `AUTH_MFA_ADMIN_RESET` is planned. Until then, recovery codes are the only way back for a person who loses the authenticator.
+- **Administrator reset is opt-in.** With `AUTH_MFA_ADMIN_RESET=true`, an administrator with step-up clears another account's second factors (`mfa().reset(&actor, id)`, `DELETE /admin/users/{id}/mfa` with `authRoutes.resetUserMfa(id)`, `204`): its authenticator, keys and passkeys, recovery codes, and open challenges go, every session of the account is revoked, and the server logs `rsauth.mfa.admin-reset` with both account ids. Vault slots stay. Off (the default), recovery codes are the only way back for a person who loses every factor. Confirm who is asking before a reset: afterwards the account is only as strong as its password.
 
 ### Rotate the Key
 

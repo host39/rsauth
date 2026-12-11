@@ -24,3 +24,4 @@ To add a new ADR:
 - [012 - Security Keys and Passkeys as Vault Slots Through WebAuthn PRF](./012-vault-security-keys.md)
 - [013 - Built-In SMTP Mailer and Password Recovery by Email](./013-smtp-mailer.md)
 - [014 - Self-Signup With Administrator Approval](./014-self-signup.md)
+- [015 - Passkey Sign-In and Administrator Reset of Second Factors](./015-passkey-sign-in.md)

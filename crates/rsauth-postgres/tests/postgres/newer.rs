@@ -61,7 +61,7 @@ async fn reads_sessions_with_unknown_methods_and_assurance(pool: PgPool) {
     .await
     .expect("widened the assurance check");
     sqlx::query(
-        "UPDATE auth.sessions SET assurance = 'aal3', methods = '{password,passkey}' WHERE id = $1",
+        "UPDATE auth.sessions SET assurance = 'aal3', methods = '{password,saml}' WHERE id = $1",
     )
     .bind(newer.id.as_uuid())
     .execute(&pool)

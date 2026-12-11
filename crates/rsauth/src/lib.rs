@@ -13,7 +13,8 @@
 //! (`auth.admin()`) hold every operation, along with the end-to-end encryption vault
 //! ([`VaultService`] at `auth.vault()`, while `AUTH_VAULT` is on), two-factor authentication
 //! ([`MfaService`] at `auth.mfa()`, while `AUTH_MFA` is on, with security keys while
-//! `AUTH_MFA_WEBAUTHN` is on too), and
+//! `AUTH_MFA_WEBAUTHN` is on too), passkey sign-in ([`PasskeyService`] at `auth.passkey()`,
+//! while `passkey` is enabled), and
 //! [`bearer`], [`client_ip`], [`AuthError::status`], and [`AuthError::public_message`] read and
 //! answer requests on plain strings, so any HTTP framework (or none) can use them. The axum
 //! adapter (routes, guard layer, extractors), the Microsoft verifier, and the OpenID Connect
@@ -145,6 +146,9 @@ pub use rsauth_core::{
     Decided, MAX_NOTE_CHARS, Notice, Review, SignupBuilder, SignupConfig, SignupInput,
     SignupRequest, SignupService, Verdict,
 };
+/// Passkey sign-in (ADR-015): [`PasskeyService`] at `auth.passkey()` while `passkey` is enabled,
+/// and the start of a sign-in it returns.
+pub use rsauth_core::{PasskeyService, PasskeyStart};
 
 /// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
 /// vault value: `encode`, and a strict `decode` that accepts only the canonical form.
@@ -207,13 +211,14 @@ pub mod contracts {
         OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
     };
     pub use rsauth_contracts::{
-        PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
-        WebAuthnAttestationResponse, WebAuthnAuthentication, WebAuthnAuthenticatorSelection,
-        WebAuthnBeginRequest, WebAuthnCreationExtensions, WebAuthnCreationOptions,
-        WebAuthnCredentialDescriptor, WebAuthnCredentialParameters, WebAuthnCredentialProperties,
-        WebAuthnExtensionResults, WebAuthnPrfOutputs, WebAuthnRegisterBeginRequest,
-        WebAuthnRegisterRequest, WebAuthnRegistration, WebAuthnRelyingParty,
-        WebAuthnRequestOptions, WebAuthnStepUpRequest, WebAuthnUser, WebAuthnVerifyRequest,
+        PUBLIC_KEY, PasskeyBeginResponse, PasskeyFinishRequest, PasskeyRenameRequest,
+        PasskeyResponse, WebAuthnAssertionResponse, WebAuthnAttestationResponse,
+        WebAuthnAuthentication, WebAuthnAuthenticatorSelection, WebAuthnBeginRequest,
+        WebAuthnCreationExtensions, WebAuthnCreationOptions, WebAuthnCredentialDescriptor,
+        WebAuthnCredentialParameters, WebAuthnCredentialProperties, WebAuthnExtensionResults,
+        WebAuthnPrfOutputs, WebAuthnRegisterBeginRequest, WebAuthnRegisterRequest,
+        WebAuthnRegistration, WebAuthnRelyingParty, WebAuthnRequestOptions, WebAuthnStepUpRequest,
+        WebAuthnUser, WebAuthnVerifyRequest,
     };
 
     /// Reading OPAQUE messages (base64url) with the field's name in the error.
@@ -227,7 +232,7 @@ pub mod contracts {
 pub mod ports {
     pub use rsauth_core::{
         ALGORITHMS, Added, Ceremony, CeremonyPurpose, EDDSA, ES256, Expectation, NewCredential,
-        PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
+        PasskeyChallenge, PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
     };
     pub use rsauth_core::{
         Admission, Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,

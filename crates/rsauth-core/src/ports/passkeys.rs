@@ -1,13 +1,15 @@
 //! `PasskeyRepository` (registered keys and ceremonies) and `PasskeyVerifier` (the WebAuthn
 //! checks), needed only while security keys are a second factor (`AUTH_MFA_WEBAUTHN`,
-//! ADR-009). While they are off, neither is ever called.
+//! ADR-009). While they are off, neither is ever called. The calls of passkey sign-in
+//! ([`PasskeyRepository::find`], [`PasskeyRepository::issue`], [`PasskeyRepository::redeem`],
+//! [`PasskeyRepository::purge`], ADR-015) run only while `passkey` is in `AUTH_METHODS`.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::entities::{
     Added, Assertion, Attestation, Ceremony, CeremonyPurpose, Expectation, NewCredential, Passkey,
-    Rejection, Removal, Verified,
+    PasskeyChallenge, Rejection, Removal, Verified,
 };
 use crate::error::AuthResult;
 use crate::values::{PasskeyId, TokenHash, UserId};
@@ -64,6 +66,23 @@ pub trait PasskeyRepository: Send + Sync {
         binding: &[u8],
         at: DateTime<Utc>,
     ) -> AuthResult<Option<Ceremony>>;
+
+    /// The key with this credential id, of any account (passkey sign-in, ADR-015).
+    async fn find(&self, credential_id: &[u8]) -> AuthResult<Option<Passkey>>;
+
+    /// Stores the challenge of a passkey sign-in ceremony, which belongs to no account yet.
+    async fn issue(&self, challenge: &PasskeyChallenge) -> AuthResult<()>;
+
+    /// Takes (deletes and returns) the passkey sign-in challenge with this token hash while it
+    /// is open at `at`; a challenge works once.
+    async fn redeem(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<PasskeyChallenge>>;
+
+    /// Deletes passkey sign-in challenges that expired at or before `before`; returns how many.
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64>;
 }
 
 /// The WebAuthn checks of a registration and an assertion, implemented by `WebAuthnVerifier` in

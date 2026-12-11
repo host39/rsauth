@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
-    MfaService, MicrosoftService, OidcService, OpaqueService, RateLimiter, RecoveryService,
-    SessionService, SignupService, VaultService,
+    MfaService, MicrosoftService, OidcService, OpaqueService, PasskeyService, RateLimiter,
+    RecoveryService, SessionService, SignupService, VaultService,
 };
 
 use crate::guard::Guard;
@@ -103,6 +103,13 @@ impl AuthState {
     pub fn vault(&self) -> AuthResult<&Arc<VaultService>> {
         self.auth.vault().ok_or_else(|| {
             AuthError::forbidden("End-to-end encryption is not enabled on this server.")
+        })
+    }
+
+    /// Passkey sign-in; `MethodDisabled` while it is off (its routes are not mounted then).
+    pub fn passkey(&self) -> AuthResult<&Arc<PasskeyService>> {
+        self.auth.passkey().ok_or(AuthError::MethodDisabled {
+            method: AuthMethod::Passkey.as_str(),
         })
     }
 

@@ -2,8 +2,9 @@
 //! without cryptography. The real checks (signatures, attestation, origins, relying party id
 //! hash) are tested in `rsauth-webauthn`.
 //!
-//! The fake's formats: a registration's client data is `create:` followed by the challenge and
-//! its attestation object is the public key; an assertion's client data is `get:` followed by
+//! The fake's formats: a registration's client data is `create:` followed by the challenge (the
+//! user verified) or `create-unverified:` (the user not verified) and its attestation object is
+//! the public key; an assertion's client data is `get:` followed by
 //! the challenge, its authenticator data has the real layout (32 zero bytes where the relying
 //! party id hash goes, one flags byte with bit 0 user present, bit 2 user verified, bit 3 backup
 //! eligible, and bit 4 backup state, then the signature counter in 4 bytes, big endian), and its
@@ -27,6 +28,15 @@ impl FakeKeys {
             attestation_object: public_key.to_vec(),
             transports: vec!["usb".to_owned()],
             discoverable: Some(true),
+        }
+    }
+
+    /// A registration response as [`FakeKeys::attestation`] whose authenticator did not verify
+    /// the user.
+    pub fn unverified(credential_id: &[u8], public_key: &[u8], challenge: &[u8]) -> Attestation {
+        Attestation {
+            client_data: [b"create-unverified:".as_slice(), challenge].concat(),
+            ..Self::attestation(credential_id, public_key, challenge)
         }
     }
 
@@ -68,12 +78,21 @@ impl PasskeyVerifier for FakeKeys {
         expected: &Expectation<'_>,
         response: &Attestation,
     ) -> Result<NewCredential, Rejection> {
-        let challenge = response
-            .client_data
-            .strip_prefix(b"create:")
-            .ok_or(Rejection::Type)?;
+        let (challenge, user_verified) = match response.client_data.strip_prefix(b"create:") {
+            Some(challenge) => (challenge, true),
+            None => (
+                response
+                    .client_data
+                    .strip_prefix(b"create-unverified:")
+                    .ok_or(Rejection::Type)?,
+                false,
+            ),
+        };
         if challenge != expected.challenge {
             return Err(Rejection::Challenge);
+        }
+        if expected.user_verification && !user_verified {
+            return Err(Rejection::Verification);
         }
         if response.attestation_object.is_empty() || response.credential_id.is_empty() {
             return Err(Rejection::Malformed);
@@ -83,7 +102,7 @@ impl PasskeyVerifier for FakeKeys {
             public_key: response.attestation_object.clone(),
             sign_count: 0,
             aaguid: vec![0; 16],
-            user_verified: false,
+            user_verified,
             backup_eligible: false,
             backup_state: false,
         })

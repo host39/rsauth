@@ -13,8 +13,8 @@ use chrono::{DateTime, Utc};
 use crate::entities::{
     Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
     Lockout, MfaChallenge, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord,
-    OpaqueState, Passkey, Purpose, RegisterPolicy, Removal, Reservation, Session, SignupRequest,
-    Subject, TotpFactor, User, UserPatch, Vault, VaultStatus, Verdict,
+    OpaqueState, Passkey, PasskeyChallenge, Purpose, RegisterPolicy, Removal, Reservation, Session,
+    SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus, Verdict,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -54,6 +54,8 @@ struct State {
     passkeys: Vec<Passkey>,
     /// Security key ceremonies, by account and purpose.
     ceremonies: HashMap<(UserId, CeremonyPurpose), Ceremony>,
+    /// Passkey sign-in ceremonies, by token hash.
+    passkey_challenges: HashMap<TokenHash, PasskeyChallenge>,
     /// OPAQUE records, by account.
     records: HashMap<UserId, OpaqueRecord>,
     /// OPAQUE states between round trips, by token hash.
@@ -180,6 +182,16 @@ impl MemoryStore {
     /// Every stored security key, for assertions.
     pub fn all_passkeys(&self) -> Vec<Passkey> {
         self.state().passkeys.clone()
+    }
+
+    /// The account's second-step failures and lock (the default when none was counted), for
+    /// assertions.
+    pub fn mfa_failures(&self, user: UserId) -> Lockout {
+        self.state()
+            .mfa_failures
+            .get(&user)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Every open or expired security key ceremony, for assertions.
@@ -1275,6 +1287,21 @@ impl crate::ports::MfaRepository for MemoryStore {
             .retain(|_, ceremony| ceremony.expires_at > expired);
         Ok((before - after + ceremonies - state.ceremonies.len()) as u64)
     }
+
+    async fn reset(&self, user: UserId) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let totp = u64::from(state.totp.remove(&user).is_some());
+        let before = state.passkeys.len();
+        state.passkeys.retain(|key| key.user_id != user);
+        let keys = (before - state.passkeys.len()) as u64;
+        state.codes.retain(|(owner, _, _)| *owner != user);
+        state
+            .mfa_challenges
+            .retain(|_, challenge| challenge.user_id != user);
+        state.ceremonies.retain(|(owner, _), _| *owner != user);
+        state.mfa_failures.remove(&user);
+        Ok(totp + keys)
+    }
 }
 
 #[async_trait]
@@ -1411,6 +1438,43 @@ impl PasskeyRepository for MemoryStore {
         } else {
             None
         })
+    }
+
+    async fn find(&self, credential_id: &[u8]) -> AuthResult<Option<Passkey>> {
+        Ok(self
+            .open()?
+            .passkeys
+            .iter()
+            .find(|key| key.credential_id == credential_id)
+            .cloned())
+    }
+
+    async fn issue(&self, challenge: &PasskeyChallenge) -> AuthResult<()> {
+        self.open()?
+            .passkey_challenges
+            .insert(challenge.token_hash, challenge.clone());
+        Ok(())
+    }
+
+    async fn redeem(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<PasskeyChallenge>> {
+        let mut state = self.open()?;
+        Ok(state
+            .passkey_challenges
+            .remove(hash)
+            .filter(|challenge| challenge.is_open(at)))
+    }
+
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        let mut state = self.open()?;
+        let count = state.passkey_challenges.len();
+        state
+            .passkey_challenges
+            .retain(|_, challenge| challenge.expires_at > before);
+        Ok((count - state.passkey_challenges.len()) as u64)
     }
 }
 

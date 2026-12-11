@@ -386,7 +386,7 @@ async fn security_keys_run_without_a_framework() {
         .await
         .expect("verifies");
     // What the browser sends back, as base64url text in `credential.toJSON()`.
-    let options = mfa.register_options(&root).await.expect("options");
+    let options = mfa.register_options(&root, false).await.expect("options");
     let made = FakeKeys::attestation(b"key-1", b"public-1", &options.challenge);
     let response = Attestation::decode(
         &base64::encode(&made.credential_id),
@@ -397,7 +397,7 @@ async fn security_keys_run_without_a_framework() {
     )
     .expect("valid fields");
     let key = mfa
-        .register(&root, &response, Some("Desk key"))
+        .register(&root, &response, Some("Desk key"), false)
         .await
         .expect("registers");
     assert_eq!(key.label, "Desk key");
@@ -497,7 +497,7 @@ async fn security_key_json_runs_without_a_framework() {
         .await
         .expect("verifies");
     let mfa = auth.mfa().expect("two-factor on");
-    let options = mfa.register_options(&root).await.expect("options");
+    let options = mfa.register_options(&root, false).await.expect("options");
     let json = serde_json::to_value(WebAuthnCreationOptions::from(&options)).expect("json");
     assert_eq!(json["attestation"], "none");
     assert_eq!(json["authenticatorSelection"]["residentKey"], "preferred");
@@ -537,7 +537,7 @@ async fn security_key_json_runs_without_a_framework() {
     let response = Attestation::try_from(&browser(&raw_id, "public-key")).expect("valid");
     assert_eq!(response.discoverable, Some(true));
     let key = mfa
-        .register(&root, &response, None)
+        .register(&root, &response, None, false)
         .await
         .expect("registers");
     let options = mfa.step_up_options(&root).await.expect("options");
@@ -778,4 +778,87 @@ async fn the_client_library_and_the_service_agree() {
             .iter()
             .any(|slot| slot.rp_id.as_deref() == Some("vault.example.com"))
     );
+}
+
+/// Passkey sign-in by hand (ADR-015): a sign-in passkey registered through two-factor
+/// authentication, then a usernameless ceremony whose JSON fields are decoded with
+/// `Assertion::decode`, for an `aal2` session without a second step. The verifier is core's
+/// `FakeKeys`.
+#[tokio::test]
+async fn passkey_sign_in_runs_without_a_framework() {
+    use crate::base64url as base64;
+    use crate::{Assertion, AuthMethod, MfaConfig, WebAuthnConfig, check_credential, check_prf};
+    use rsauth_core::testing::{FAKE_PRESENT, FakeKeys};
+
+    let relying_party =
+        WebAuthnConfig::builder("example.com", vec!["https://example.com".to_owned()])
+            .build()
+            .expect("valid relying party");
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Password, AuthMethod::Passkey])
+        .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
+        .mfa(
+            MfaConfig::builder("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                .webauthn(relying_party)
+                .build()
+                .expect("valid"),
+        )
+        .build()
+        .expect("valid config");
+    let auth = RsAuth::builder()
+        .ports(Fakes::new().ports())
+        .config(config)
+        .build()
+        .await
+        .expect("built");
+    let client = ClientInfo::new(Some(ip("192.0.2.1")), "example-agent/1.0");
+    let mfa = auth.mfa().expect("two-factor on");
+    let passkey = auth.passkey().expect("passkey sign-in on");
+    let signed = register(&auth, "root", &client).await;
+    let root = auth
+        .service()
+        .verify(signed.token.expose())
+        .await
+        .expect("verifies");
+    let options = mfa.register_options(&root, true).await.expect("options");
+    assert_eq!(options.resident(), "required");
+    let made = FakeKeys::attestation(b"key-1", b"public-1", &options.challenge);
+    let key = mfa
+        .register(&root, &made, None, true)
+        .await
+        .expect("registers");
+    assert!(key.sign_in);
+
+    // The sign-in page: begin, then `navigator.credentials.get` with the options, then finish.
+    let start = passkey.begin(&client).await.expect("begins");
+    assert!(start.options.allow.is_empty());
+    let asserted = FakeKeys::flagged(
+        b"key-1",
+        b"public-1",
+        &start.options.challenge,
+        1,
+        FAKE_PRESENT | 4,
+    );
+    check_credential("public-key", "a2V5LTE", "a2V5LTE").expect("shape");
+    check_prf(false).expect("no PRF results");
+    let assertion = Assertion::decode(
+        &base64::encode(&asserted.credential_id),
+        &base64::encode(&asserted.client_data),
+        &base64::encode(&asserted.authenticator_data),
+        &base64::encode(&asserted.signature),
+        Some(&base64::encode(&options.user_handle)),
+    )
+    .expect("valid fields");
+    let signed = passkey
+        .finish(start.token.expose(), &assertion, &client)
+        .await
+        .expect("signs in");
+    let caller = auth
+        .service()
+        .verify(signed.token.expose())
+        .await
+        .expect("verifies");
+    assert_eq!(caller.method, AuthMethod::Passkey);
+    assert_eq!(caller.assurance, crate::Assurance::Aal2);
 }

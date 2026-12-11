@@ -7,6 +7,11 @@ import type { WebAuthnRegistration } from "./WebAuthnRegistration";
  */
 export type WebAuthnRegisterRequest = { credential: WebAuthnRegistration, 
 /**
- * What the user calls the key; 1 to 64 characters after trimming, default "Security key".
+ * What the user calls the key; 1 to 64 characters after trimming, default "Security key"
+ * ("Passkey" for a sign-in passkey).
  */
-label?: string, challenge?: string, };
+label?: string, challenge?: string, 
+/**
+ * `true` registers a sign-in passkey, as the begin request asked (ADR-015).
+ */
+passkey?: boolean, };

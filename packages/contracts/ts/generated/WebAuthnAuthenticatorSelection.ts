@@ -5,9 +5,14 @@
  */
 export type WebAuthnAuthenticatorSelection = { 
 /**
- * `preferred`: a discoverable credential (a passkey) when the authenticator can make one.
+ * `preferred`: a discoverable credential (a passkey) when the authenticator can make one;
+ * `required` for a sign-in passkey.
  */
-residentKey: string, requireResidentKey: boolean, 
+residentKey: string, 
+/**
+ * `true` for a sign-in passkey.
+ */
+requireResidentKey: boolean, 
 /**
  * `preferred` or `required`.
  */

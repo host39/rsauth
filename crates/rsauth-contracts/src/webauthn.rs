@@ -1,5 +1,6 @@
 //! DTOs for security keys and passkeys as a second factor (`/auth/mfa/webauthn*`,
-//! `/auth/mfa/step-up/webauthn/*`, ADR-009).
+//! `/auth/mfa/step-up/webauthn/*`, ADR-009) and for passkey sign-in (`/auth/passkey/*`,
+//! ADR-015).
 //!
 //! The options and credentials follow the JSON serialization of WebAuthn Level 3
 //! (`PublicKeyCredentialCreationOptionsJSON`, `PublicKeyCredentialRequestOptionsJSON`,
@@ -22,7 +23,7 @@ use chrono::{DateTime, Utc};
 use rsauth_core::values::base64;
 use rsauth_core::{
     Assertion, Attestation, AuthError, AuthResult, CreationOptions, KeyDescriptor, Passkey,
-    RequestOptions, check_credential, check_prf,
+    PasskeyStart, RequestOptions, check_credential, check_prf,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -51,7 +52,8 @@ pub struct WebAuthnRelyingParty {
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::WebAuthnUser)]
 pub struct WebAuthnUser {
-    /// The user handle: the account id's 16 bytes, base64url.
+    /// The user handle: 32 bytes derived from the account id under the server key, base64url
+    /// (never the account id or the username).
     pub id: String,
     pub name: String,
     pub display_name: String,
@@ -95,8 +97,10 @@ pub struct WebAuthnCredentialDescriptor {
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::WebAuthnAuthenticatorSelection)]
 pub struct WebAuthnAuthenticatorSelection {
-    /// `preferred`: a discoverable credential (a passkey) when the authenticator can make one.
+    /// `preferred`: a discoverable credential (a passkey) when the authenticator can make one;
+    /// `required` for a sign-in passkey.
     pub resident_key: String,
+    /// `true` for a sign-in passkey.
     pub require_resident_key: bool,
     /// `preferred` or `required`.
     pub user_verification: String,
@@ -407,6 +411,10 @@ pub struct WebAuthnStepUpRequest {
 pub struct WebAuthnRegisterBeginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<String>,
+    /// `true` registers a sign-in passkey (ADR-015): a discoverable credential with user
+    /// verification required. Signed in only, while `passkey` is in `AUTH_METHODS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<bool>,
 }
 
 impl fmt::Debug for WebAuthnRegisterBeginRequest {
@@ -414,6 +422,7 @@ impl fmt::Debug for WebAuthnRegisterBeginRequest {
         formatter
             .debug_struct("WebAuthnRegisterBeginRequest")
             .field("challenge", &self.challenge.as_ref().map(|_| REDACTED))
+            .field("passkey", &self.passkey)
             .finish()
     }
 }
@@ -426,11 +435,15 @@ impl fmt::Debug for WebAuthnRegisterBeginRequest {
 #[schema(as = rsauth::WebAuthnRegisterRequest)]
 pub struct WebAuthnRegisterRequest {
     pub credential: WebAuthnRegistration,
-    /// What the user calls the key; 1 to 64 characters after trimming, default "Security key".
+    /// What the user calls the key; 1 to 64 characters after trimming, default "Security key"
+    /// ("Passkey" for a sign-in passkey).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<String>,
+    /// `true` registers a sign-in passkey, as the begin request asked (ADR-015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<bool>,
 }
 
 impl fmt::Debug for WebAuthnRegisterRequest {
@@ -440,6 +453,53 @@ impl fmt::Debug for WebAuthnRegisterRequest {
             .field("credential", &self.credential)
             .field("label", &self.label)
             .field("challenge", &self.challenge.as_ref().map(|_| REDACTED))
+            .field("passkey", &self.passkey)
+            .finish()
+    }
+}
+
+/// `POST /auth/passkey/begin` (ADR-015): the token that names the sign-in ceremony and the
+/// options for `navigator.credentials.get` (no `allowCredentials`, so the browser offers the
+/// site's passkeys; `mediation: "conditional"` works). Send the token back with the assertion.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::PasskeyBeginResponse)]
+pub struct PasskeyBeginResponse {
+    /// Single use; shown once.
+    pub token: String,
+    pub options: WebAuthnRequestOptions,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for PasskeyBeginResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PasskeyBeginResponse")
+            .field("token", &REDACTED)
+            .field("options", &self.options)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// `POST /auth/passkey/finish` (ADR-015): the token of the ceremony and the passkey's assertion
+/// (without PRF results, which a client strips).
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+#[schema(as = rsauth::PasskeyFinishRequest)]
+pub struct PasskeyFinishRequest {
+    pub token: String,
+    pub credential: WebAuthnAuthentication,
+}
+
+impl fmt::Debug for PasskeyFinishRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PasskeyFinishRequest")
+            .field("token", &REDACTED)
+            .field("credential", &self.credential)
             .finish()
     }
 }
@@ -473,6 +533,8 @@ pub struct PasskeyResponse {
     /// Whether the credential is discoverable (a passkey), when the browser said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discoverable: Option<bool>,
+    /// Whether the key signs in on its own (a sign-in passkey, ADR-015).
+    pub sign_in: bool,
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<DateTime<Utc>>,
@@ -490,7 +552,7 @@ impl From<&KeyDescriptor> for WebAuthnCredentialDescriptor {
 }
 
 /// The `PublicKeyCredentialCreationOptionsJSON` of the core's options, with the policy the core
-/// sets ([`CreationOptions::ATTESTATION`], [`CreationOptions::RESIDENT_KEY`],
+/// sets ([`CreationOptions::ATTESTATION`], [`CreationOptions::resident`],
 /// [`CreationOptions::CRED_PROPS`], [`CreationOptions::verification`]). Applications on another
 /// framework serialize it with serde as the axum routes do.
 impl From<&CreationOptions> for WebAuthnCreationOptions {
@@ -517,8 +579,8 @@ impl From<&CreationOptions> for WebAuthnCreationOptions {
             timeout: options.timeout_ms,
             exclude_credentials: options.exclude.iter().map(Into::into).collect(),
             authenticator_selection: WebAuthnAuthenticatorSelection {
-                resident_key: CreationOptions::RESIDENT_KEY.to_owned(),
-                require_resident_key: false,
+                resident_key: options.resident().to_owned(),
+                require_resident_key: options.resident_key,
                 user_verification: options.verification().to_owned(),
             },
             attestation: CreationOptions::ATTESTATION.to_owned(),
@@ -587,6 +649,17 @@ impl TryFrom<&WebAuthnAuthentication> for Assertion {
     }
 }
 
+/// The start of a passkey sign-in as `POST /auth/passkey/begin` answers it.
+impl From<&PasskeyStart> for PasskeyBeginResponse {
+    fn from(start: &PasskeyStart) -> Self {
+        Self {
+            token: start.token.expose().to_owned(),
+            options: WebAuthnRequestOptions::from(&start.options),
+            expires_at: start.expires_at,
+        }
+    }
+}
+
 /// A stored key as the routes list it.
 impl From<&Passkey> for PasskeyResponse {
     fn from(key: &Passkey) -> Self {
@@ -598,6 +671,7 @@ impl From<&Passkey> for PasskeyResponse {
             backup_eligible: key.backup_eligible,
             backup_state: key.backup_state,
             discoverable: key.discoverable,
+            sign_in: key.sign_in,
             created_at: key.created_at,
             last_used_at: key.last_used_at,
         }
@@ -786,6 +860,7 @@ mod tests {
             backup_eligible: true,
             backup_state: false,
             discoverable: None,
+            sign_in: true,
             created_at: DateTime::UNIX_EPOCH,
             last_used_at: None,
         };
@@ -799,8 +874,42 @@ mod tests {
                 "transports": ["usb"],
                 "backupEligible": true,
                 "backupState": false,
+                "signIn": true,
                 "createdAt": "1970-01-01T00:00:00Z",
             })
         );
+    }
+
+    #[test]
+    fn a_passkey_sign_in_hides_its_token() {
+        let begin = PasskeyBeginResponse {
+            token: "c2VjcmV0LXRva2Vu".to_owned(),
+            options: WebAuthnRequestOptions {
+                challenge: "Y2hhbGxlbmdl".to_owned(),
+                timeout: 300_000,
+                rp_id: "example.com".to_owned(),
+                allow_credentials: Vec::new(),
+                user_verification: "required".to_owned(),
+            },
+            expires_at: DateTime::UNIX_EPOCH,
+        };
+        let json = serde_json::to_value(&begin).expect("serializes");
+        assert_eq!(json["options"]["userVerification"], "required");
+        assert_eq!(json["options"]["allowCredentials"], serde_json::json!([]));
+        assert!(json["expiresAt"].is_string());
+        assert!(!format!("{begin:?}").contains("c2VjcmV0LXRva2Vu"));
+        let finish: PasskeyFinishRequest = serde_json::from_value(serde_json::json!({
+            "token": "c2VjcmV0LXRva2Vu",
+            "credential": {
+                "id": "AQID", "rawId": "AQID", "type": "public-key",
+                "response": { "clientDataJSON": "e30", "authenticatorData": "AAAA", "signature": "MEUC" },
+                "clientExtensionResults": {},
+            },
+        }))
+        .expect("parses");
+        assert!(!format!("{finish:?}").contains("c2VjcmV0LXRva2Vu"));
+        let register: WebAuthnRegisterBeginRequest =
+            serde_json::from_value(serde_json::json!({ "passkey": true })).expect("parses");
+        assert_eq!(register.passkey, Some(true));
     }
 }

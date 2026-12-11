@@ -48,7 +48,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 62] = [
+const ORDER: [&str; 63] = [
     METHODS,
     opaque::SETUP,
     opaque::ENROLL_HOURS,
@@ -105,6 +105,7 @@ const ORDER: [&str; 62] = [
     mfa::TOTP_SKEW,
     mfa::MAX_FAILURES,
     mfa::LOCK_MINUTES,
+    mfa::ADMIN_RESET,
     webauthn::WEBAUTHN,
     webauthn::RP_ID,
     webauthn::RP_NAME,
@@ -388,12 +389,23 @@ impl AuthConfig {
             && self.email().and_then(EmailConfig::recovery_url).is_some()
     }
 
-    /// Whether a sign-in method that issues RsAuth sessions (`password`, `oidc`, or `email`) is
-    /// enabled: only then are session tokens looked up and sessions managed.
+    /// Whether a sign-in method that issues RsAuth sessions (`password`, `oidc`, `email`, or
+    /// `passkey`) is enabled: only then are session tokens looked up and sessions managed.
     pub fn sessions(&self) -> bool {
         self.enabled(AuthMethod::Password)
             || self.enabled(AuthMethod::Oidc)
             || self.enabled(AuthMethod::Email)
+            || self.enabled(AuthMethod::Passkey)
+    }
+
+    /// The relying party of passkey sign-in while `passkey` is enabled (ADR-015): the one of
+    /// security keys (`AUTH_MFA_WEBAUTHN`), which passkey sign-in needs, since sign-in passkeys
+    /// are security keys registered for sign-in. `None` while `passkey` is not enabled.
+    pub fn passkey(&self) -> Option<&WebAuthnConfig> {
+        self.mfa
+            .as_ref()
+            .and_then(MfaConfig::webauthn)
+            .filter(|_| self.enabled(AuthMethod::Passkey))
     }
 
     /// Who may register with a password after the first (administrator) account
@@ -665,6 +677,12 @@ impl AuthConfigBuilder {
         let microsoft = !config.enabled(AuthMethod::Microsoft) || config.microsoft.is_some();
         let oidc = !config.enabled(AuthMethod::Oidc) || config.oidc.is_some();
         let email = !config.enabled(AuthMethod::Email) || config.email.is_some();
+        // Sign-in passkeys are security keys registered for sign-in (ADR-015).
+        let passkey = !config.enabled(AuthMethod::Passkey)
+            || config
+                .mfa
+                .as_ref()
+                .is_some_and(|mfa| mfa.webauthn().is_some());
         let checks = [
             (
                 METHODS,
@@ -686,6 +704,7 @@ impl AuthConfigBuilder {
             (oidc::ISSUER, oidc),
             (oidc::CLIENT_ID, oidc),
             (email::LINK_URL, email),
+            (webauthn::WEBAUTHN, passkey),
             (
                 email::RECOVERY_URL,
                 config
@@ -1557,5 +1576,52 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("a-long-enough-setup-token"));
         assert!(debug.contains("***"));
+    }
+    #[test]
+    fn passkey_sign_in_needs_security_keys() {
+        let keys = [
+            ("AUTH_MFA", "true"),
+            ("AUTH_MFA_KEY", MFA_KEY),
+            ("AUTH_MFA_WEBAUTHN", "true"),
+            ("AUTH_WEBAUTHN_RP_ID", "example.com"),
+            ("AUTH_WEBAUTHN_ORIGINS", "https://example.com"),
+        ];
+        assert_eq!(
+            fields(&[("AUTH_METHODS", "passkey")]),
+            ["AUTH_MFA_WEBAUTHN"]
+        );
+        assert_eq!(
+            fields(&[
+                ("AUTH_METHODS", "passkey"),
+                ("AUTH_MFA", "true"),
+                ("AUTH_MFA_KEY", MFA_KEY),
+            ]),
+            ["AUTH_MFA_WEBAUTHN"]
+        );
+        let mut pairs = keys.to_vec();
+        pairs.push(("AUTH_METHODS", "email,passkey"));
+        pairs.push(("AUTH_EMAIL_LINK_URL", "https://example.com/verify"));
+        pairs.push(("AUTH_EMAIL_SECRET", "q7Zt3vLx9Rk2Wm8Pn4Hd6Fj1Bc5Gs0Ya"));
+        let config = AuthConfig::parse(&env(&pairs)).expect("valid");
+        assert!(config.sessions());
+        assert_eq!(
+            config.passkey().map(WebAuthnConfig::rp_id),
+            Some("example.com")
+        );
+        let off = AuthConfig::parse(&env(&keys)).expect("valid");
+        assert!(off.passkey().is_none());
+        assert!(off.mfa().is_some_and(|mfa| !mfa.admin_reset()));
+        let mut reset = keys.to_vec();
+        reset.push(("AUTH_MFA_ADMIN_RESET", "true"));
+        let config = AuthConfig::parse(&env(&reset)).expect("valid");
+        assert!(config.mfa().is_some_and(MfaConfig::admin_reset));
+        assert_eq!(
+            fields(&[
+                ("AUTH_MFA", "true"),
+                ("AUTH_MFA_KEY", MFA_KEY),
+                ("AUTH_MFA_ADMIN_RESET", "maybe"),
+            ]),
+            ["AUTH_MFA_ADMIN_RESET"]
+        );
     }
 }

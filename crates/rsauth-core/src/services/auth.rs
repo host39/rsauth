@@ -1,5 +1,6 @@
 //! `AuthService`: what every sign-in method shares. It holds the services of the enabled methods
-//! ([`OpaqueService`] for passwords, [`MicrosoftService`], [`OidcService`], [`EmailService`]) and nothing of the others, plus
+//! ([`OpaqueService`] for passwords, [`MicrosoftService`], [`OidcService`], [`EmailService`],
+//! [`PasskeyService`]) and nothing of the others, plus
 //! the [`SessionService`] while a method that issues sessions is enabled. It sends each bearer
 //! token to the one place that issues tokens of its shape, and serves what does not depend on the
 //! method: setup status, the caller's account, approval of pending accounts, and account reads
@@ -18,6 +19,7 @@ use crate::services::mfa::MfaService;
 use crate::services::microsoft::MicrosoftService;
 use crate::services::oidc::OidcService;
 use crate::services::opaque::OpaqueService;
+use crate::services::passkey::PasskeyService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
 use crate::services::signup::SignupService;
@@ -38,6 +40,7 @@ pub struct AuthService {
     signup: Option<Arc<SignupService>>,
     vault: Option<Arc<VaultService>>,
     mfa: Option<Arc<MfaService>>,
+    passkey: Option<Arc<PasskeyService>>,
 }
 
 impl AuthService {
@@ -48,7 +51,8 @@ impl AuthService {
     /// [`Ports::identities`], and [`Ports::replays`], and email sign-in [`Ports::emails`],
     /// [`Ports::mailer`], and [`Ports::keyed`]. The vault (`AUTH_VAULT`) needs [`Ports::vaults`] and
     /// [`Ports::digest`], and two-factor authentication (`AUTH_MFA`) [`Ports::mfa`] and
-    /// [`Ports::mfa_crypto`].
+    /// [`Ports::mfa_crypto`]. Passkey sign-in (`passkey`) needs two-factor authentication with
+    /// security keys on (`AUTH_MFA_WEBAUTHN`, [`Ports::passkeys`], [`Ports::webauthn`]).
     /// Sessions are served while password, OpenID Connect, or email sign-in is enabled. The setup token is hashed (or generated
     /// and logged once while no active administrator exists; see `rsauth.setup.token-issued`).
     pub async fn new(ports: Ports, config: AuthConfig) -> AuthResult<Self> {
@@ -89,6 +93,16 @@ impl AuthService {
                 settings,
                 sessions.clone(),
                 setup.clone(),
+                mfa.clone(),
+            )?)),
+            _ => None,
+        };
+        let passkey = match (config.passkey(), &sessions, &mfa) {
+            (Some(settings), Some(sessions), Some(mfa)) => Some(Arc::new(PasskeyService::new(
+                &ports,
+                &config,
+                settings,
+                sessions.clone(),
                 mfa.clone(),
             )?)),
             _ => None,
@@ -141,6 +155,7 @@ impl AuthService {
             signup,
             vault,
             mfa,
+            passkey,
         })
     }
 
@@ -192,7 +207,13 @@ impl AuthService {
         self.mfa.as_ref()
     }
 
-    /// The sessions of password, OpenID Connect, and email sign-in (verification, the caller's list,
+    /// Passkey sign-in (a discoverable passkey that verifies the user, ADR-015), while `passkey`
+    /// is enabled.
+    pub fn passkey(&self) -> Option<&Arc<PasskeyService>> {
+        self.passkey.as_ref()
+    }
+
+    /// The sessions of password, OpenID Connect, email, and passkey sign-in (verification, the caller's list,
     /// sign-out, revocation), while either is enabled.
     pub fn session_service(&self) -> Option<&Arc<SessionService>> {
         self.sessions.as_ref()
@@ -335,7 +356,8 @@ impl AuthService {
     /// longer count, expired email challenges, the records of exchanged OpenID Connect ID tokens
     /// that no longer count, and (while `AUTH_MFA` is on) expired second-step challenges, stale
     /// unconfirmed authenticators, and second-step failures that never locked and no longer
-    /// count, and (while password sign-in is on) expired OPAQUE states and enrollments; returns
+    /// count, (while password sign-in is on) expired OPAQUE states and enrollments, and (while
+    /// passkey sign-in is on) expired passkey sign-in ceremonies; returns
     /// how many rows in all. Applications call it periodically (hourly is
     /// plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
@@ -359,7 +381,11 @@ impl AuthService {
             Some(opaque) => opaque.purge().await?,
             None => 0,
         };
-        Ok(purged + challenges + exchanges + second + states)
+        let ceremonies = match &self.passkey {
+            Some(passkey) => passkey.purge().await?,
+            None => 0,
+        };
+        Ok(purged + challenges + exchanges + second + states + ceremonies)
     }
 }
 

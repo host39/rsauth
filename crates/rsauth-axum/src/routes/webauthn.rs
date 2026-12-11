@@ -168,7 +168,8 @@ pub(crate) async fn step_up_finish(
 
 /// Starts registering a security key: the options for `navigator.credentials.create`. Signed
 /// in (a step-up while the account has a primary factor, otherwise a recent sign-in), or with
-/// the challenge of an enrollment step. The route sits behind the optional guard, so a pending
+/// the challenge of an enrollment step. With `passkey`, signed in only, a sign-in passkey
+/// (ADR-015: a discoverable credential, user verification required). The route sits behind the optional guard, so a pending
 /// account's token is treated as no token.
 #[utoipa::path(
     post,
@@ -181,7 +182,7 @@ pub(crate) async fn step_up_finish(
         (status = 200, description = "Options for `navigator.credentials.create`", body = DetailsResponse<WebAuthnCreationOptions>),
         (status = 400, description = "The account holds 10 security keys (`VALIDATION_ERROR` on `credential`)", body = ErrorResponse),
         (status = 401, description = "No valid token and no challenge (`UNAUTHORIZED`), no recent step-up (`STEP_UP_REQUIRED`) or sign-in (`REAUTH_REQUIRED`), or an unknown, expired, or spent challenge (`INVALID_CODE`)", body = ErrorResponse),
-        (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`)", body = ErrorResponse),
+        (status = 403, description = "No session or a method two-factor authentication does not cover (`FORBIDDEN`), or `passkey` while passkey sign-in is off (`METHOD_DISABLED`)", body = ErrorResponse),
         (status = 429, description = "Too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )
@@ -193,9 +194,11 @@ pub(crate) async fn register_begin(
     JsonBody(body): JsonBody<WebAuthnRegisterBeginRequest>,
 ) -> Result<Details<WebAuthnCreationOptions>, HttpError> {
     let mfa = state.mfa()?;
+    let passkey = body.passkey.unwrap_or(false);
     let options = match (body.challenge, user) {
+        (Some(_), _) if passkey => return Err(signed_in_only().into()),
         (Some(challenge), _) => mfa.enroll_options(&challenge, &client).await?,
-        (None, Some(user)) => mfa.register_options(&user).await?,
+        (None, Some(user)) => mfa.register_options(&user, passkey).await?,
         (None, None) => return Err(AuthError::Unauthorized.into()),
     };
     Ok(details(WebAuthnCreationOptions::from(&options)))
@@ -231,7 +234,9 @@ pub(crate) async fn register_finish(
     let mfa = state.mfa()?;
     let attestation = Attestation::try_from(&body.credential)?;
     let label = body.label.as_deref();
+    let passkey = body.passkey.unwrap_or(false);
     match (body.challenge, user) {
+        (Some(_), _) if passkey => Err(signed_in_only().into()),
         (Some(challenge), _) => {
             let signed = mfa
                 .enroll_key(&challenge, &attestation, label, &client)
@@ -239,11 +244,19 @@ pub(crate) async fn register_finish(
             Ok(details(to_sign_in(&signed)).into_response())
         }
         (None, Some(user)) => {
-            let key = mfa.register(&user, &attestation, label).await?;
+            let key = mfa.register(&user, &attestation, label, passkey).await?;
             Ok((StatusCode::CREATED, details(PasskeyResponse::from(&key))).into_response())
         }
         (None, None) => Err(AuthError::Unauthorized.into()),
     }
+}
+
+/// A sign-in passkey is registered by a signed-in caller, never through an enrollment challenge.
+fn signed_in_only() -> AuthError {
+    AuthError::validation(
+        "passkey",
+        "Register a sign-in passkey while signed in, not with a challenge.",
+    )
 }
 
 /// The caller's security keys, oldest first.
