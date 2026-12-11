@@ -67,9 +67,9 @@ import type { SignInResponse } from "#generated/SignInResponse";
 import type { SignupDecisionResponse } from "#generated/SignupDecisionResponse";
 import type { SignupReviewResponse } from "#generated/SignupReviewResponse";
 import type { SignupSubmitRequest } from "#generated/SignupSubmitRequest";
+import type { Signups } from "#generated/Signups";
 import type { SignupTokenRequest } from "#generated/SignupTokenRequest";
 import type { SignupVerdict } from "#generated/SignupVerdict";
-import type { Signups } from "#generated/Signups";
 import type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 import type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 import type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -148,9 +148,9 @@ export type { SignInResponse } from "#generated/SignInResponse";
 export type { SignupDecisionResponse } from "#generated/SignupDecisionResponse";
 export type { SignupReviewResponse } from "#generated/SignupReviewResponse";
 export type { SignupSubmitRequest } from "#generated/SignupSubmitRequest";
+export type { Signups } from "#generated/Signups";
 export type { SignupTokenRequest } from "#generated/SignupTokenRequest";
 export type { SignupVerdict } from "#generated/SignupVerdict";
-export type { Signups } from "#generated/Signups";
 export type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 export type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 export type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -579,10 +579,7 @@ export const signupTokenRequestSchema = z.object({
 }) satisfies z.ZodType<SignupTokenRequest>;
 
 /** What an approval link decides. */
-export const signupVerdictSchema = z.enum([
-  "approve",
-  "reject",
-]) satisfies z.ZodType<SignupVerdict>;
+export const signupVerdictSchema = z.enum(["approve", "reject"]) satisfies z.ZodType<SignupVerdict>;
 
 /** `POST /auth/email/confirm`: the code mailed to the caller's new address. */
 export const emailConfirmRequestSchema = z.object({

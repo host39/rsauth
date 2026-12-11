@@ -659,6 +659,7 @@ The first request of someone without an account creates one (role `user`), linke
   ```
 
 - Or an administrator approves in the admin screens: `GET /admin/users` lists accounts with `pending`, and `POST /admin/users/{id}/approve` (`authRoutes.approveUser(id)`) approves one; `POST /admin/users/{id}/reject` (`authRoutes.rejectUser(id)`) deletes one.
+- With `AUTH_MICROSOFT_NEW_ACCOUNTS=active`, new accounts can use the application at once; restrict who may sign in in Entra ID instead.
 
 #### Self-Signup With Approval
 
@@ -671,7 +672,6 @@ With `AUTH_SIGNUP_LINK_URL` set and a mailer ([ADR-014](./adr/014-self-signup.md
 Without axum, call `auth.signup()` (`request`, `review`, `decide`, `approve`, `reject`) and run the returned `Notice::send` after answering.
 
 With Authelia as the only identity provider, new people cannot create the Authelia user they need, since Authelia has no self-registration. Turn on `email` with `AUTH_EMAIL_NEW_ACCOUNTS=pending` next to `oidc`: new people sign up with a magic link and ask for approval, existing Authelia users keep signing in through Authelia.
-- With `AUTH_MICROSOFT_NEW_ACCOUNTS=active`, new accounts can use the application at once; restrict who may sign in in Entra ID instead.
 
 Disabling an account (`PATCH /admin/users/{id}` with `disabled: true`) refuses its next request with `403`, even while its Microsoft token is still valid. Deleting it does not keep the person out: their next token creates a new account (pending by default), so disable instead, or remove them in Entra ID.
 
