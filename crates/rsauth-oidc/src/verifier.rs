@@ -22,12 +22,13 @@ const MAX_HINT_CHARS: usize = 320;
 ///
 /// - the signature: one of [`OidcConfig::algorithms`] (never `none` or HMAC), with the key the
 ///   header's `kid` names in the provider's key set;
-/// - `iss` the configured issuer, exactly;
+/// - `iss` the configured issuer, exactly, or one of [`OidcConfig::aliases`];
 /// - `aud` contains the client id; with several audiences, `azp` must be the client id, and an
 ///   `azp` that is present must always be;
 /// - `exp`, `nbf`, and `iat` with [`OidcConfig::clock_skew`], and `iat` no older than
 ///   [`OidcConfig::max_age`];
-/// - `sub`, 1 to 255 characters without control characters.
+/// - `sub`, 1 to 255 characters without control characters;
+/// - `hd` one of [`OidcConfig::domains`] (in any letter case), when any are configured.
 ///
 /// The `nonce` claim is returned with the identity; `OidcService` compares it with the client's.
 /// Any failure is `AuthError::Unauthorized`, logged at debug level as
@@ -36,6 +37,8 @@ const MAX_HINT_CHARS: usize = 320;
 pub struct OidcVerifier {
     keys: Keys,
     issuer: String,
+    aliases: Vec<String>,
+    domains: Vec<String>,
     client_id: String,
     algorithms: Vec<String>,
     skew: i64,
@@ -71,6 +74,8 @@ impl OidcVerifier {
         Self {
             keys: Keys::new(source, provider, timing),
             issuer: config.issuer().to_owned(),
+            aliases: config.aliases().to_vec(),
+            domains: config.domains().to_vec(),
             client_id: config.client_id().to_owned(),
             algorithms: config.algorithms().to_vec(),
             skew: config.clock_skew().num_seconds(),
@@ -80,7 +85,8 @@ impl OidcVerifier {
 
     /// The identity of verified `claims`, or why they do not qualify at Unix time `now`.
     fn check(&self, claims: Claims, now: i64) -> Result<Identity, Reason> {
-        if claims.iss.as_deref() != Some(self.issuer.as_str()) {
+        let issuer = claims.iss.as_deref().ok_or("no issuer")?;
+        if issuer != self.issuer && !self.aliases.iter().any(|alias| alias == issuer) {
             return Err("wrong issuer");
         }
         let audience = claims.aud.as_ref().ok_or("no audience")?;
@@ -117,6 +123,16 @@ impl OidcVerifier {
                     && !sub.chars().any(char::is_control)
             })
             .ok_or("no subject")?;
+        if !self.domains.is_empty() {
+            let domain = claims.hd.as_deref().ok_or("no hosted domain")?;
+            if !self
+                .domains
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(domain))
+            {
+                return Err("wrong hosted domain");
+            }
+        }
         let hint = |value: Option<String>| {
             value
                 .map(|value| value.trim().to_owned())

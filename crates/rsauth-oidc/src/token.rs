@@ -122,6 +122,8 @@ pub(crate) struct Claims {
     pub(crate) preferred_username: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) email: Option<String>,
+    /// The hosted domain (Google Workspace and Cloud Identity accounts).
+    pub(crate) hd: Option<String>,
 }
 
 /// The claims of a token whose signature was checked.

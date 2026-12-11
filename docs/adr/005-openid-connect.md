@@ -28,7 +28,7 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 ### Token Checks
 
 - **Signature first.** The header's `alg` must be one of `AUTH_OIDC_ALGORITHMS` (default `RS256` and `ES256`; allowed are the RSA, RSA-PSS, ECDSA P-256 and P-384, and Ed25519 algorithms). `none` and every HMAC algorithm are refused by the configuration and again by the parser, so a public key can never be used as an HMAC secret. The key is the one the header's `kid` names, and its type, curve, and pinned `alg` must fit the algorithm. Claims are read only after the signature checks out.
-- **Claims.** `iss` equals the configured issuer exactly; `aud` contains the client id; with several audiences `azp` must be present, and a present `azp` must be the client id; `exp`, `nbf`, and `iat` hold with `AUTH_OIDC_CLOCK_SKEW_SECS` (default 60); `iat` is no older than ten minutes (builder setting `max_age`), since the client exchanges the token right after the sign-in; `sub` is 1 to 255 characters.
+- **Claims.** `iss` equals the configured issuer exactly, or one of the configured aliases (below); `aud` contains the client id; with several audiences `azp` must be present, and a present `azp` must be the client id; `exp`, `nbf`, and `iat` hold with `AUTH_OIDC_CLOCK_SKEW_SECS` (default 60); `iat` is no older than ten minutes (builder setting `max_age`), since the client exchanges the token right after the sign-in; `sub` is 1 to 255 characters.
 - **Nonce.** The token's `nonce` claim must equal the nonce the client sends with it (compared in constant time). A token without a nonce is refused. This binds the exchange to a sign-in the client started; it does not protect against someone who holds both the token and the nonce (both live in the client), which the ten-minute age limit bounds. Each ID token is exchanged once in the whole deployment: `OidcService` records the SHA-256 hash of the token in `auth.oidc_exchanges` (the `ReplayRepository` port) for as long as the verifier could still accept it (`max_age` plus twice the clock skew), so a copy that leaks after the exchange mints no further session on any instance. The record is one atomic insert-if-absent (an expired record is taken over) before the session is created, so of concurrent exchanges of one token, on any instances, exactly one proceeds; an exchange that fails afterwards (a disabled account, a storage error) deletes the record again, so the token may be retried. If the record cannot be written, the exchange fails (`500`) instead of skipping the check. The purge (`AuthService::purge`) deletes ended records. (Amended after the security review: the first version kept the record in memory per instance.) A client that wants more can keep a random secret and send its hash as the nonce (the pattern of OpenID Connect Core 15.5.2) in a later release.
 
 ### Provider Metadata and Keys
@@ -37,6 +37,15 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 - Fetches follow the Microsoft rules: hyper and rustls on ring, platform roots, `HTTPS_PROXY`, no redirects, at most 256 KiB per document, ten seconds per refresh; keys fresh for a day and then answering while one refresh runs behind them; an unknown `kid` refreshes at most once per five minutes with one fetch for concurrent requests, in a task a cancelled request cannot abort; stored keys used up to three days while refreshes fail. Each refresh reads the discovery document again, so a changed `jwks_uri` is picked up.
 - Only `https` issuers, except `http` to the loopback host (`localhost`, `127.0.0.1`, `[::1]`) for a provider on the same machine and for tests; loopback is never reached through a proxy.
 - A new crate `rsauth-oidc` holds the verifier, behind the opt-in facade feature `oidc`. The Microsoft crate is left as it is: its key cache is specific to one issuer and RSA, and sharing a crate between two adapters would have meant a third crate for little code. The Microsoft verifier can move onto the generic pieces later if they prove stable.
+
+### Google and Hosted Domains
+
+Amended after issue #5 (Google sign-in):
+
+- **No `google` method.** Google is a standard provider, so it signs in through `oidc` with `AUTH_OIDC_ISSUER=https://accounts.google.com` and the pinned `AUTH_OIDC_KEYS_URL`. A dedicated method would repeat the verifier, the settings, the routes, and the identity provider value for one product, which is what this decision set out to avoid.
+- **Issuer aliases.** Google's ID tokens state `iss` as `https://accounts.google.com` or `accounts.google.com`. `AUTH_OIDC_ISSUER_ALIASES` lists other `iss` values to accept (at most 4). The discovery document must still name the configured issuer exactly, and accounts are linked under the configured issuer whichever form the token used, so an alias never splits one person into two accounts.
+- **Hosted domains.** `AUTH_OIDC_HOSTED_DOMAINS` lists domains the `hd` claim must name (in any letter case). Set, a token without `hd` (a consumer Google account) or with another domain is refused before any account is looked up; empty, `hd` is not read. The check is on the server, since the `hd` parameter of Google's authorization URL only preselects an account. Other providers that send `hd` work the same way; the claim name is the only Google-specific part.
+- One provider per deployment still holds: a deployment that wants Google and Authelia at once waits for several providers (Later).
 
 ### Isolation
 
@@ -77,6 +86,7 @@ Self-hosted deployments often run their own single sign-on portal (Authelia, Key
 | Verify provider access tokens | Opaque at Authelia by default; others are meant for the provider's own APIs |
 | RsAuth runs the authorization code flow (redirects, client secret, state cookie) | Ties the library to browser flows and an HTTP framework; against functions first |
 | An `authelia` method | The same code would be duplicated for every product; Authelia is a standard provider |
+| A `google` method with its own crate (issue #5) | Google is a standard provider too; issuer aliases and the hosted domain check cover what differs |
 | Trust any `jwks_uri` the discovery document names | A wrong or tampered document could point key fetches at any host |
 | Link accounts by email or `preferred_username` | Both can change or be reassigned at the provider; only (issuer, `sub`) is stable |
 | Forward-auth headers now | Needs a separate threat model; noted under Later |

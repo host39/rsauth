@@ -14,6 +14,8 @@ pub(crate) const ALGORITHMS: &str = "AUTH_OIDC_ALGORITHMS";
 pub(crate) const CLOCK_SKEW_SECS: &str = "AUTH_OIDC_CLOCK_SKEW_SECS";
 pub(crate) const KEYS_URL: &str = "AUTH_OIDC_KEYS_URL";
 pub(crate) const NEW_ACCOUNTS: &str = "AUTH_OIDC_NEW_ACCOUNTS";
+pub(crate) const ISSUER_ALIASES: &str = "AUTH_OIDC_ISSUER_ALIASES";
+pub(crate) const HOSTED_DOMAINS: &str = "AUTH_OIDC_HOSTED_DOMAINS";
 /// Builder-only: how old an ID token may be when it is exchanged.
 pub(crate) const MAX_AGE: &str = "oidc.max_age";
 
@@ -34,6 +36,12 @@ const DEFAULT_MAX_AGE_MINUTES: i64 = 10;
 const MAX_URL_CHARS: usize = 512;
 const MAX_VALUE_CHARS: usize = 256;
 const MAX_NAME_CHARS: usize = 64;
+/// Most issuer aliases accepted.
+const MAX_ALIASES: usize = 4;
+/// Most hosted domains accepted.
+const MAX_DOMAINS: usize = 32;
+/// Longest domain name (RFC 1035).
+const MAX_DOMAIN_CHARS: usize = 253;
 
 /// Settings of OpenID Connect sign-in: which provider (by its issuer URL) and which client's ID
 /// tokens are accepted.
@@ -47,6 +55,8 @@ pub struct OidcConfig {
     max_age: TimeDelta,
     keys_url: Option<String>,
     new_accounts: NewAccounts,
+    aliases: Vec<String>,
+    domains: Vec<String>,
 }
 
 impl OidcConfig {
@@ -62,6 +72,8 @@ impl OidcConfig {
             max_age: TimeDelta::minutes(DEFAULT_MAX_AGE_MINUTES),
             keys_url: None,
             new_accounts: NewAccounts::default(),
+            aliases: Vec::new(),
+            domains: Vec::new(),
         }
     }
 
@@ -110,6 +122,22 @@ impl OidcConfig {
         self.new_accounts
     }
 
+    /// Other `iss` values accepted in ID tokens besides [`OidcConfig::issuer`]
+    /// (`AUTH_OIDC_ISSUER_ALIASES`), for providers that write their issuer in more than one form
+    /// (Google: `accounts.google.com` and `https://accounts.google.com`). The discovery document
+    /// must still name the issuer itself, and accounts are linked under the issuer. Default none.
+    pub fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    /// The hosted domains an ID token's `hd` claim must name, in lowercase
+    /// (`AUTH_OIDC_HOSTED_DOMAINS`). Empty (the default) does not read `hd`; otherwise a token
+    /// without `hd`, or with another domain, is refused. Google sets `hd` to the Workspace (or
+    /// Cloud Identity) domain of the account and leaves it out for consumer accounts.
+    pub fn domains(&self) -> &[String] {
+        &self.domains
+    }
+
     /// Where the provider publishes its metadata: the issuer plus
     /// `/.well-known/openid-configuration`.
     pub fn discovery_url(&self) -> String {
@@ -135,9 +163,13 @@ impl OidcConfig {
         let skew = reader.number(CLOCK_SKEW_SECS, DEFAULT_SKEW_SECS, MAX_SKEW_SECS);
         let keys_url = reader.text(KEYS_URL);
         let new_accounts = reader.choice(NEW_ACCOUNTS, NewAccounts::default());
+        let aliases = reader.list::<String>(ISSUER_ALIASES);
+        let domains = reader.list::<String>(HOSTED_DOMAINS);
         let mut builder = Self::builder(issuer?, client_id?)
             .clock_skew(TimeDelta::seconds(skew.into()))
-            .new_accounts(new_accounts);
+            .new_accounts(new_accounts)
+            .aliases(aliases)
+            .domains(domains);
         if let Some(name) = name {
             builder = builder.name(name);
         }
@@ -171,6 +203,8 @@ pub struct OidcBuilder {
     max_age: TimeDelta,
     keys_url: Option<String>,
     new_accounts: NewAccounts,
+    aliases: Vec<String>,
+    domains: Vec<String>,
 }
 
 impl OidcBuilder {
@@ -217,6 +251,22 @@ impl OidcBuilder {
         self
     }
 
+    /// Other `iss` values to accept, at most 4, each 1 to 256 characters without whitespace,
+    /// control characters, or commas. Duplicates and the issuer itself are dropped.
+    #[must_use]
+    pub fn aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// The hosted domains the `hd` claim must name, at most 32 domain names (letters, digits,
+    /// hyphens, and dots, in any letter case). Empty does not check `hd`.
+    #[must_use]
+    pub fn domains(mut self, domains: Vec<String>) -> Self {
+        self.domains = domains;
+        self
+    }
+
     pub fn build(self) -> Result<OidcConfig, ConfigError> {
         let algorithms: Option<Vec<String>> = self
             .algorithms
@@ -237,6 +287,19 @@ impl OidcBuilder {
                     .any(|char| char.is_whitespace() || char.is_control() || char == ',')
         };
         let name = self.name.trim().to_owned();
+        let aliases = unique(
+            self.aliases
+                .iter()
+                .map(|alias| alias.trim().to_owned())
+                .filter(|alias| *alias != self.issuer)
+                .collect(),
+        );
+        let domains = unique(
+            self.domains
+                .iter()
+                .map(|domain| domain.trim().to_ascii_lowercase())
+                .collect(),
+        );
         let checks = [
             (ISSUER, url(&self.issuer)),
             (CLIENT_ID, plain(&self.client_id)),
@@ -254,6 +317,14 @@ impl OidcBuilder {
             ),
             (KEYS_URL, self.keys_url.as_deref().is_none_or(url)),
             (
+                ISSUER_ALIASES,
+                aliases.len() <= MAX_ALIASES && aliases.iter().all(|alias| plain(alias)),
+            ),
+            (
+                HOSTED_DOMAINS,
+                domains.len() <= MAX_DOMAINS && domains.iter().all(|domain| domain_name(domain)),
+            ),
+            (
                 MAX_AGE,
                 self.max_age >= TimeDelta::seconds(1) && self.max_age <= TimeDelta::days(1),
             ),
@@ -264,27 +335,48 @@ impl OidcBuilder {
             .map(|(field, _)| field)
             .collect();
         match algorithms {
-            Some(algorithms) if fields.is_empty() => {
-                let mut unique = Vec::with_capacity(algorithms.len());
-                for algorithm in algorithms {
-                    if !unique.contains(&algorithm) {
-                        unique.push(algorithm);
-                    }
-                }
-                Ok(OidcConfig {
-                    issuer: self.issuer,
-                    client_id: self.client_id,
-                    name,
-                    algorithms: unique,
-                    clock_skew: self.clock_skew,
-                    max_age: self.max_age,
-                    keys_url: self.keys_url,
-                    new_accounts: self.new_accounts,
-                })
-            }
+            Some(algorithms) if fields.is_empty() => Ok(OidcConfig {
+                issuer: self.issuer,
+                client_id: self.client_id,
+                name,
+                algorithms: unique(algorithms),
+                clock_skew: self.clock_skew,
+                max_age: self.max_age,
+                keys_url: self.keys_url,
+                new_accounts: self.new_accounts,
+                aliases,
+                domains,
+            }),
             _ => Err(ConfigError { fields }),
         }
     }
+}
+
+/// `values` without repeats, in their first order.
+fn unique(values: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::with_capacity(values.len());
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
+}
+
+/// Whether `value` is a domain name: dot-separated labels of 1 to 63 lowercase letters, digits,
+/// and inner hyphens, at most 253 characters.
+fn domain_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DOMAIN_CHARS
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-')
+        })
 }
 
 /// Whether `value` is an issuer or key set URL RsAuth fetches from: `https://` with a host, or
@@ -347,6 +439,8 @@ mod tests {
         assert_eq!(config.max_age(), TimeDelta::minutes(10));
         assert_eq!(config.keys_url(), None);
         assert_eq!(config.new_accounts(), NewAccounts::Pending);
+        assert!(config.aliases().is_empty());
+        assert!(config.domains().is_empty());
         assert_eq!(
             config.discovery_url(),
             "https://auth.example.com/.well-known/openid-configuration"
@@ -406,6 +500,60 @@ mod tests {
                 .build()
                 .expect_err("invalid");
             assert_eq!(error.fields, [ALGORITHMS]);
+        }
+    }
+
+    #[test]
+    fn keeps_aliases_and_lowercase_domains() {
+        let config = OidcConfig::builder("https://accounts.example.com", "my-app")
+            .aliases(vec![
+                "accounts.example.com".to_owned(),
+                " accounts.example.com ".to_owned(),
+                "https://accounts.example.com".to_owned(),
+            ])
+            .domains(vec![
+                "Example.COM".to_owned(),
+                "example.com".to_owned(),
+                "sub-1.example.org".to_owned(),
+            ])
+            .build()
+            .expect("valid");
+        assert_eq!(config.aliases(), ["accounts.example.com"]);
+        assert_eq!(config.domains(), ["example.com", "sub-1.example.org"]);
+    }
+
+    #[test]
+    fn refuses_bad_aliases_and_domains() {
+        for (aliases, domains) in [
+            (vec!["a b".to_owned()], vec![]),
+            (vec!["a,b".to_owned()], vec![]),
+            (
+                (0..5).map(|index| format!("alias-{index}")).collect(),
+                vec![],
+            ),
+        ] {
+            let error = OidcConfig::builder(ISSUER_URL, "my-app")
+                .aliases(aliases)
+                .domains(domains)
+                .build()
+                .expect_err("invalid");
+            assert_eq!(error.fields, [ISSUER_ALIASES]);
+        }
+        for domain in [
+            "",
+            "example..com",
+            "-example.com",
+            "example-.com",
+            "exa mple.com",
+            "*.example.com",
+            "example.com.",
+            &format!("{}.com", "a".repeat(64)),
+        ] {
+            let error = OidcConfig::builder(ISSUER_URL, "my-app")
+                .domains(vec![domain.to_owned()])
+                .build()
+                .expect_err(domain);
+            assert_eq!(error.fields, [HOSTED_DOMAINS], "{domain}");
         }
     }
 
