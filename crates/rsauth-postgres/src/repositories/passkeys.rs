@@ -361,21 +361,22 @@ impl PasskeyRepository for SqlxPasskeyRepository {
         at: DateTime<Utc>,
     ) -> AuthResult<Option<PasskeyChallenge>> {
         let row: Option<(DateTime<Utc>, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(concat!(
-            "DELETE FROM auth.passkey_challenges WHERE token_hash = $1 ",
+            "DELETE FROM auth.passkey_challenges WHERE token_hash = $1 AND expires_at > $2 ",
             "RETURNING created_at, expires_at, challenge"
         ))
         .bind(hash.as_bytes().as_slice())
+        .bind(at)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal("rsauth.passkey-challenges.redeem.failed"))?;
-        Ok(row
-            .map(|(created_at, expires_at, challenge)| PasskeyChallenge {
+        Ok(
+            row.map(|(created_at, expires_at, challenge)| PasskeyChallenge {
                 token_hash: *hash,
                 challenge,
                 created_at,
                 expires_at,
-            })
-            .filter(|challenge| challenge.is_open(at)))
+            }),
+        )
     }
 
     async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {

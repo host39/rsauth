@@ -10,14 +10,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use super::*;
 use crate::config::{AuthConfigBuilder, MfaConfig, Signups};
 use crate::entities::{
-    Added, Attestation, Ceremony, CeremonyPurpose, Expectation, MAX_PASSKEYS, NewCredential,
-    Passkey, Principal, Rejection, Removal, Verified,
+    Added, Attestation, Ceremony, CeremonyPurpose, Expectation, Lockout, MAX_PASSKEYS,
+    NewCredential, Passkey, Principal, Rejection, Removal, Session, User, Verified,
 };
-use crate::ports::PasskeyVerifier;
+use crate::ports::{MfaRepository, PasskeyVerifier, SessionRepository};
 use crate::services::fixture::{Harness, PASSWORD, client, client_at};
-use crate::services::{AuthService, UserChanges};
+use crate::services::{AuthService, SignIn, UserChanges};
 use crate::testing::{FAKE_PRESENT, FakeKeys, Fakes, MemoryStore};
-use crate::values::{FactorKind, PasskeyId, Role, TokenHash, UserId};
+use crate::values::{FactorKind, PasskeyId, Role, SessionId, TokenHash, UserId};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 /// Flags of an assertion whose authenticator verified the user.
@@ -364,29 +364,98 @@ async fn a_signature_counter_that_does_not_rise_is_refused() {
 }
 
 #[tokio::test]
-async fn failed_assertions_lock_the_account() {
+async fn a_forged_assertion_of_a_known_key_leaves_the_account_alone() {
     let (harness, passkey, mfa) = on().await;
     let root = root(&harness).await;
     let mut blue = SoftKey::new("blue");
     enroll(&mfa, &root, &mut blue).await;
-    for attempt in 1..=5 {
-        let start = passkey.begin(&client()).await.expect("begins");
-        let mut forged = blue.assert(&start.options.challenge, 1);
-        forged.signature = b"forged".to_vec();
-        let error = passkey
-            .finish(start.token.expose(), &forged, &client())
-            .await
-            .expect_err("forged");
-        if attempt < 5 {
+    // Anyone who learned the credential id (a password sign-in's `allowCredentials` lists it)
+    // can send assertions without the key: refused, and counted against the client only.
+    for flags in [VERIFIED, FAKE_PRESENT] {
+        for _ in 0..6 {
+            let start = passkey.begin(&client()).await.expect("begins");
+            let mut forged = blue.flagged(&start.options.challenge, 1, flags);
+            forged.signature = b"forged".to_vec();
+            let error = passkey
+                .finish(start.token.expose(), &forged, &client())
+                .await
+                .expect_err("forged");
             assert!(matches!(error, AuthError::PasskeyRejected), "{error:?}");
-        } else {
-            assert!(matches!(error, AuthError::MfaLocked { .. }), "{error:?}");
         }
     }
-    let error = sign_in(&passkey, &blue, 1).await.expect_err("locked");
+    assert_eq!(
+        harness.fakes.store.mfa_failures(root.user_id),
+        Lockout::default()
+    );
+    sign_in(&passkey, &blue, 1)
+        .await
+        .expect("the owner signs in");
+}
+
+#[tokio::test]
+async fn a_verified_assertion_that_breaks_a_rule_counts_toward_the_account() {
+    let (harness, passkey, mfa) = on().await;
+    let root = root(&harness).await;
+    let mut blue = SoftKey::new("blue");
+    enroll(&mfa, &root, &mut blue).await;
+    sign_in(&passkey, &blue, 5).await.expect("signs in");
+    // A counter that does not rise (a clone?) and an unverified user, both signed.
+    for _ in 0..4 {
+        let error = sign_in(&passkey, &blue, 5).await.expect_err("cloned?");
+        assert!(matches!(error, AuthError::PasskeyRejected), "{error:?}");
+    }
+    let start = passkey.begin(&client()).await.expect("begins");
+    let present = blue.flagged(&start.options.challenge, 6, FAKE_PRESENT);
+    let error = passkey
+        .finish(start.token.expose(), &present, &client())
+        .await
+        .expect_err("not verified");
+    assert!(matches!(error, AuthError::PasskeyRejected), "{error:?}");
+    // The fifth failure locked the second step; this route still answers `PasskeyRejected`.
+    let failures = harness.fakes.store.mfa_failures(root.user_id);
+    assert!(failures.locked(harness.fakes.clock.now()).is_some());
+    let error = sign_in(&passkey, &blue, 5).await.expect_err("cloned?");
+    assert!(matches!(error, AuthError::PasskeyRejected), "{error:?}");
+    // The lock refuses the password second step, never a passing assertion.
+    let SignIn::MfaRequired(step) = harness.sign_in("root", PASSWORD).await.expect("first step")
+    else {
+        panic!("second step expected");
+    };
+    let error = mfa
+        .verify(step.challenge.expose(), "000000", &client())
+        .await
+        .expect_err("locked");
     assert!(matches!(error, AuthError::MfaLocked { .. }), "{error:?}");
-    harness.fakes.clock.advance(TimeDelta::minutes(16));
-    sign_in(&passkey, &blue, 1).await.expect("unlocked");
+    sign_in(&passkey, &blue, 7).await.expect("the key signs in");
+}
+
+#[tokio::test]
+async fn a_passkey_signs_in_while_the_second_step_is_locked() {
+    let (harness, passkey, mfa) = on().await;
+    let root = root(&harness).await;
+    let mut blue = SoftKey::new("blue");
+    enroll(&mfa, &root, &mut blue).await;
+    // Someone with the password locks the second step with wrong codes.
+    let SignIn::MfaRequired(step) = harness.sign_in("root", PASSWORD).await.expect("first step")
+    else {
+        panic!("second step expected");
+    };
+    let mut last = None;
+    for _ in 0..5 {
+        last = mfa
+            .verify(step.challenge.expose(), "000000", &client())
+            .await
+            .err();
+    }
+    assert!(
+        matches!(last, Some(AuthError::MfaLocked { .. })),
+        "{last:?}"
+    );
+    let signed = sign_in(&passkey, &blue, 1).await.expect("the key signs in");
+    assert_eq!(signed.session.assurance, Assurance::Aal2);
+    // The lock still holds for the password second step.
+    let failures = harness.fakes.store.mfa_failures(root.user_id);
+    assert!(failures.locked(harness.fakes.clock.now()).is_some());
 }
 
 #[tokio::test]
@@ -735,4 +804,89 @@ async fn the_reset_needs_the_setting_and_a_step_up() {
         .expect("steps up");
     let root = harness.principal(&signed).await;
     mfa.reset(&root, alice.id).await.expect("resets");
+}
+
+/// The fake session store, but the next insert of an armed account's session first applies an
+/// administrator's reset of its second factors, with the revocation the real reset makes.
+struct Resetting {
+    store: Arc<MemoryStore>,
+    armed: std::sync::Mutex<Option<UserId>>,
+}
+
+#[async_trait]
+impl SessionRepository for Resetting {
+    async fn insert(&self, session: &Session) -> AuthResult<()> {
+        let armed = self
+            .armed
+            .lock()
+            .expect("unpoisoned")
+            .take_if(|user| *user == session.user_id);
+        if let Some(user) = armed {
+            MfaRepository::reset(self.store.as_ref(), user)
+                .await
+                .expect("resets");
+            SessionRepository::delete_all(self.store.as_ref(), user, None)
+                .await
+                .expect("revokes");
+        }
+        self.store.insert(session).await
+    }
+    async fn find(&self, hash: &TokenHash) -> AuthResult<Option<(Session, User)>> {
+        SessionRepository::find(self.store.as_ref(), hash).await
+    }
+    async fn touch(
+        &self,
+        id: SessionId,
+        last_used_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> AuthResult<()> {
+        self.store.touch(id, last_used_at, expires_at).await
+    }
+    async fn list(&self, user: UserId) -> AuthResult<Vec<Session>> {
+        SessionRepository::list(self.store.as_ref(), user).await
+    }
+    async fn delete(&self, user: UserId, id: SessionId) -> AuthResult<bool> {
+        SessionRepository::delete(self.store.as_ref(), user, id).await
+    }
+    async fn delete_all(&self, user: UserId, except: Option<SessionId>) -> AuthResult<u64> {
+        SessionRepository::delete_all(self.store.as_ref(), user, except).await
+    }
+    async fn purge_expired(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        self.store.purge_expired(before).await
+    }
+}
+
+#[tokio::test]
+async fn a_reset_that_lands_during_a_sign_in_withdraws_its_session() {
+    let fakes = Fakes::new();
+    let resetting = Arc::new(Resetting {
+        store: fakes.store.clone(),
+        armed: std::sync::Mutex::new(None),
+    });
+    let ports = Ports {
+        sessions: resetting.clone(),
+        ..fakes.ports()
+    };
+    let config = settings(true)
+        .setup_token(crate::services::fixture::SETUP)
+        .opaque_setup(Fakes::SETUP)
+        .build()
+        .expect("valid");
+    let auth = AuthService::new(ports, config).await.expect("starts");
+    let opaque = auth.opaque().expect("password").clone();
+    let signed = crate::services::fixture::register(&opaque, "root", PASSWORD)
+        .await
+        .expect("registers");
+    let root = auth.verify(signed.token.expose()).await.expect("verifies");
+    let mfa = auth.mfa().expect("on").clone();
+    let passkey = auth.passkey().expect("on").clone();
+    let mut blue = SoftKey::new("blue");
+    enroll(&mfa, &root, &mut blue).await;
+    // The reset lands after the assertion passed, before the session is stored.
+    *resetting.armed.lock().expect("unpoisoned") = Some(root.user_id);
+    let error = sign_in(&passkey, &blue, 1).await.expect_err("key gone");
+    assert!(matches!(error, AuthError::PasskeyRejected), "{error:?}");
+    assert!(resetting.armed.lock().expect("unpoisoned").is_none());
+    assert!(fakes.store.all_passkeys().is_empty());
+    assert!(fakes.store.all_sessions().is_empty());
 }

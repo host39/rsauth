@@ -247,6 +247,39 @@ async fn refusals_answer_passkey_rejected() {
 }
 
 #[tokio::test]
+async fn failures_never_answer_mfa_locked() {
+    let app = App::with(on()).await;
+    let token = app.root().await;
+    let mut key = SoftKey::new("blue");
+    register(&app, &token, &mut key).await;
+    let reply = sign_in(&app, &key, 5).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // Forged signatures with a known credential id, then signed counters that do not rise
+    // (which count toward the account's lockout): past the limit, still `PASSKEY_REJECTED`.
+    for _ in 0..6 {
+        let begin = app.send(post("/auth/passkey/begin")).await;
+        let data = &begin.body["data"];
+        let mut credential = key.assertion(&data["options"], 6, FAKE_PRESENT | 4);
+        credential["response"]["signature"] = json!(base64::encode(b"forged"));
+        let reply = app
+            .send(post("/auth/passkey/finish").json(json!({
+                "token": data["token"],
+                "credential": credential,
+            })))
+            .await;
+        reply.assert_error(StatusCode::UNAUTHORIZED, "PASSKEY_REJECTED");
+    }
+    for _ in 0..6 {
+        sign_in(&app, &key, 5)
+            .await
+            .assert_error(StatusCode::UNAUTHORIZED, "PASSKEY_REJECTED");
+    }
+    // The key itself still signs in.
+    let reply = sign_in(&app, &key, 6).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[tokio::test]
 async fn an_administrator_resets_second_factors_when_allowed() {
     let app = App::with(settings(
         vec![AuthMethod::Password, AuthMethod::Passkey],

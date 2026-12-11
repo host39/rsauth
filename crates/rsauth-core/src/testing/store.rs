@@ -184,6 +184,16 @@ impl MemoryStore {
         self.state().passkeys.clone()
     }
 
+    /// The account's second-step failures and lock (the default when none was counted), for
+    /// assertions.
+    pub fn mfa_failures(&self, user: UserId) -> Lockout {
+        self.state()
+            .mfa_failures
+            .get(&user)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Every open or expired security key ceremony, for assertions.
     pub fn all_ceremonies(&self) -> Vec<Ceremony> {
         self.state().ceremonies.values().cloned().collect()

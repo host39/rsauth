@@ -2,8 +2,8 @@
 //! (options for the browser, registration, the checks of an assertion inside the lockout) and
 //! the changes of the keys. Every call here needs `AUTH_MFA_WEBAUTHN`; while it is off they fail
 //! with `MethodDisabled` before touching a port. Registration also registers sign-in passkeys
-//! while `passkey` is in `AUTH_METHODS` (ADR-015), and the assertion check serves passkey
-//! sign-in under the same lockout.
+//! while `passkey` is in `AUTH_METHODS` (ADR-015), and checks the assertions of passkey sign-in,
+//! whose failures count toward the same lockout only once the signature verifies.
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -16,7 +16,6 @@ use crate::entities::{
     RequestOptions, User, Verified,
 };
 use crate::error::{AuthError, AuthResult};
-use crate::services::guard::Slot;
 use crate::services::inputs::{MfaProof, SignedIn};
 use crate::services::mfa::{Binding, Check, Keys, MfaService, reject};
 use crate::values::{AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId};
@@ -340,66 +339,89 @@ impl MfaService {
             key: Box::new(key),
             challenge: ceremony.challenge,
             assertion,
-            sign_in: false,
         }))
     }
 
-    /// Checks the assertion of a passkey sign-in (ADR-015) under the account's second-step
-    /// lockout, as a second factor is: `key` is the sign-in passkey the assertion names and
-    /// `challenge` the one of the ceremony it answers. Requires user verification and the user
-    /// handle. `InvalidCode` for an assertion that does not pass, `MfaLocked` while the account
-    /// is locked or at the limit; a failure keeps the client's slot.
+    /// Checks the assertion of a passkey sign-in (ADR-015): `key` is the sign-in passkey the
+    /// assertion names and `challenge` the one of the ceremony it answers. Returns whether it
+    /// passed, and records the use when it did.
+    ///
+    /// The signature is checked first, with nothing written. An assertion whose signature does
+    /// not verify proves nothing about the account (anyone can name a credential id), so it
+    /// leaves the account's second-step lockout alone; the caller counts it against the client
+    /// only. Once the signature verifies, the rules the core keeps (user verification from the
+    /// signed flags, the user handle, the backup eligibility, the signature counter) run, and a
+    /// failure of one counts toward the account's second-step lockout, since only the key
+    /// itself or a clone of it can produce it. The lockout never refuses an assertion that
+    /// passes: a stranger's failures must not keep the owner's key out.
     pub(crate) async fn sign_in_key(
         &self,
-        key: Passkey,
-        challenge: Vec<u8>,
+        key: &Passkey,
+        challenge: &[u8],
         assertion: &Assertion,
-        slot: Slot<'_>,
-        client: &ClientInfo,
-    ) -> AuthResult<()> {
-        self.keys()?;
-        let user = key.user_id;
-        let check = Check::Key {
-            key: Box::new(key),
-            challenge,
-            assertion,
-            sign_in: true,
+    ) -> AuthResult<bool> {
+        let keys = self.keys()?;
+        // User verification is read from the signed flags below, after the signature, so a
+        // forged assertion that omits it still fails on its signature.
+        let expected =
+            Expectation::new(challenge, keys.config.rp_id(), keys.config.origins(), false);
+        let verified = match keys
+            .verifier
+            .authenticate(&expected, assertion, &key.public_key)
+        {
+            Ok(verified) => verified,
+            Err(reason) => {
+                tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = %reason, "rsauth.mfa.webauthn.rejected");
+                return Ok(false);
+            }
         };
-        self.guarded(user, check, None, slot, client).await?;
-        Ok(())
+        if !verified.user_verified {
+            tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = "verification", "rsauth.mfa.webauthn.rejected");
+            self.count(key.user_id).await?;
+            return Ok(false);
+        }
+        if !admits(key, assertion, &verified, true) {
+            self.count(key.user_id).await?;
+            return Ok(false);
+        }
+        self.record(keys, key, &verified).await
     }
 
     /// Checks an assertion of `key` against the ceremony's challenge, then the rules the core
     /// keeps: the user handle, the backup eligibility, and the signature counter (refused when
     /// the stored counter is nonzero and the new one is not higher, a drop to 0 included: a sign
-    /// of a cloned authenticator). With `sign_in` (passkey sign-in), user verification and the
-    /// user handle are required. Records the use atomically, never lowering the stored counter;
-    /// `false` for anything refused.
+    /// of a cloned authenticator). Records the use atomically, never lowering the stored
+    /// counter; `false` for anything refused.
     pub(crate) async fn assert_key(
         &self,
         key: &Passkey,
         challenge: &[u8],
         assertion: &Assertion,
-        sign_in: bool,
     ) -> AuthResult<bool> {
         let keys = self.keys()?;
         let expected = Expectation::new(
             challenge,
             keys.config.rp_id(),
             keys.config.origins(),
-            sign_in || USER_VERIFICATION,
+            USER_VERIFICATION,
         );
         let verified = match keys
             .verifier
             .authenticate(&expected, assertion, &key.public_key)
         {
-            Ok(verified) if admits(key, assertion, &verified, sign_in) => verified,
+            Ok(verified) if admits(key, assertion, &verified, false) => verified,
             Ok(_) => return Ok(false),
             Err(reason) => {
                 tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = %reason, "rsauth.mfa.webauthn.rejected");
                 return Ok(false);
             }
         };
+        self.record(keys, key, &verified).await
+    }
+
+    /// Records the use of `key` after a verified assertion, never lowering the stored counter;
+    /// `false` when a concurrent use or a removal came first.
+    async fn record(&self, keys: &Keys, key: &Passkey, verified: &Verified) -> AuthResult<bool> {
         let recorded = keys
             .repo
             .used(

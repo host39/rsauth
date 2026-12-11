@@ -58,7 +58,7 @@ pub(crate) async fn begin(
         (status = 400, description = "A malformed credential, or one that carries PRF results (`VALIDATION_ERROR`)", body = ErrorResponse),
         (status = 401, description = "An assertion that does not pass, a credential that is not a sign-in passkey, or an unknown, expired, or spent ceremony (`PASSKEY_REJECTED`)", body = ErrorResponse),
         (status = 403, description = "The account is disabled (`FORBIDDEN`)", body = ErrorResponse),
-        (status = 429, description = "Too many failed factors for the account (`MFA_LOCKED`), or too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
+        (status = 429, description = "Too many requests or failures from this client (`RATE_LIMITED`)", body = ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds to wait"))),
     )
 )]

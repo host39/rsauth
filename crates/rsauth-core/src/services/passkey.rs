@@ -7,8 +7,10 @@
 //! names it; [`PasskeyService::finish`] takes the ceremony once and checks the assertion of the
 //! credential it names. The keys are the security keys of two-factor authentication registered
 //! as sign-in passkeys (`MfaService::register` with `passkey`), so the method needs `AUTH_MFA`
-//! and `AUTH_MFA_WEBAUTHN`, and a failed assertion counts toward the account's second-step
-//! lockout, as at the second step.
+//! and `AUTH_MFA_WEBAUTHN`. An assertion whose signature does not verify counts against the
+//! client's IP only; one that verifies but breaks a rule (user verification, the user handle,
+//! the backup eligibility, the signature counter) also counts toward the account's second-step
+//! lockout, which never refuses an assertion that passes.
 //!
 //! Built by `AuthService::new` only while `passkey` is enabled (`AUTH_METHODS`). While it is
 //! not, nothing in this module runs: no route reaches it, its ports are never called, and the
@@ -43,7 +45,7 @@ pub struct PasskeyService {
     crypto: Arc<dyn MfaCrypto>,
     clock: Arc<dyn Clock>,
     sessions: Arc<SessionService>,
-    /// The assertion check and the second-step lockout it runs under.
+    /// The assertion check, and the second-step lockout its rule failures count toward.
     mfa: Arc<MfaService>,
     /// Failed sign-ins per client IP (shared limit with wrong passwords, own counts).
     guard: LoginGuard,
@@ -121,12 +123,14 @@ impl PasskeyService {
     /// eligibility, and the signature counter). The answer is a session with methods
     /// `{passkey}` at `aal2`; no second step follows.
     ///
-    /// `PasskeyRejected` for an unknown, expired, or spent ceremony, a credential that is not a
-    /// sign-in passkey, or an assertion that does not pass, all counted against the client's
-    /// IP; an assertion of a known passkey that does not pass also counts toward the account's
-    /// second-step lockout (`MfaLocked`, which also refuses a correct one while it lasts).
-    /// `Forbidden` for a disabled account. A pending account signs in as with a password, and
-    /// its session is marked pending.
+    /// `PasskeyRejected` for every failure: an unknown, expired, or spent ceremony, a credential
+    /// that is not a sign-in passkey, or an assertion that does not pass, all counted against
+    /// the client's IP. An assertion whose signature verifies but that breaks a rule also counts
+    /// toward the account's second-step lockout; the lockout never refuses an assertion that
+    /// passes, and this route never answers `MfaLocked`. `Forbidden` for a disabled account. A
+    /// key removed while the session was created (an administrator's reset) withdraws it
+    /// (`PasskeyRejected`). A pending account signs in as with a password, and its session is
+    /// marked pending.
     pub async fn finish(
         &self,
         token: &str,
@@ -150,15 +154,14 @@ impl PasskeyService {
             return Err(reject(slot, client, "unknown-credential"));
         };
         let user_id = key.user_id;
-        match self
+        if !self
             .mfa
-            .sign_in_key(key, ceremony.challenge, assertion, slot, client)
-            .await
+            .sign_in_key(&key, &ceremony.challenge, assertion)
+            .await?
         {
-            Ok(()) => {}
-            Err(AuthError::InvalidCode) => return Err(AuthError::PasskeyRejected),
-            Err(error) => return Err(error),
+            return Err(reject(slot, client, "assertion"));
         }
+        drop(slot);
         let Some(user) = self.users.get(user_id).await? else {
             return Err(AuthError::PasskeyRejected);
         };
@@ -169,11 +172,18 @@ impl PasskeyService {
             .sessions
             .establish(user, vec![AuthMethod::Passkey], Assurance::Aal2, client)
             .await?;
-        // A change that landed meanwhile (the account disabled) withdraws the session.
+        // A change that landed meanwhile withdraws the session: the account disabled, or the
+        // key removed (an administrator's reset revokes the sessions it finds, not this one).
         let current = self.users.get(user_id).await?;
         if current.as_ref().is_none_or(|user| user.is_disabled()) {
             self.sessions.withdraw(&signed).await?;
             return Err(AuthError::forbidden("This account is disabled."));
+        }
+        let held = self.keys.find(&assertion.credential_id).await?;
+        if !held.is_some_and(|held| held.id == key.id && held.sign_in) {
+            self.sessions.withdraw(&signed).await?;
+            tracing::warn!(user_id = %user_id, ip = ?client.ip(), reason = "removed", "rsauth.passkey.rejected");
+            return Err(AuthError::PasskeyRejected);
         }
         tracing::info!(
             user_id = %signed.user.id,
@@ -190,7 +200,7 @@ impl PasskeyService {
     }
 }
 
-/// Fails a sign-in before an account is known: counted against the client's IP, answered
+/// Fails a sign-in: counted against the client's IP, answered
 /// `PasskeyRejected`, and logged with the reason (never the credential or the token).
 fn reject(slot: Slot<'_>, client: &ClientInfo, reason: &'static str) -> AuthError {
     slot.keep();

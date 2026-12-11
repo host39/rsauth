@@ -1458,7 +1458,7 @@ let signed = passkey.finish(&body.token, &assertion, &client).await?;
 // `signed.token` is a session token like a password sign-in's.
 ```
 
-Failures before an account is known (an unknown, spent, or expired ceremony, or a credential that is not a sign-in passkey) count against the client IP; a failed assertion of a known passkey also counts toward the account's second-step lockout (`MFA_LOCKED`). A disabled account is refused with `FORBIDDEN`, a pending one signs in pending. The vault's PRF results are refused here as everywhere: a client that adds `extensions.prf.eval` to the options must send `splitCredential(credential).body`. `auth.service().purge()` deletes expired ceremonies.
+Every failure answers `PASSKEY_REJECTED` (never `MFA_LOCKED`) and counts against the client IP. Only an assertion whose signature verifies but that breaks a rule (user verification, the user handle, a counter that does not rise, a changed backup eligibility) also counts toward the account's second-step lockout; a forged signature or an unknown credential does not, and the lockout never refuses a passkey that passes. Registration requires user verification from the authenticator's signed flags, but "resident key required" rests on the browser's unsigned `credProps.rk` report (a missing report passes), so a key that is not discoverable can be registered and then is never offered for sign-in; it stays a second factor. A disabled account is refused with `FORBIDDEN`, a pending one signs in pending. The vault's PRF results are refused here as everywhere: a client that adds `extensions.prf.eval` to the options must send `splitCredential(credential).body`. `auth.service().purge()` deletes expired ceremonies.
 
 ### Know the Trade-Offs
 

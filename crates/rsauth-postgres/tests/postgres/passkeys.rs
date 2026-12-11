@@ -403,14 +403,14 @@ async fn passkey_sign_in_finds_keys_and_takes_ceremonies_once(pool: PgPool) {
         }
     }
     assert_eq!(won, 1);
-    // Expired: taken but not open.
+    // Expired: not taken, left for the purge with the other one that expires meanwhile.
     assert!(
         keys.redeem(&hash(3), at(2))
             .await
             .expect("redeems")
             .is_none()
     );
-    assert_eq!(keys.purge(at(10)).await.expect("purges"), 1);
+    assert_eq!(keys.purge(at(10)).await.expect("purges"), 2);
     assert!(
         keys.redeem(&hash(2), at(2))
             .await
