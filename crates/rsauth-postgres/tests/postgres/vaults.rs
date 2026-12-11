@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rsauth_core::{
     CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, Role, RpId, Salt, Scheme, Seal, SlotId,
-    SlotKind, UserId, UserRepository, Vault, VaultRepository, Verifier, Wrap,
+    SlotKind, UserId, UserRepository, Vault, VaultRepository, VaultScheme, Verifier, Wrap,
 };
 use rsauth_postgres::{SqlxUserRepository, SqlxVaultRepository};
 use sqlx::PgPool;
@@ -96,12 +96,36 @@ fn slots() -> Vec<KeySlot> {
 fn vault(user: UserId, byte: u8) -> Vault {
     Vault::new(
         user,
+        VaultScheme::RsAuthV1,
         Kid::parse(&encode(&[byte; 16]), "kid").expect("kid"),
         Verifier::parse(&encode(&[byte; 32]), "verifier").expect("verifier"),
         Seal::parse(&encode(&[byte; 32]), "seal").expect("seal"),
         slots(),
         at(0),
     )
+}
+
+/// The header's scheme is stored, and the column refuses schemes the library does not know
+/// (ADR-018).
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn vault_schemes_are_stored_and_checked(pool: PgPool) {
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let user = create(&pool, "jane", Role::User).await;
+    assert!(vaults.insert(&vault(user.id, 1)).await.expect("insert"));
+    let stored = vaults.find(user.id).await.expect("read").expect("a vault");
+    assert_eq!(stored.scheme, VaultScheme::RsAuthV1);
+    let scheme: String = sqlx::query_scalar("SELECT scheme FROM auth.vaults WHERE user_id = $1")
+        .bind(user.id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .expect("scheme");
+    assert_eq!(scheme, "rsauth/v1");
+    let refused = sqlx::query("UPDATE auth.vaults SET scheme = 'rsauth/v2' WHERE user_id = $1")
+        .bind(user.id.as_uuid())
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err(), "an unknown scheme");
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

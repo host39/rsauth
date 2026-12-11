@@ -11,6 +11,7 @@
 mod keys;
 #[cfg(test)]
 mod races;
+mod sealed;
 #[cfg(test)]
 mod tests;
 
@@ -696,9 +697,7 @@ impl MfaService {
     async fn create(&self, user: &User) -> AuthResult<TotpSetup> {
         let random = self.crypto.random();
         let secret = &random[..totp::SECRET_BYTES];
-        let sealed = self
-            .crypto
-            .seal(self.config.key().bytes(), secret, &aad(user.id));
+        let sealed = sealed::seal(self.crypto.as_ref(), &self.config, user.id, secret);
         let factor = TotpFactor {
             user_id: user.id,
             secret: sealed,
@@ -921,9 +920,11 @@ impl MfaService {
     }
 
     /// Reads what a check needs; `None` when a key's ceremony is not open (spent, expired, or
-    /// never started). An authenticator secret that opens with no configured key is an
-    /// `Internal` error (`rsauth.mfa.secret-unreadable`), not a wrong code: the person typed
-    /// nothing wrong, so it must not count toward their lockout.
+    /// never started). An authenticator secret of an unknown format version, sealed with no
+    /// configured key, or that does not open is an `Internal` error
+    /// (`rsauth.mfa.secret-version-unknown`, `rsauth.mfa.secret-key-unknown`,
+    /// `rsauth.mfa.secret-unreadable`), not a wrong code: the person typed nothing wrong, so it
+    /// must not count toward their lockout.
     async fn prepare<'a>(
         &self,
         user: UserId,
@@ -968,20 +969,15 @@ impl MfaService {
         }))
     }
 
-    /// Opens an authenticator secret with the current key, or else the previous one (then
-    /// `true`).
+    /// Opens an authenticator secret with the key its stored form names: `true` when that is
+    /// the previous key.
     fn unseal(&self, factor: &TotpFactor) -> AuthResult<(Vec<u8>, bool)> {
-        let aad = aad(factor.user_id);
-        for (index, key) in self.config.keys().enumerate() {
-            if let Some(secret) = self.crypto.open(key.bytes(), &factor.secret, &aad) {
-                return Ok((secret, index > 0));
-            }
-        }
-        tracing::error!(user_id = %factor.user_id, "rsauth.mfa.secret-unreadable");
-        Err(AuthError::internal(
-            "rsauth.mfa.secret-unreadable",
-            "an authenticator secret opens with neither AUTH_MFA_KEY nor AUTH_MFA_KEY_PREVIOUS",
-        ))
+        sealed::open(
+            self.crypto.as_ref(),
+            &self.config,
+            factor.user_id,
+            &factor.secret,
+        )
     }
 
     /// Runs one prepared code check; the kind of factor that passed, or `None`.
@@ -1045,16 +1041,13 @@ impl MfaService {
     ) -> AuthResult<bool> {
         let now = totp::step(self.clock.now());
         let skew = i64::from(self.config.skew());
-        let matched = (now - skew..=now + skew)
-            .filter(|step| *step > factor.last_step)
-            .find(|step| totp::code(self.crypto.as_ref(), secret, *step) == code);
+        let steps = (now - skew..=now + skew).filter(|step| *step > factor.last_step);
+        let matched = totp::find(self.crypto.as_ref(), secret, steps, code);
         let Some(step) = matched else {
             return Ok(false);
         };
-        let resealed = previous.then(|| {
-            self.crypto
-                .seal(self.config.key().bytes(), secret, &aad(factor.user_id))
-        });
+        let resealed = previous
+            .then(|| sealed::seal(self.crypto.as_ref(), &self.config, factor.user_id, secret));
         match confirming {
             Some(challenge) => {
                 self.repo
@@ -1083,10 +1076,4 @@ fn reject(slot: Slot<'_>, client: &ClientInfo) -> AuthError {
     slot.keep();
     tracing::warn!(ip = ?client.ip(), "rsauth.mfa.code-rejected");
     AuthError::InvalidCode
-}
-
-/// The associated data of an account's authenticator secret: a version label and the account
-/// id, so a secret moved to another account fails to open.
-fn aad(user: UserId) -> Vec<u8> {
-    format!("rsauth/mfa/totp/v1:{user}").into_bytes()
 }

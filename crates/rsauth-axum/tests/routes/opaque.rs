@@ -384,7 +384,7 @@ async fn the_enrollment_routes_are_rate_limited() {
 /// Field names that would carry a password in a request body.
 /// The setup before the rotation in [`a_rotated_record_signs_in_and_moves_to_the_current_setup`].
 fn old_setup() -> String {
-    base64::encode(&[6; 128])
+    Fakes::setup(6)
 }
 
 async fn records(app: &App, token: &str) -> crate::support::Reply {

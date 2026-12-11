@@ -32,7 +32,10 @@ mod tests;
 pub use crate::error::VaultError;
 pub use crate::kdf::KdfParams;
 pub use crate::key::{DataKey, Kid};
-pub use crate::keys::{Change, Changes, Disable, Header, Keys, NewVault, Rotation, unlock};
+pub use crate::keys::{
+    Change, Changes, Disable, Header, Keys, NewVault, RECORD_ALGORITHM, Rotation, VAULT_SCHEME,
+    unlock,
+};
 pub use crate::recovery::RecoveryKey;
 pub use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_rp_id, new_id, new_prf_salt};
 

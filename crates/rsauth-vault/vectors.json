@@ -2,18 +2,18 @@
   "comment": "rsauth-vault test vectors (ADR-007). Random bytes come from a counter stream; the passphrase slot uses m=19456, t=1, p=1.",
   "dataKey": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
   "envelope": {
-    "ciphertext": "fDW8xf68NSI1CIX-b7mn9ZN98qdZwrB9AsX3iQ",
     "fields": [
       "widgets",
       "42"
     ],
     "label": "my-app/record/v1",
-    "nonce": "yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f",
-    "plaintext": "{\"name\":\"a\"}"
+    "plaintext": "{\"name\":\"a\"}",
+    "sealed": "AcjJysvMzc7P0NHS09TV1tfY2drb3N3e33w1vMX-vDUiNQiF_jq-nFCgjWR0HP5HovWmya8"
   },
   "header": {
     "epoch": 1,
     "kid": "CQkJCQkJCQkJCQkJCQkJCQ",
+    "scheme": "rsauth/v1",
     "seal": "c1-m8ChI76eX_Len1obunOjwt7In3aiiTw1MXVthcew",
     "slots": [
       {

@@ -1159,7 +1159,11 @@ export const vaultSlotResponseSchema = z.object({
   updatedAt: timestamp,
 }) satisfies z.ZodType<VaultSlotResponse>;
 
+/** The vault header schemes the server accepts (ADR-018). */
+const vaultScheme = z.literal("rsauth/v1");
+
 export const vaultResponseSchema = z.object({
+  scheme: z.string(),
   kid: z.string(),
   epoch: z.number().int(),
   verifier: z.string(),
@@ -1171,6 +1175,7 @@ export const vaultResponseSchema = z.object({
 
 /** `POST /auth/vault` */
 export const createVaultRequestSchema = z.strictObject({
+  scheme: vaultScheme,
   kid: base64url,
   verifier: base64url,
   seal: base64url,
@@ -1192,6 +1197,7 @@ export const changeVaultRequestSchema = z.strictObject({
 export const rotateVaultRequestSchema = z.strictObject({
   epoch: z.number().int().min(1),
   proof: base64url,
+  scheme: vaultScheme,
   kid: base64url,
   verifier: base64url,
   seal: base64url,

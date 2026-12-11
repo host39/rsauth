@@ -66,6 +66,6 @@ pub use crate::services::{
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,
     IpRange, KdfParams, Kid, Label, Page, PasskeyId, Password, PrfSalt, Proof, Role, RpId, Salt,
-    Scheme, Seal, SessionId, SessionToken, SlotId, SlotKind, TokenHash, UserId, Username, Verifier,
-    Wrap,
+    Scheme, Seal, SessionId, SessionToken, SlotId, SlotKind, TokenHash, UserId, Username,
+    VaultScheme, Verifier, Wrap,
 };

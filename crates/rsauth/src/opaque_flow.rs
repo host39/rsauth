@@ -239,6 +239,7 @@ async fn a_password_vault_slot_follows_the_password() {
             })
             .collect();
         Header {
+            scheme: vault.scheme.as_str().to_owned(),
             kid: vault.kid.as_str().to_owned(),
             epoch: vault.epoch,
             verifier: vault.verifier.as_str().to_owned(),
@@ -320,6 +321,7 @@ async fn a_password_vault_slot_follows_the_password() {
         .create(
             &caller,
             NewVault::new(
+                request.scheme.clone(),
                 request.kid.clone(),
                 request.verifier.clone(),
                 request.seal.clone(),
@@ -533,7 +535,11 @@ async fn a_previous_setup_must_be_a_readable_other_one() {
         .expect_err("the same setup");
     assert_eq!(same.fields, ["AUTH_OPAQUE_SETUP_PREVIOUS"]);
     // Bytes the server cannot read as a setup fail at startup.
-    let unreadable = crate::base64url::encode(&[7; 64]);
+    let unreadable = format!(
+        "{}:{}",
+        crate::opaque::SUITE,
+        crate::base64url::encode(&[7; 64])
+    );
     assert!(
         restart(&fakes, &setup, Some(&unreadable)).await.is_err(),
         "an unreadable previous setup"
@@ -543,4 +549,40 @@ async fn a_previous_setup_must_be_a_readable_other_one() {
             .await
             .is_ok()
     );
+}
+
+/// A setup names its suite (ADR-018): one of another suite than the server runs is refused at
+/// startup, as the current setup and as the previous one, so a second suite never reads the
+/// first one's setup.
+#[tokio::test]
+async fn a_setup_of_another_suite_is_refused_at_startup() {
+    let fakes = Fakes::new();
+    let setup = generate_setup();
+    let (_, encoded) = setup.split_once(':').expect("named");
+    let other = format!("opaque-v2:{encoded}");
+    let previous = generate_setup();
+    let (_, previous) = previous.split_once(':').expect("named");
+    let previous = format!("opaque-v2:{previous}");
+    for (current, before) in [
+        (other.as_str(), None),
+        (setup.as_str(), Some(previous.as_str())),
+    ] {
+        let error = restart(&fakes, current, before)
+            .await
+            .expect_err("another suite");
+        assert!(
+            error.to_string().contains("rsauth.opaque.suite-mismatch"),
+            "{error}"
+        );
+    }
+    // A setup without its suite does not even configure.
+    assert_eq!(
+        AuthConfig::builder()
+            .opaque_setup(encoded)
+            .build()
+            .expect_err("no suite")
+            .fields,
+        ["AUTH_OPAQUE_SETUP"]
+    );
+    assert!(restart(&fakes, &setup, None).await.is_ok());
 }

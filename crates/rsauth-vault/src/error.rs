@@ -39,6 +39,15 @@ pub enum VaultError {
     #[error("Unknown key slot scheme {0}.")]
     UnknownScheme(String),
 
+    /// The vault header uses a scheme other than `rsauth/v1` (a newer client made it, or the
+    /// server changed it).
+    #[error("Unknown vault scheme {0}. Update the app.")]
+    UnknownVaultScheme(String),
+
+    /// Encrypted data names an algorithm this library does not know (its first byte).
+    #[error("Unknown encryption algorithm {0}. Update the app.")]
+    UnknownAlgorithm(u8),
+
     /// The header has no slot with the requested id.
     #[error("The key slot does not exist.")]
     MissingSlot,

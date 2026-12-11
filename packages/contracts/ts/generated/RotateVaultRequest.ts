@@ -9,4 +9,8 @@ export type RotateVaultRequest = { epoch: number,
 /**
  * The proof of the current (old) key.
  */
-proof: string, kid: string, verifier: string, seal: string, slots: Array<VaultSlotRequest>, };
+proof: string, 
+/**
+ * The new header's scheme: `rsauth/v1`, the only one the server accepts.
+ */
+scheme: string, kid: string, verifier: string, seal: string, slots: Array<VaultSlotRequest>, };

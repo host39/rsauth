@@ -924,7 +924,7 @@ mod tests {
     /// A valid `AUTH_OPAQUE_SETUP` (required while password sign-in is on), which `env` adds
     /// unless `pairs` set the variable themselves.
     fn setup() -> String {
-        crate::values::base64::encode(&[7; 128])
+        format!("opaque-v1:{}", crate::values::base64::encode(&[7; 128]))
     }
 
     fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -1011,7 +1011,7 @@ mod tests {
 
     #[test]
     fn reads_the_opaque_setup_while_password_sign_in_is_on() {
-        let setup = crate::values::base64::encode(&[9; 128]);
+        let setup = format!("opaque-v1:{}", crate::values::base64::encode(&[9; 128]));
         let config = AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP", &setup)])).expect("valid");
         assert_eq!(
             config.opaque_setup().map(|setup| setup.bytes().len()),
@@ -1024,6 +1024,12 @@ mod tests {
         assert_eq!(fields(&[("AUTH_OPAQUE_SETUP", "")]), ["AUTH_OPAQUE_SETUP"]);
         assert_eq!(
             fields(&[("AUTH_OPAQUE_SETUP", "short")]),
+            ["AUTH_OPAQUE_SETUP"]
+        );
+        // A setup that names no suite is refused.
+        let bare = crate::values::base64::encode(&[9; 128]);
+        assert_eq!(
+            fields(&[("AUTH_OPAQUE_SETUP", &bare)]),
             ["AUTH_OPAQUE_SETUP"]
         );
         assert_eq!(config.opaque_enrollment(), TimeDelta::hours(72));
@@ -1061,7 +1067,7 @@ mod tests {
 
     #[test]
     fn reads_a_previous_opaque_setup_and_refuses_a_misconfigured_one() {
-        let previous = crate::values::base64::encode(&[8; 128]);
+        let previous = format!("opaque-v1:{}", crate::values::base64::encode(&[8; 128]));
         let config =
             AuthConfig::parse(&env(&[("AUTH_OPAQUE_SETUP_PREVIOUS", &previous)])).expect("valid");
         assert_eq!(
@@ -1467,7 +1473,7 @@ mod tests {
 
     #[test]
     fn recovery_needs_password_sign_in() {
-        let setup = crate::values::base64::encode(&[9; 128]);
+        let setup = format!("opaque-v1:{}", crate::values::base64::encode(&[9; 128]));
         let base = [
             ("AUTH_EMAIL_LINK_URL", "https://app.example/auth/email"),
             ("AUTH_EMAIL_SECRET", SECRET),

@@ -66,10 +66,17 @@ fn ports(pool: &PgPool, fakes: &Fakes) -> Ports {
     .opaque(Arc::new(Suited(fakes.opaque.clone())))
 }
 
+/// The fake's setup under the suite `Suited` claims: a setup names its suite, and the server
+/// refuses one of another suite.
+fn setup() -> String {
+    let (_, encoded) = Fakes::SETUP.split_once(':').expect("named");
+    format!("opaque-v1:{encoded}")
+}
+
 async fn services(pool: &PgPool, fakes: &Fakes) -> (AuthService, AdminService) {
     let config = AuthConfig::builder()
         .setup_token(SETUP_TOKEN)
-        .opaque_setup(Fakes::SETUP)
+        .opaque_setup(setup())
         .lockout_threshold(3)
         .build()
         .expect("valid config");

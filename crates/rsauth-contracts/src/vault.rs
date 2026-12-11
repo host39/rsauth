@@ -128,6 +128,9 @@ pub struct VaultSlotResponse {
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::VaultResponse)]
 pub struct VaultResponse {
+    /// How the client derives the key id, the verifier, and the seal: `rsauth/v1`. Clients
+    /// refuse a scheme they do not know.
+    pub scheme: String,
     /// Key id of the data key, 16 bytes.
     pub kid: String,
     /// Grows by one with every change; send it back with the next change.
@@ -147,6 +150,8 @@ pub struct VaultResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schema(as = rsauth::CreateVaultRequest)]
 pub struct CreateVaultRequest {
+    /// The header's scheme: `rsauth/v1`, the only one the server accepts.
+    pub scheme: String,
     pub kid: String,
     pub verifier: String,
     pub seal: String,
@@ -215,6 +220,8 @@ pub struct RotateVaultRequest {
     pub epoch: i64,
     /// The proof of the current (old) key.
     pub proof: String,
+    /// The new header's scheme: `rsauth/v1`, the only one the server accepts.
+    pub scheme: String,
     pub kid: String,
     pub verifier: String,
     pub seal: String,
@@ -227,6 +234,7 @@ impl fmt::Debug for RotateVaultRequest {
             .debug_struct("RotateVaultRequest")
             .field("epoch", &self.epoch)
             .field("proof", &REDACTED)
+            .field("scheme", &self.scheme)
             .field("kid", &self.kid)
             .field("verifier", &self.verifier)
             .field("seal", &self.seal)
@@ -261,7 +269,7 @@ mod tests {
 
     #[test]
     fn requests_refuse_plaintext_secrets() {
-        let body = r#"{"kid":"a","verifier":"b","seal":"c","slots":[],"passphrase":"hunter2"}"#;
+        let body = r#"{"scheme":"rsauth/v1","kid":"a","verifier":"b","seal":"c","slots":[],"passphrase":"hunter2"}"#;
         assert!(serde_json::from_str::<CreateVaultRequest>(body).is_err());
         let slot =
             r#"{"id":"a","kind":"recovery_key","scheme":"rsauth/v1","wrap":"x","recoveryKey":"k"}"#;

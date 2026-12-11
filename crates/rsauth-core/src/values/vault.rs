@@ -261,6 +261,34 @@ impl fmt::Display for SlotId {
     }
 }
 
+/// The scheme of a vault header (ADR-007, ADR-018): how the client derives the key id, the
+/// verifier, and the seal from the data key. Stored with every vault (`auth.vaults.scheme`), so
+/// a second scheme can run beside the first; the server refuses schemes it does not know. More
+/// schemes may come.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum VaultScheme {
+    /// `rsauth/v1`: the scheme of the RsAuth client library (`seal/v1`, `proof/v1`).
+    RsAuthV1,
+}
+
+impl VaultScheme {
+    pub const ALL: [Self; 1] = [Self::RsAuthV1];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RsAuthV1 => "rsauth/v1",
+        }
+    }
+
+    pub fn parse(text: &str, field: &str) -> AuthResult<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|scheme| scheme.as_str() == text)
+            .ok_or_else(|| AuthError::validation(field, "Must be rsauth/v1."))
+    }
+}
+
 /// The format of a wrap: `rsauth/v1`, or a name an application registered for wraps it made
 /// earlier. 1 to 64 characters of `a-z`, `0-9`, `.`, `_`, `/`, `-`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -457,6 +485,23 @@ mod tests {
         assert_eq!(SlotKind::Passphrase.max(), 1);
         assert_eq!(SlotKind::Password.max(), 1);
         assert_eq!(SlotKind::SecurityKey.max(), 10);
+    }
+
+    #[test]
+    fn vault_schemes_are_known_ones_only() {
+        assert_eq!(
+            VaultScheme::parse("rsauth/v1", "scheme").expect("known"),
+            VaultScheme::RsAuthV1
+        );
+        for text in [
+            "",
+            "rsauth/v2",
+            "RSAUTH/V1",
+            "rsauth/v1 ",
+            "my-app/keyring/v1",
+        ] {
+            assert!(VaultScheme::parse(text, "scheme").is_err(), "{text}");
+        }
     }
 
     #[test]

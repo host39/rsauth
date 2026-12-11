@@ -6,6 +6,11 @@ import type { VaultSlotResponse } from "./VaultSlotResponse";
  */
 export type VaultResponse = { 
 /**
+ * How the client derives the key id, the verifier, and the seal: `rsauth/v1`. Clients
+ * refuse a scheme they do not know.
+ */
+scheme: string, 
+/**
  * Key id of the data key, 16 bytes.
  */
 kid: string, 

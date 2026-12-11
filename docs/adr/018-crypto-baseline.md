@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Follow-ups 1, 3, 4, 7, and 8 are done (see [Follow-Ups](#follow-ups)); 2, 5, 6, and 9 stay open, for the reasons given there.
 
 ## Context
 
@@ -29,17 +29,17 @@ Issue #13 asked for an inventory of every primitive, an agility rule, and a writ
 | --- | --- | --- | --- | --- |
 | Session, setup, enrollment, signup, challenge, and ceremony tokens | 256 bits from the OS (`getrandom`), base64url; SHA-256 at rest, looked up by hash | `rsauth-crypto` (`RandomTokens`), core | Safe | None |
 | Email sign-in and recovery codes and links | Codes of 8 Crockford characters (40 bits), links of 256 bits; HMAC-SHA256 under `AUTH_EMAIL_SECRET` (at least 32 bytes), `AUTH_EMAIL_SECRET_PREVIOUS` during a rotation | `rsauth-crypto` (`HmacHasher`), core email service | Safe (online guessing is bounded by five tries and 15 minutes) | None |
-| Authenticator (TOTP) secrets at rest | XChaCha20-Poly1305, 256-bit `AUTH_MFA_KEY`, random 192-bit nonce, the account id as associated data | `rsauth-crypto` (`MfaCipher`) | Safe | Add a format version (follow-up 1) |
+| Authenticator (TOTP) secrets at rest | XChaCha20-Poly1305, 256-bit `AUTH_MFA_KEY`, random 192-bit nonce, the account id as associated data | `rsauth-crypto` (`MfaCipher`), core | Safe | A version byte and key id in front of every sealed secret (follow-up 1, done) |
 | TOTP codes | HMAC-SHA1 (RFC 6238), 160-bit secrets, 6 digits, 30-second steps | core (`totp`), `rsauth-crypto` | Safe (HMAC-SHA1 has no known weakness; codes are checked live) | SHA-1 leaves validated modules after 2030: offer `SHA256` TOTP where apps support it (follow-up 2) |
 | Recovery codes | 50-bit codes, HMAC-SHA256 under a key derived from `AUTH_MFA_KEY` (`HMAC(key, "rsauth.mfa.recovery")`) | core MFA service | Safe | None |
 | Passkey user handles | HMAC-SHA256 of the account id under a key derived from `AUTH_MFA_KEY` | core | Safe | None |
-| Vault data key and record encryption | XChaCha20-Poly1305, 256-bit data key, random 192-bit nonce, framed associated data (label, key id, kind, id) | `rsauth-vault` (client) | Safe (128-bit post-quantum) | None |
+| Vault data key and record encryption | XChaCha20-Poly1305, 256-bit data key, random 192-bit nonce, framed associated data (label, key id, kind, id); output starts with an algorithm id byte | `rsauth-vault` (client) | Safe (128-bit post-quantum) | None (algorithm id since follow-up 4) |
 | Vault slot wraps | XChaCha20-Poly1305 under a key from HKDF-SHA256 with a versioned info (`rsauth/vault/kek/<kind>/v1`) | `rsauth-vault` | Safe | None |
 | Vault passphrase slots | Argon2id, default 64 MiB, 10 passes, 1 lane, 16-byte salt (accepted 19 to 128 MiB, 1 to 16 passes, 1 to 4 lanes), then HKDF-SHA256 | `rsauth-vault` | Safe | Raise the default with hardware; the stored `kdf_*` columns keep old slots readable |
 | Vault recovery keys | 256 random bits plus a 16-bit SHA-256 checksum, Crockford base32; HKDF-SHA256 to the wrap key | `rsauth-vault` | Safe | None |
 | Vault security key slots | WebAuthn PRF (the authenticator's `hmac-secret`, HMAC-SHA256), 32-byte output, HKDF-SHA256 with the slot's 16 to 64-byte salt | `rsauth-vault::prf`, the authenticator | Safe (symmetric; the credential's signature plays no part) | None |
 | Vault password slots | HKDF-SHA256 of OPAQUE's 64-byte export key with a 32-byte salt | `rsauth-vault::password` | Inherits OPAQUE's exposure (below) | Follows the hybrid aPAKE |
-| Vault seal and proof of key possession | HMAC-SHA256 under HKDF(data key, `rsauth/vault/seal/v1`); proof from HKDF(data key, `rsauth/vault/proof/v1`), stored as its SHA-256 (`ShaDigest`), compared in constant time | `rsauth-vault`, `rsauth-crypto`, core | Safe | Add a header scheme (follow-up 3) |
+| Vault seal and proof of key possession | HMAC-SHA256 under HKDF(data key, `rsauth/vault/seal/v1`); proof from HKDF(data key, `rsauth/vault/proof/v1`), stored as its SHA-256 (`ShaDigest`), compared in constant time | `rsauth-vault`, `rsauth-crypto`, core | Safe | Header scheme `rsauth/v1` in `auth.vaults.scheme` (follow-up 3, done) |
 | OPAQUE client key stretching | Argon2id, 64 MiB, 3 passes, 4 lanes, fixed salt (the OPRF output is already unique per record), the parameters of `@serenity-kit/opaque` | `rsauth-opaque` (`Stretch`) and the browser package | Safe | Fixed by the suite: a change is a new suite |
 
 ### Public Key
@@ -78,25 +78,27 @@ OPAQUE is the one place where a classical algorithm protects a long-lived secret
 
 | Rule | Holds | Exceptions found |
 | --- | --- | --- |
-| Agility | Vault slots (`scheme` `rsauth/v1`, `kdf_alg` `argon2id`, versioned HKDF infos and associated data labels; unknown schemes refused); OPAQUE records (`suite`, `CHECK`); passkeys (the stored COSE key carries its `alg`); OpenID Connect (an explicit allow list) | TOTP secrets, the vault header, the OPAQUE setup, record encryption output (follow-ups 1, 3, 4, 7); recovery code hashes carry no algorithm id, accepted because a new algorithm can only come with new codes, which the user generates anyway |
+| Agility | Vault slots (`scheme` `rsauth/v1`, `kdf_alg` `argon2id`, versioned HKDF infos and associated data labels; unknown schemes refused); OPAQUE records (`suite`, `CHECK`); passkeys (the stored COSE key carries its `alg`); OpenID Connect (an explicit allow list); since the follow-ups also TOTP secrets (version and key id), the vault header (`scheme`), record encryption (algorithm id byte), and the OPAQUE setup (`opaque-v1:` prefix) | Recovery code hashes carry no algorithm id, accepted because a new algorithm can only come with new codes, which the user generates anyway |
 | Symmetric first | Every symmetric use above; no AES, no RSA of our own | TOTP's HMAC-SHA1, required by RFC 6238 and the apps (follow-up 2) |
 | Public key only where unavoidable | TLS, ID tokens, WebAuthn, OPAQUE only | None |
 | Hybrid | Outbound TLS and SMTP on the library's provider | SMTP on an application's default provider; classical fallback and TLS 1.2 in the fetches (follow-ups 5, 6) |
-| Audited libraries | All primitives from the crates above; WebAuthn parses CBOR, COSE, and DER itself but verifies with `ring` | Two copies of a constant-time comparison in the core (`TokenHash::matches`, the vault's `same`); TOTP codes compared with `==` on integers (follow-up 8) |
+| Audited libraries | All primitives from the crates above; WebAuthn parses CBOR, COSE, and DER itself but verifies with `ring`; the core's constant-time comparisons go through one helper on `subtle` (`rsauth_core::values::same`, follow-up 8) | None |
 | Timing | Hybrid TLS since ADR-010 | OPAQUE has no hybrid option yet, and none can exist before a standard; tracked under OPAQUE above |
 
 ### Follow-Ups
 
-Gaps found by the inventory, to fix in their own changes (none is fixed here):
+Gaps found by the inventory, to fix in their own changes (none is fixed by this decision itself; the note after each says what came of it):
 
-1. **TOTP secrets carry no format version or key id.** `auth.totp_factors.secret` is the nonce and ciphertext only, and a rotation tries `AUTH_MFA_KEY` and then `AUTH_MFA_KEY_PREVIOUS`. Add a one-byte version (or a column) to every sealed secret, so another AEAD or a key id can be added without a guess. Before `1.0.0` this changes the format outright, with no reader for unprefixed values.
-2. **TOTP is HMAC-SHA1 only.** Safe today, but SHA-1 is disallowed in validated modules after 2030 (NIST IR 8547, Table 8). Offer `algorithm=SHA256` in the enrollment URI as an option, stored with the factor, once enough authenticator apps honour it.
-3. **The vault header has no scheme of its own.** `auth.vaults` stores `kid`, `verifier`, and `seal`; their derivations are versioned (`seal/v1`, `proof/v1`) but the row is not. Add a `scheme` column before `1.0.0`, so a second vault scheme can come later as an expand-only change.
-4. **Record encryption returns no algorithm id.** `Keys::encrypt` and `seal_record` return the nonce and ciphertext; the application's label carries its version only in the associated data. Document that applications store their label's version with each record, or offer an envelope that writes the scheme in front.
-5. **SMTP follows an installed default provider.** An application that installs `ring` as its process default gets classical key exchange to the mail server. Say so in the integration guide's TLS section, with the advice to install aws-lc-rs with `prefer-post-quantum` or none.
-6. **Classical fallback in outbound TLS.** Plan an option (and later a default, before 2035) that refuses servers without a hybrid group and TLS 1.2.
-7. **The OPAQUE setup value names no suite.** `AUTH_OPAQUE_SETUP` is the bare 128-byte `opaque-v1` setup. A second suite needs a setup of its own: either a prefixed value or a variable per suite, decided with the hybrid suite.
-8. **One constant-time helper.** Replace the two hand-written comparisons with one shared, tested helper (or `subtle`, which the core's dependency rules allow), and use it for TOTP codes too, as the security notes promise.
+1. **TOTP secrets carry no format version or key id.** `auth.totp_factors.secret` is the nonce and ciphertext only, and a rotation tries `AUTH_MFA_KEY` and then `AUTH_MFA_KEY_PREVIOUS`. Add a one-byte version (or a column) to every sealed secret, so another AEAD or a key id can be added without a guess. Before `1.0.0` this changes the format outright, with no reader for unprefixed values. **Done:** every stored secret is `version (1) || key id (8 bytes, the start of HMAC-SHA256(key, "rsauth.mfa.key-id")) || nonce || ciphertext`, with the header in the associated data; the server picks the key by its id and refuses unknown versions and key ids ([ADR-008](./008-two-factor-authentication.md)).
+2. **TOTP is HMAC-SHA1 only.** Safe today, but SHA-1 is disallowed in validated modules after 2030 (NIST IR 8547, Table 8). Offer `algorithm=SHA256` in the enrollment URI as an option, stored with the factor, once enough authenticator apps honour it. **Open, on purpose:** widely used authenticator apps still ignore the `algorithm` parameter and compute HMAC-SHA1 codes, so a SHA-256 secret would lock people out without warning; HMAC-SHA1 keeps its full strength inside HMAC (RFC 6238 requires it), and the 2030 date concerns validated modules, not the security of the codes. Revisit before 2030 or when the common apps honour the parameter; the versioned secret format (follow-up 1) leaves room to store the algorithm with the factor.
+3. **The vault header has no scheme of its own.** `auth.vaults` stores `kid`, `verifier`, and `seal`; their derivations are versioned (`seal/v1`, `proof/v1`) but the row is not. Add a `scheme` column before `1.0.0`, so a second vault scheme can come later as an expand-only change. **Done:** `auth.vaults.scheme` (`text`, `CHECK (scheme IN ('rsauth/v1'))`, migration `20261220120000_add_crypto_ids`), required in the create and rotate bodies and returned with the vault; the server refuses other schemes, and the client library refuses a header of a scheme it does not know (`UnknownVaultScheme`) before it opens a slot ([ADR-007](./007-e2ee-vault.md)).
+4. **Record encryption returns no algorithm id.** `Keys::encrypt` and `seal_record` return the nonce and ciphertext; the application's label carries its version only in the associated data. Document that applications store their label's version with each record, or offer an envelope that writes the scheme in front. **Done:** `Keys::encrypt` and `Keys::seal_record` return one value, an algorithm id byte (`RECORD_ALGORITHM`, 1 for XChaCha20-Poly1305), the nonce, and the ciphertext; `decrypt` and `open_record` refuse other ids (`UnknownAlgorithm`), and the id is part of the associated data, so it cannot be swapped without failing authentication.
+5. **SMTP follows an installed default provider.** An application that installs `ring` as its process default gets classical key exchange to the mail server. Say so in the integration guide's TLS section, with the advice to install aws-lc-rs with `prefer-post-quantum` or none. **Open, on purpose:** the provider is the application's choice, and lettre takes the process default when one is installed, so the library cannot force hybrid key exchange without overriding an application's TLS policy; what remains is the note in the guide, which belongs with the SMTP documentation rather than these format changes.
+6. **Classical fallback in outbound TLS.** Plan an option (and later a default, before 2035) that refuses servers without a hybrid group and TLS 1.2. **Open, on purpose:** Microsoft Entra ID and many OpenID Connect providers do not offer `X25519MLKEM768` yet, so refusing the classical groups or TLS 1.2 now would break sign-in; the fetches carry only public keys and discovery documents, which a recording does not turn into a secret. Revisit as providers move, and before 2035.
+7. **The OPAQUE setup value names no suite.** `AUTH_OPAQUE_SETUP` is the bare 128-byte `opaque-v1` setup. A second suite needs a setup of its own: either a prefixed value or a variable per suite, decided with the hybrid suite. **Done:** the value is `<suite>:<base64url>` (`opaque-v1:...`, as `generate_setup` writes it); a value without a suite is a configuration error, and the server refuses at startup a current or previous setup of another suite than it runs (`rsauth.opaque.suite-mismatch`, [ADR-011](./011-opaque-password-authentication.md)).
+8. **One constant-time helper.** Replace the two hand-written comparisons with one shared, tested helper (or `subtle`, which the core's dependency rules allow), and use it for TOTP codes too, as the security notes promise. **Done:** `rsauth_core::values::same` on `subtle` serves token and code hashes, vault proofs, and passkey user handles; TOTP checks compute and compare every step of the window with it (`totp::find`); the vault client's data key compares in constant time too.
+
+9. **The vault `scheme` is not bound into slot seals.** The header's `scheme` is checked before any slot opens, but the slot wraps and the proof do not include it in their associated data. **Open, on purpose:** the slots carry their own `scheme`, and a second vault scheme needs new derivations anyway; bind it then.
 
 ## Consequences
 
@@ -114,7 +116,7 @@ Gaps found by the inventory, to fix in their own changes (none is fixed here):
 ### Neutral
 
 - Identity provider and authenticator signatures stay classical until the providers move; they are checked live, so this is a 2035 compliance question rather than a harvest risk.
-- No code, schema, or configuration changes with this decision.
+- No code, schema, or configuration changes with this decision; the follow-ups made them later.
 
 ## Alternatives Considered
 

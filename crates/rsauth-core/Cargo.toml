@@ -15,6 +15,7 @@ testing = []
 [dependencies]
 async-trait = { workspace = true }
 chrono = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }

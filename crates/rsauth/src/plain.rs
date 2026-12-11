@@ -653,6 +653,7 @@ async fn the_client_library_and_the_service_agree() {
     /// The stored vault as the server's response carries it.
     fn header(vault: &crate::Vault) -> Header {
         Header {
+            scheme: vault.scheme.as_str().to_owned(),
             kid: vault.kid.as_str().to_owned(),
             epoch: vault.epoch,
             verifier: vault.verifier.as_str().to_owned(),
@@ -732,6 +733,7 @@ async fn the_client_library_and_the_service_agree() {
         .create(
             &caller,
             NewVault::new(
+                request.scheme.clone(),
                 request.kid.clone(),
                 request.verifier.clone(),
                 request.seal.clone(),

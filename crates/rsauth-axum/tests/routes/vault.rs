@@ -23,6 +23,7 @@ fn proof(byte: u8) -> String {
 
 fn body(app: &App) -> Value {
     json!({
+        "scheme": "rsauth/v1",
         "kid": encode(&[1; 16]),
         "verifier": encode(&app.fakes.tokens.sha256(&[1; 32])),
         "seal": encode(&[5; 32]),
@@ -165,6 +166,7 @@ async fn rotation_swaps_the_key() {
     let rotate = json!({
         "epoch": 1,
         "proof": proof(1),
+        "scheme": "rsauth/v1",
         "kid": encode(&[2; 16]),
         "verifier": encode(&app.fakes.tokens.sha256(&[2; 32])),
         "seal": encode(&[8; 32]),
@@ -175,6 +177,7 @@ async fn rotation_swaps_the_key() {
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.body["data"]["kid"], encode(&[2; 16]));
+    assert_eq!(reply.body["data"]["scheme"], "rsauth/v1");
     assert_eq!(reply.body["data"]["epoch"], 2);
 }
 
@@ -199,6 +202,24 @@ async fn invalid_values_name_their_field() {
     let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     assert_eq!(reply.body["field"], "slots[1].wrap", "{}", reply.body);
+}
+
+/// The header names its scheme (ADR-018): an unknown one is refused by name, and a body
+/// without one does not read.
+#[tokio::test]
+async fn unknown_vault_schemes_are_refused() {
+    let (app, token) = vault_app().await;
+    let mut sent = body(&app);
+    sent["scheme"] = json!("rsauth/v2");
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    assert_eq!(reply.body["field"], "scheme", "{}", reply.body);
+    let mut sent = body(&app);
+    sent.as_object_mut().expect("object").remove("scheme");
+    let reply = app.send(post("/auth/vault").token(&token).json(sent)).await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    reply.assert_error(StatusCode::NOT_FOUND, "VAULT_MISSING");
 }
 
 /// A security key slot carries its relying party id there and back; one on another kind is

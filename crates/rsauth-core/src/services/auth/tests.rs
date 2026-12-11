@@ -895,7 +895,15 @@ async fn password_vault_slots_need_password_sign_in() {
     )
     .password(encode(&[4; 32]));
     let digest = Digest::sha256(fakes.tokens.as_ref(), &[1; 32]);
-    let input = |slots| NewVault::new(encode(&[1; 16]), encode(&digest), encode(&[1; 32]), slots);
+    let input = |slots| {
+        NewVault::new(
+            "rsauth/v1",
+            encode(&[1; 16]),
+            encode(&digest),
+            encode(&[1; 32]),
+            slots,
+        )
+    };
     let error = vault
         .create(&caller, input(vec![recovery.clone(), password]))
         .await

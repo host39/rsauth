@@ -44,13 +44,36 @@ pub(crate) struct Setups {
 
 impl Setups {
     /// Reads the setups of `config` through `server`: `None` while password sign-in is off (or
-    /// no setup is given). Fails when a setup does not parse, or when the previous one has the
-    /// current one's server key: records would then not tell which setup made them.
+    /// no setup is given). Fails when a setup names another suite than the server runs
+    /// (ADR-018), when it does not parse, or when the previous one has the current one's server
+    /// key: records would then not tell which setup made them.
     pub(crate) fn load(server: &dyn OpaqueServer, config: &AuthConfig) -> AuthResult<Option<Self>> {
         let Some(current) = config.opaque_setup() else {
             return Ok(None);
         };
+        if current.suite() != server.suite() {
+            return Err(AuthError::internal(
+                "rsauth.opaque.suite-mismatch AUTH_OPAQUE_SETUP",
+                format!(
+                    "the OPAQUE setup is for suite {}, the server runs {}",
+                    current.suite(),
+                    server.suite()
+                ),
+            ));
+        }
         let current = Keyed::load(server, current)?;
+        if let Some(previous) = config.opaque_previous()
+            && previous.suite() != server.suite()
+        {
+            return Err(AuthError::internal(
+                "rsauth.opaque.suite-mismatch AUTH_OPAQUE_SETUP_PREVIOUS",
+                format!(
+                    "the previous OPAQUE setup is for suite {}, the server runs {}",
+                    previous.suite(),
+                    server.suite()
+                ),
+            ));
+        }
         let previous = match config.opaque_previous() {
             Some(previous) => Some(Keyed::load(server, previous).map_err(|_| {
                 AuthError::internal(

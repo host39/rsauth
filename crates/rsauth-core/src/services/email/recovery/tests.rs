@@ -14,7 +14,7 @@ use crate::ports::{EmailRepository, Mail, UserRepository};
 use crate::services::fixture::{PASSWORD, SETUP, WRONG, client, client_at};
 use crate::services::{AuthService, OpaqueService, SignIn, SignedIn};
 use crate::testing::{FakeMailer, FakeOpaque, Fakes};
-use crate::values::{AuthMethod, base64};
+use crate::values::AuthMethod;
 
 const JANE: &str = "jane@example.com";
 const NEW: &str = "a brand new passphrase";
@@ -36,7 +36,7 @@ fn settings(recovery: bool) -> EmailConfig {
 async fn start(fakes: &Fakes, methods: &[AuthMethod], recovery: bool) -> AuthService {
     let config = AuthConfig::builder()
         .methods(methods.to_vec())
-        .opaque_setup(base64::encode(&[5; 128]))
+        .opaque_setup(crate::testing::Fakes::setup(5))
         .email(settings(recovery))
         .registration(Signups::Open)
         .setup_token(SETUP)

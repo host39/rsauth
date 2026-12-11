@@ -28,7 +28,7 @@ const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 /// The setup before the rotation; the current one is `Fakes::SETUP`.
 fn old() -> String {
-    base64::encode(&[6; 128])
+    Fakes::setup(6)
 }
 
 /// The services over `fakes` before the rotation: `old()` is the only setup.
@@ -636,7 +636,7 @@ async fn the_previous_setup_must_be_readable_and_differ() {
     same[100] = 9;
     let config = AuthConfig::builder()
         .opaque_setup(Fakes::SETUP)
-        .opaque_previous(base64::encode(&same))
+        .opaque_previous(format!("{}:{}", FakeOpaque::SUITE, base64::encode(&same)))
         .build()
         .expect("differs as text");
     let error = AuthService::new(fakes.ports(), config)
@@ -647,6 +647,36 @@ async fn the_previous_setup_must_be_readable_and_differ() {
         matches!(&error, AuthError::Internal { key, .. } if key.starts_with("rsauth.opaque.setup-repeated")),
         "{error:?}"
     );
+}
+
+/// Setups name their suite (ADR-018): the server refuses at startup a current or previous
+/// setup of a suite it does not run.
+#[tokio::test]
+async fn setups_of_another_suite_are_refused_at_startup() {
+    let fakes = Fakes::new();
+    let other = format!("opaque-v1:{}", base64::encode(&[7; 128]));
+    for (config, variable) in [
+        (
+            AuthConfig::builder().opaque_setup(&other),
+            "AUTH_OPAQUE_SETUP",
+        ),
+        (
+            AuthConfig::builder()
+                .opaque_setup(Fakes::SETUP)
+                .opaque_previous(&other),
+            "AUTH_OPAQUE_SETUP_PREVIOUS",
+        ),
+    ] {
+        let config = config.build().expect("valid as text");
+        let error = AuthService::new(fakes.ports(), config)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(&error, AuthError::Internal { key, .. } if *key == format!("rsauth.opaque.suite-mismatch {variable}")),
+            "{error:?}"
+        );
+    }
 }
 
 fn decode32(text: &str) -> Vec<u8> {

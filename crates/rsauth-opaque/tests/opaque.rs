@@ -10,7 +10,11 @@ const PASSWORD: &str = "correct horse battery staple";
 const IDENTIFIER: &[u8] = b"identifier";
 
 fn setup() -> Vec<u8> {
-    base64::decode(&generate_setup()).expect("base64url")
+    let text = generate_setup();
+    let encoded = text
+        .strip_prefix(&format!("{SUITE}:"))
+        .expect("the setup names its suite");
+    base64::decode(encoded).expect("base64url")
 }
 
 /// Registers `password` and returns the record and the export key.

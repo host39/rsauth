@@ -2,7 +2,8 @@
 
 use std::array::TryFromSliceError;
 use std::fmt;
-use std::hint::black_box;
+
+use crate::values::same;
 
 /// An opaque bearer token: 32 random bytes, base64url without padding. Shown to the client once
 /// at sign-in and never stored or logged. `Debug` prints `***`; there is no `Display` or `Eq`.
@@ -29,7 +30,7 @@ impl fmt::Debug for SessionToken {
 
 /// SHA-256 of a token string. Sessions are stored and looked up by this hash. `Debug` is
 /// redacted as well, because hashes stay out of logs.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct TokenHash([u8; TokenHash::LEN]);
 
 impl TokenHash {
@@ -43,14 +44,26 @@ impl TokenHash {
         &self.0
     }
 
-    /// Constant-time equality, for comparing secrets (such as the setup token) by their hashes.
-    /// Both sides have the same fixed length, so neither content nor length leaks through timing.
+    /// Constant-time equality ([`same`]), for comparing secrets (such as the setup token) by
+    /// their hashes. Both sides have the same fixed length, so neither content nor length leaks
+    /// through timing.
     pub fn matches(&self, other: &TokenHash) -> bool {
-        let mut difference = 0u8;
-        for (left, right) in self.0.iter().zip(other.0.iter()) {
-            difference |= black_box(left ^ right);
-        }
-        black_box(difference) == 0
+        same(&self.0, &other.0)
+    }
+}
+
+/// Equality goes through [`same`], so `==` cannot become a timing leak.
+impl PartialEq for TokenHash {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other)
+    }
+}
+
+impl Eq for TokenHash {}
+
+impl std::hash::Hash for TokenHash {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 

@@ -131,7 +131,7 @@ impl SignupRepository for SqlxSignupRepository {
             return Ok(None);
         };
         let request = SignupRequest::try_from(row)?;
-        let verdict = if request.approve_hash == *hash {
+        let verdict = if request.approve_hash.matches(hash) {
             Verdict::Approve
         } else {
             Verdict::Reject
