@@ -177,6 +177,7 @@ Self-signup with administrator approval by email for every sign-in method: pendi
 
 ### Security
 
+- The OPAQUE client's `Registration::start` no longer copies the password into an unzeroized `String` to check the policy; `Password::check` applies it on the borrowed text.
 - OpenID Connect: an ID token is remembered as exchanged by its signed part (header and claims), not its whole text. An ES256 or ES384 signature has a second valid form (`s` and `n - s`), so a copy of an exchanged token with its signature re-encoded could mint a second session. Tokens exchanged before the upgrade are remembered under the old key, so such a copy of one of those still works once until it expires.
 - The vault client always asks for the rollback epoch: `unlock`, `Keys::change`, `Keys::rotate`, and `Keys::disable` take `seen: Option<i64>` (the highest epoch the application stored, `None` only on a device's first read) and fail with `Rollback` below it, so the plain unlock path no longer skips the check (`Keys::verify` does either). `@rsauth/vault` `open`, `change`, `rotate`, and `disable` take `seen: number | null` the same way.
 - `AdminService` refuses a pending account (`ACCOUNT_PENDING`) whatever its role, so code that identifies callers with `AuthService::identify` (which admits pending accounts) gives a pending administrator no rights. The axum guard already refused them.
