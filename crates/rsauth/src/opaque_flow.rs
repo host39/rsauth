@@ -196,3 +196,227 @@ async fn the_builder_needs_storage_and_a_server_for_opaque() {
         .expect("built");
     assert!(auth.opaque().is_none());
 }
+
+/// A vault password slot (ADR-016) with the real protocol: the export key of the registration
+/// and of every sign-in is the same, a password change gives a new one, the slot made with the
+/// old one is stale (by the server's hint and by its wrap) until the client rewraps it with the
+/// key the change gave, and the next sign-in opens it.
+#[cfg(feature = "vault")]
+#[tokio::test]
+async fn a_password_vault_slot_follows_the_password() {
+    use crate::vault::{Header, Keys, RecoveryKey, Secret, Slot, VaultError, new_id, unlock};
+    use crate::{NewVault, SlotInput, Vault, VaultChange};
+
+    fn input(slot: &Slot) -> SlotInput {
+        let input = SlotInput::new(
+            slot.id.clone(),
+            slot.kind.as_str(),
+            slot.scheme.clone(),
+            slot.label.clone(),
+            slot.wrap.clone(),
+        );
+        match &slot.salt {
+            Some(salt) => input.password(salt.clone()),
+            None => input,
+        }
+    }
+    fn header(vault: &Vault) -> Header {
+        let slots = vault
+            .slots
+            .iter()
+            .map(|slot| Slot {
+                id: slot.id.to_string(),
+                kind: serde_json::from_value(serde_json::json!(slot.kind.as_str())).expect("kind"),
+                scheme: slot.scheme.as_str().to_owned(),
+                label: slot.label.as_str().to_owned(),
+                wrap: slot.wrap.as_str().to_owned(),
+                kdf: None,
+                prf_salt: None,
+                credential_id: None,
+                rp_id: None,
+                salt: slot.salt.as_ref().map(|salt| salt.as_str().to_owned()),
+                stale: slot.stale,
+            })
+            .collect();
+        Header {
+            kid: vault.kid.as_str().to_owned(),
+            epoch: vault.epoch,
+            verifier: vault.verifier.as_str().to_owned(),
+            seal: vault.seal.as_str().to_owned(),
+            slots,
+        }
+    }
+    // Test randomness: a counter stream, never for real keys.
+    let mut counter = 0u8;
+    let mut random = move |bytes: &mut [u8]| {
+        for byte in bytes {
+            counter = counter.wrapping_add(1);
+            *byte = counter;
+        }
+    };
+
+    let config = AuthConfig::builder()
+        .setup_token(SETUP)
+        .opaque_setup(generate_setup())
+        .vault(true)
+        .build()
+        .expect("valid config");
+    let mut ports = Fakes::new()
+        .ports()
+        .digest(Arc::new(crate::ports::ShaDigest));
+    ports.opaque = Some(Arc::new(Server::new()));
+    let auth = RsAuth::builder()
+        .ports(ports)
+        .config(config)
+        .build()
+        .await
+        .expect("built");
+    let opaque = auth.opaque().expect("OPAQUE on");
+    let service = auth.vault().expect("vault on");
+
+    // Registration gives the export key; the sign-in gives the same one.
+    let (registration, request) = Client::start(PASSWORD).expect("starts");
+    let step = opaque
+        .register_start("root", &request)
+        .await
+        .expect("answered");
+    let registered = registration
+        .finish(PASSWORD, &step.response)
+        .expect("finishes");
+    let signed = opaque
+        .register_finish(
+            step.token.expose(),
+            "root",
+            Some(SETUP),
+            &registered.upload,
+            &client(),
+        )
+        .await
+        .expect("registered");
+    let caller = principal(&auth, &signed).await;
+    let (started, request) = Login::start(PASSWORD).expect("starts");
+    let step = opaque
+        .login_start("root", &request, &client())
+        .await
+        .expect("answered");
+    let logged = started.finish(PASSWORD, &step.response).expect("finishes");
+    assert_eq!(*logged.export_key, *registered.export_key);
+    assert_eq!(
+        logged.export_key.len(),
+        crate::vault::password::EXPORT_KEY_BYTES
+    );
+
+    let keys = Keys::generate(&mut random);
+    let (recovery_id, password_id) = (new_id(&mut random), new_id(&mut random));
+    let recovery = RecoveryKey::generate(&mut random);
+    let slots = vec![
+        keys.recovery(&mut random, &recovery_id, "Paper", &recovery)
+            .expect("slot"),
+        keys.password(&mut random, &password_id, "Password", &logged.export_key)
+            .expect("slot"),
+    ];
+    let request = keys.create(slots, 1).expect("request");
+    let vault = service
+        .create(
+            &caller,
+            NewVault::new(
+                request.kid.clone(),
+                request.verifier.clone(),
+                request.seal.clone(),
+                request.slots.iter().map(input).collect(),
+            ),
+        )
+        .await
+        .expect("created");
+    let stored = header(&vault);
+    assert!(!stored.password().expect("slot").stale);
+    unlock(
+        &stored,
+        &password_id,
+        &Secret::Password(&logged.export_key),
+        Some(1),
+        &[],
+    )
+    .expect("opens");
+
+    // A password change proves the old password and registers the new one.
+    let (current, credential_request) = Login::start(PASSWORD).expect("starts");
+    let (next, registration_request) = Client::start(NEW_PASSWORD).expect("starts");
+    let change = opaque
+        .change_start(
+            &caller,
+            &credential_request,
+            &registration_request,
+            &client(),
+        )
+        .await
+        .expect("answered");
+    let proven = current
+        .finish(PASSWORD, &change.credential_response)
+        .expect("the current password");
+    let renewed = next
+        .finish(NEW_PASSWORD, &change.registration_response)
+        .expect("finishes");
+    assert_eq!(*proven.export_key, *registered.export_key);
+    assert_ne!(*renewed.export_key, *registered.export_key);
+    opaque
+        .change_finish(
+            &caller,
+            change.token.expose(),
+            &proven.finalization,
+            &renewed.upload,
+            &client(),
+        )
+        .await
+        .expect("changed");
+
+    // Until the client rewraps the slot, it is stale.
+    let read = header(&service.get(&caller).await.expect("read"));
+    assert!(read.password().expect("slot").stale);
+    assert_eq!(
+        unlock(
+            &read,
+            &password_id,
+            &Secret::Password(&renewed.export_key),
+            Some(1),
+            &[]
+        )
+        .err(),
+        Some(VaultError::StalePassword)
+    );
+    let rewrapped = keys
+        .password(&mut random, &password_id, "Password", &renewed.export_key)
+        .expect("slot");
+    let (request, expected) = keys
+        .change(&read, Some(1))
+        .replace(rewrapped)
+        .finish()
+        .expect("change");
+    let mut patch = VaultChange::new(request.epoch, request.proof.clone(), request.seal.clone());
+    for slot in &request.replace {
+        patch = patch.replace(input(slot));
+    }
+    let changed = header(&service.change(&caller, patch).await.expect("changed"));
+    assert_eq!(changed, expected);
+
+    // The next sign-in with the new password opens it.
+    let signed = login(opaque, "root", NEW_PASSWORD).await.expect("signs in");
+    assert_eq!(signed.user.id, caller.user_id);
+    let (started, request) = Login::start(NEW_PASSWORD).expect("starts");
+    let step = opaque
+        .login_start("root", &request, &client())
+        .await
+        .expect("answered");
+    let logged = started
+        .finish(NEW_PASSWORD, &step.response)
+        .expect("finishes");
+    let opened = unlock(
+        &changed,
+        &password_id,
+        &Secret::Password(&logged.export_key),
+        Some(2),
+        &[],
+    )
+    .expect("opens");
+    assert_eq!(opened.key(), keys.key());
+}

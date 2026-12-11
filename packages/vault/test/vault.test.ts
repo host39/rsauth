@@ -12,6 +12,7 @@ import {
   decrypt,
   disable,
   encrypt,
+  findPasswordSlot,
   generateKeys,
   type Header,
   isVaultError,
@@ -21,6 +22,8 @@ import {
   newSlotId,
   open,
   passphraseSlot,
+  passwordKek,
+  passwordSlot,
   recoverySlot,
   rotate,
 } from "@rsauth/vault";
@@ -209,6 +212,59 @@ describe("a vault's life", () => {
     assert.throws(
       () => passphraseSlot(generateKeys(), newSlotId(), "Passphrase", "short"),
       (error) => isVaultError(error, "WeakPassphrase")
+    );
+  });
+
+  test("a password slot opens with its export key and goes stale with a new password", () => {
+    const keys = generateKeys();
+    const recovery = newRecoveryKey();
+    const oldExport = new Uint8Array(64).fill(0x11);
+    const newExport = new Uint8Array(64).fill(0x12);
+    const recoveryId = newSlotId();
+    const passwordId = newSlotId();
+    assert.throws(
+      () => createVault(keys, [passwordSlot(keys, passwordId, "Password", oldExport)], 1),
+      (error) => isVaultError(error, "Invalid")
+    );
+    const created = createVault(
+      keys,
+      [
+        recoverySlot(keys, recoveryId, "Recovery key", recovery),
+        passwordSlot(keys, passwordId, "Password", oldExport),
+      ],
+      1
+    );
+    const header: Header = { ...created, epoch: 1 };
+    const slot = findPasswordSlot(header);
+    assert.equal(slot?.id, passwordId);
+    assert.equal(open(header, passwordId, { kind: "password", exportKey: oldExport }, 1), keys);
+    assert.throws(
+      () => open(header, passwordId, { kind: "password", exportKey: newExport }, 1),
+      (error) => isVaultError(error, "StalePassword")
+    );
+    // The server's stale hint is read, not sealed.
+    const hinted: Header = {
+      ...header,
+      slots: header.slots.map((item) => (item.id === passwordId ? { ...item, stale: true } : item)),
+    };
+    check(keys, hinted, 1);
+
+    const rewrapped = passwordSlot(keys, passwordId, "Password", newExport);
+    const edited = change(keys, header, { replace: [rewrapped] }, 1);
+    assert.equal(
+      open(edited.header, passwordId, { kind: "password", exportKey: newExport }, 2),
+      keys
+    );
+
+    const salt = new Uint8Array(32).fill(0x22);
+    const kek = passwordKek(oldExport, salt);
+    assert.equal(
+      Buffer.from(kek).toString("hex"),
+      "eca35004c001f77291e79a02643f2cef6e5168aa4d4c07903222d53dcaddcb63"
+    );
+    assert.throws(
+      () => passwordKek(new Uint8Array(32), salt),
+      (error) => isVaultError(error, "Invalid")
     );
   });
 });

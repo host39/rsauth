@@ -50,6 +50,8 @@ fn passphrase_slot(keys: &Keys, random: &mut dyn crate::Random) -> Slot {
         prf_salt: None,
         credential_id: None,
         rp_id: None,
+        salt: None,
+        stale: false,
     }
     .seal(
         random,
@@ -125,6 +127,8 @@ fn a_composed_passphrase_unlocks_like_a_decomposed_one() {
         prf_salt: None,
         credential_id: None,
         rp_id: None,
+        salt: None,
+        stale: false,
     }
     .seal(
         &mut random,
@@ -478,6 +482,8 @@ fn legacy_schemes_open_through_their_handler() {
         prf_salt: None,
         credential_id: None,
         rp_id: None,
+        salt: None,
+        stale: false,
     };
     let header = keys.create(vec![slot], 1).expect("request").header();
     let error = unlock(
@@ -867,4 +873,226 @@ fn mangled_headers_never_panic() {
         );
     }
     assert!(parsed > 0, "some mutations still parse");
+}
+
+const PASSWORD_ID: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000004";
+/// The export keys of two registrations of the account's password.
+const OLD_EXPORT: [u8; 64] = [0x11; 64];
+const NEW_EXPORT: [u8; 64] = [0x12; 64];
+
+/// A vault with a recovery key slot and a password slot from [`OLD_EXPORT`].
+fn with_password() -> Vault {
+    let mut random = stream(1);
+    let keys = keys();
+    let recovery = RecoveryKey::new([5; 32]);
+    let slots = vec![
+        keys.recovery(&mut random, RECOVERY_ID, "Recovery key", &recovery)
+            .expect("recovery slot"),
+        keys.password(&mut random, PASSWORD_ID, "Password", &OLD_EXPORT)
+            .expect("password slot"),
+    ];
+    let header = keys.create(slots, 1).expect("request").header();
+    Vault {
+        keys,
+        recovery,
+        header,
+    }
+}
+
+#[test]
+fn the_password_key_is_hkdf_of_the_export_key() {
+    // HKDF-SHA256(0x11 * 64, salt 0x22 * 32, info "rsauth/vault/kek/password/v1"), computed
+    // independently of this crate.
+    let kek = crate::password::kek(&[0x11; 64], &[0x22; 32]).expect("derived");
+    let expected = "eca35004c001f77291e79a02643f2cef6e5168aa4d4c07903222d53dcaddcb63";
+    let hex: String = kek.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, expected);
+    assert_ne!(
+        *crate::password::kek(&[0x11; 64], &[0x23; 32]).expect("derived"),
+        *kek,
+        "another salt"
+    );
+    assert!(
+        crate::password::kek(&[0x11; 32], &[0x22; 32]).is_err(),
+        "short key"
+    );
+    assert!(
+        crate::password::kek(&[0x11; 64], &[0x22; 8]).is_err(),
+        "short salt"
+    );
+}
+
+#[test]
+fn password_slots_open_with_their_export_key() {
+    let vault = with_password();
+    let slot = vault.header.password().expect("a password slot");
+    assert_eq!(slot.id, PASSWORD_ID);
+    assert_eq!(
+        decode(slot.salt.as_deref().expect("salt"), "salt")
+            .expect("b64")
+            .len(),
+        32
+    );
+    let opened = unlock(
+        &vault.header,
+        PASSWORD_ID,
+        &Secret::Password(&OLD_EXPORT),
+        Some(1),
+        &[],
+    )
+    .expect("opens");
+    assert_eq!(opened.key(), vault.keys.key());
+    vault
+        .keys
+        .confirm(slot, &Secret::Password(&OLD_EXPORT))
+        .expect("confirmed");
+    // Another kind's secret is the wrong secret, not a stale password.
+    assert_eq!(
+        unlock(
+            &vault.header,
+            PASSWORD_ID,
+            &Secret::RecoveryKey(&vault.recovery),
+            None,
+            &[]
+        )
+        .err(),
+        Some(VaultError::WrongSecret)
+    );
+    assert!(matches!(
+        unlock(
+            &vault.header,
+            PASSWORD_ID,
+            &Secret::Password(&[1; 32]),
+            None,
+            &[]
+        ),
+        Err(VaultError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_new_password_leaves_the_slot_stale_until_it_is_rewrapped() {
+    let vault = with_password();
+    assert_eq!(
+        unlock(
+            &vault.header,
+            PASSWORD_ID,
+            &Secret::Password(&NEW_EXPORT),
+            None,
+            &[]
+        )
+        .err(),
+        Some(VaultError::StalePassword)
+    );
+    // Right after the change, the client (still holding the keys) rewraps the same slot.
+    let mut random = stream(60);
+    let slot = vault.header.password().expect("a password slot");
+    let rewrapped = vault
+        .keys
+        .password(&mut random, &slot.id, &slot.label, &NEW_EXPORT)
+        .expect("rewrapped");
+    assert_ne!(rewrapped.salt, slot.salt, "a fresh salt");
+    let (change, header) = vault
+        .keys
+        .change(&vault.header, Some(1))
+        .replace(rewrapped)
+        .finish()
+        .expect("change");
+    assert_eq!(change.replace.len(), 1);
+    let opened = unlock(
+        &header,
+        PASSWORD_ID,
+        &Secret::Password(&NEW_EXPORT),
+        Some(2),
+        &[],
+    )
+    .expect("the new password opens it");
+    assert_eq!(opened.key(), vault.keys.key());
+    assert_eq!(
+        unlock(
+            &header,
+            PASSWORD_ID,
+            &Secret::Password(&OLD_EXPORT),
+            None,
+            &[]
+        )
+        .err(),
+        Some(VaultError::StalePassword)
+    );
+}
+
+#[test]
+fn the_seal_and_the_wrap_cover_the_password_salt() {
+    let vault = with_password();
+    let mut header = vault.header.clone();
+    let slot = header
+        .slots
+        .iter_mut()
+        .find(|slot| slot.kind == SlotKind::Password)
+        .expect("a password slot");
+    slot.salt = Some(encode(&[0x33; 32]));
+    assert_eq!(vault.keys.check(&header), Err(VaultError::Seal));
+    assert_eq!(
+        unlock(
+            &header,
+            PASSWORD_ID,
+            &Secret::Password(&OLD_EXPORT),
+            None,
+            &[]
+        )
+        .err(),
+        Some(VaultError::StalePassword),
+        "another salt gives another key"
+    );
+    // The server's stale hint is read but neither sealed nor sent back.
+    let mut body = serde_json::to_value(&vault.header).expect("json");
+    assert!(body["slots"][1].get("stale").is_none());
+    body["slots"][1]["stale"] = json!(true);
+    let read: Header = serde_json::from_value(body).expect("response");
+    assert!(read.password().expect("slot").stale);
+    vault.keys.check(&read).expect("still sealed");
+}
+
+#[test]
+fn password_slots_follow_the_server_rules() {
+    let vault = with_password();
+    let mut random = stream(80);
+    let keys = &vault.keys;
+    let alone = keys
+        .password(&mut random, PASSWORD_ID, "", &OLD_EXPORT)
+        .expect("slot");
+    assert!(matches!(
+        keys.create(vec![alone.clone()], 1),
+        Err(VaultError::Invalid(_))
+    ));
+    let id = new_id(&mut random);
+    let second = keys
+        .password(&mut random, &id, "", &NEW_EXPORT)
+        .expect("slot");
+    let recovery = keys
+        .recovery(&mut random, RECOVERY_ID, "", &vault.recovery)
+        .expect("slot");
+    assert!(matches!(
+        keys.create(vec![recovery.clone(), alone.clone(), second], 1),
+        Err(VaultError::Invalid(_))
+    ));
+    let mut salted = recovery.clone();
+    salted.salt = Some(encode(&[1; 32]));
+    assert!(matches!(
+        keys.create(vec![salted, alone.clone()], 1),
+        Err(VaultError::Invalid(_))
+    ));
+    let mut unsalted = alone.clone();
+    unsalted.salt = None;
+    assert!(matches!(
+        keys.create(vec![recovery, unsalted], 1),
+        Err(VaultError::Invalid(_))
+    ));
+    // Removing the last other slot would leave the password slot alone.
+    assert!(matches!(
+        keys.change(&vault.header, Some(1))
+            .remove(RECOVERY_ID)
+            .finish(),
+        Err(VaultError::Invalid(_))
+    ));
 }

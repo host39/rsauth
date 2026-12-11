@@ -25,3 +25,4 @@ To add a new ADR:
 - [013 - Built-In SMTP Mailer and Password Recovery by Email](./013-smtp-mailer.md)
 - [014 - Self-Signup With Administrator Approval](./014-self-signup.md)
 - [015 - Passkey Sign-In and Administrator Reset of Second Factors](./015-passkey-sign-in.md)
+- [016 - The OPAQUE Password as a Vault Slot](./016-vault-password-slots.md)

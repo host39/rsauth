@@ -13,6 +13,7 @@ use crate::error::VaultError;
 use crate::frame::frame;
 use crate::kdf::{KdfParams, check_passphrase};
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
+use crate::password;
 use crate::prf::Target;
 use crate::recovery::RecoveryKey;
 use crate::slot::{SCHEME, Secret, Slot, SlotKind, check_id, check_rp_id, label};
@@ -31,6 +32,15 @@ pub struct Header {
     pub verifier: String,
     pub seal: String,
     pub slots: Vec<Slot>,
+}
+
+impl Header {
+    /// The password slot (ADR-016), if the vault has one.
+    pub fn password(&self) -> Option<&Slot> {
+        self.slots
+            .iter()
+            .find(|slot| slot.kind == SlotKind::Password)
+    }
 }
 
 /// Body of `POST /auth/vault`.
@@ -209,6 +219,8 @@ impl Keys {
             prf_salt: None,
             credential_id: None,
             rp_id: None,
+            salt: None,
+            stale: false,
         };
         slot.seal(
             source,
@@ -236,6 +248,8 @@ impl Keys {
             prf_salt: None,
             credential_id: None,
             rp_id: None,
+            salt: None,
+            stale: false,
         };
         slot.seal(source, &self.key, &self.kid, &Secret::RecoveryKey(key))
     }
@@ -265,8 +279,38 @@ impl Keys {
             prf_salt: Some(encode(&target.prf_salt)),
             credential_id: Some(encode(&target.credential_id)),
             rp_id: Some(rp_id.to_owned()),
+            salt: None,
+            stale: false,
         };
         slot.seal(source, &self.key, &self.kid, &Secret::SecurityKey(output))
+    }
+
+    /// A password slot (ADR-016) from `export_key`, the 64-byte OPAQUE export key of the
+    /// registration, password change, enrollment, or sign-in that just finished, with a fresh
+    /// salt. After a password change, make it with the same `id` and label as the slot it
+    /// replaces and send it as a replacement right after the change finishes: the old slot
+    /// opens only with the old password's export key.
+    pub fn password(
+        &self,
+        source: &mut dyn Random,
+        id: &str,
+        label: &str,
+        export_key: &[u8],
+    ) -> Result<Slot, VaultError> {
+        let slot = Slot {
+            id: id.to_owned(),
+            kind: SlotKind::Password,
+            scheme: SCHEME.to_owned(),
+            label: label.to_owned(),
+            wrap: String::new(),
+            kdf: None,
+            prf_salt: None,
+            credential_id: None,
+            rp_id: None,
+            salt: Some(encode(&password::new_salt(source))),
+            stale: false,
+        };
+        slot.seal(source, &self.key, &self.kid, &Secret::Password(export_key))
     }
 
     /// Checks that `secret` opens `slot` to this key, before the slot is sent (the "unwrap before
@@ -491,11 +535,21 @@ fn next(epoch: i64) -> Result<i64, VaultError> {
         .ok_or_else(|| VaultError::invalid("epoch overflow"))
 }
 
-/// A slot as the server accepts it: a canonical id, a trimmed label, and a relying party id only
-/// on a security key slot.
+/// A slot as the server accepts it: a canonical id, a trimmed label, a relying party id only on a
+/// security key slot, and a salt on a password slot and nowhere else.
 fn prepare(mut slot: Slot) -> Result<Slot, VaultError> {
     check_id(&slot.id)?;
     slot.label = label(&slot.label)?;
+    match (slot.kind, &slot.salt) {
+        (SlotKind::Password, Some(_)) => {
+            slot.salt_bytes()?;
+        }
+        (SlotKind::Password, None) => {
+            return Err(VaultError::invalid("a password slot needs salt"));
+        }
+        (_, Some(_)) => return Err(VaultError::invalid("only password slots have a salt")),
+        (_, None) => {}
+    }
     if let Some(rp_id) = &slot.rp_id {
         if slot.kind != SlotKind::SecurityKey {
             return Err(VaultError::invalid(
@@ -508,7 +562,8 @@ fn prepare(mut slot: Slot) -> Result<Slot, VaultError> {
 }
 
 /// The server's rules of a whole slot set: at least one and at most [`MAX_SLOTS`], each kind
-/// within its limit, unique ids, one slot per security key credential. Returns the slots
+/// within its limit, unique ids, one slot per security key credential, and never a password
+/// slot alone (a password reset would lose the data key with it, ADR-016). Returns the slots
 /// prepared and sorted.
 fn check_set(slots: Vec<Slot>) -> Result<Vec<Slot>, VaultError> {
     let slots = slots
@@ -525,6 +580,7 @@ fn check_set(slots: Vec<Slot>) -> Result<Vec<Slot>, VaultError> {
         (SlotKind::Passphrase, 1),
         (SlotKind::RecoveryKey, 10),
         (SlotKind::SecurityKey, 10),
+        (SlotKind::Password, 1),
     ] {
         if slots.iter().filter(|slot| slot.kind == kind).count() > max {
             return Err(VaultError::invalid(format!(
@@ -549,6 +605,11 @@ fn check_set(slots: Vec<Slot>) -> Result<Vec<Slot>, VaultError> {
     if credentials.len() != count {
         return Err(VaultError::invalid(
             "each security key may have only one slot",
+        ));
+    }
+    if slots.iter().all(|slot| slot.kind == SlotKind::Password) {
+        return Err(VaultError::invalid(
+            "a password slot cannot be the only slot: add a recovery key or another slot",
         ));
     }
     Ok(sorted(slots))

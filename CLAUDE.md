@@ -86,6 +86,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Security keys and passkeys as a second factor (`AUTH_MFA_WEBAUTHN`, `rsauth-webauthn`): [docs/adr/009-security-keys.md](./docs/adr/009-security-keys.md)
 - Security keys and passkeys as vault slots (WebAuthn PRF, `rsauth_vault::prf`): [docs/adr/012-vault-security-keys.md](./docs/adr/012-vault-security-keys.md)
 - OPAQUE password authentication, the only password protocol (`AUTH_OPAQUE_SETUP`, `rsauth-opaque`): [docs/adr/011-opaque-password-authentication.md](./docs/adr/011-opaque-password-authentication.md)
+- The OPAQUE password as a vault slot (export key, stale password slots, `rsauth_vault::password`): [docs/adr/016-vault-password-slots.md](./docs/adr/016-vault-password-slots.md)
 - Hybrid post-quantum TLS of the outbound fetches (aws-lc-rs, `X25519MLKEM768`): [docs/adr/010-post-quantum-tls.md](./docs/adr/010-post-quantum-tls.md)
 - Built-in SMTP mailer and password recovery by email (`AUTH_SMTP_*`, `AUTH_PASSWORD_RECOVERY_URL`, `rsauth-smtp`, `RecoveryService`): [docs/adr/013-smtp-mailer.md](./docs/adr/013-smtp-mailer.md)
 - Self-signup with administrator approval (`AUTH_REGISTRATION`, `AUTH_SIGNUP_*`, `SignupService`): [docs/adr/014-self-signup.md](./docs/adr/014-self-signup.md)

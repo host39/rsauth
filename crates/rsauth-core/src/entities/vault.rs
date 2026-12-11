@@ -4,8 +4,8 @@
 use chrono::{DateTime, Utc};
 
 use crate::values::{
-    CredentialId, KdfParams, Kid, Label, PrfSalt, RpId, Scheme, Seal, SlotId, SlotKind, UserId,
-    Verifier, Wrap,
+    CredentialId, KdfParams, Kid, Label, PrfSalt, RpId, Salt, Scheme, Seal, SlotId, SlotKind,
+    UserId, Verifier, Wrap,
 };
 
 /// The most slots one vault holds.
@@ -29,6 +29,18 @@ pub struct KeySlot {
     /// The relying party id the credential is bound to (ADR-012); security key slots only, and
     /// optional, since slots of earlier clients have none.
     pub rp_id: Option<RpId>,
+    /// The HKDF salt of the key derived from the OPAQUE export key; password slots only
+    /// (ADR-016).
+    pub salt: Option<Salt>,
+    /// SHA-256 of the credential identifier of the OPAQUE record a password slot is wrapped
+    /// against (the identifier is random per registration of the password), set by the server
+    /// when it stores a new wrap; password slots only.
+    pub password_record: Option<Vec<u8>>,
+    /// Whether a password slot no longer opens with the account's password: the password changed
+    /// or was reset since the wrap, the account has none, or password sign-in is off. Worked out
+    /// by `VaultService` on every read, never stored, and not sealed (a hint for the settings
+    /// page; the wrap failing to open is the proof). Always `false` for other kinds.
+    pub stale: bool,
     pub wrap: Wrap,
     /// When a client last reported unlocking with this slot.
     pub last_used_at: Option<DateTime<Utc>>,
@@ -37,8 +49,9 @@ pub struct KeySlot {
 }
 
 impl KeySlot {
-    /// A slot without KDF parameters or security key fields (add them with [`KeySlot::kdf`] and
-    /// [`KeySlot::security_key`]), created and updated at `at`.
+    /// A slot without KDF parameters, security key, or password fields (add them with
+    /// [`KeySlot::kdf`], [`KeySlot::security_key`], and [`KeySlot::password`]), created and
+    /// updated at `at`.
     pub fn new(
         id: SlotId,
         kind: SlotKind,
@@ -56,6 +69,9 @@ impl KeySlot {
             prf_salt: None,
             credential_id: None,
             rp_id: None,
+            salt: None,
+            password_record: None,
+            stale: false,
             wrap,
             last_used_at: None,
             created_at: at,
@@ -82,6 +98,15 @@ impl KeySlot {
     #[must_use]
     pub fn rp_id(mut self, rp_id: RpId) -> Self {
         self.rp_id = Some(rp_id);
+        self
+    }
+
+    /// The same slot with a password slot's HKDF salt, wrapped against the OPAQUE record whose
+    /// credential identifier hashes to `record`.
+    #[must_use]
+    pub fn password(mut self, salt: Salt, record: Vec<u8>) -> Self {
+        self.salt = Some(salt);
+        self.password_record = Some(record);
         self
     }
 

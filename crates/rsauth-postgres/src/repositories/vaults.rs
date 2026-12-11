@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    AuthError, AuthResult, CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, RpId, Scheme,
-    Seal, SlotId, SlotKind, UserId, Vault, VaultRepository, VaultStatus, Verifier, Wrap,
+    AuthError, AuthResult, CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, RpId, Salt,
+    Scheme, Seal, SlotId, SlotKind, UserId, Vault, VaultRepository, VaultStatus, Verifier, Wrap,
 };
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -53,6 +53,8 @@ struct SlotRow {
     prf_salt: Option<String>,
     credential_id: Option<String>,
     rp_id: Option<String>,
+    salt: Option<String>,
+    password_record: Option<Vec<u8>>,
     wrap: String,
     last_used_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
@@ -105,6 +107,9 @@ impl TryFrom<SlotRow> for KeySlot {
         if let Some(rp_id) = &row.rp_id {
             slot = slot.rp_id(RpId::parse(rp_id, "rp_id").map_err(decode)?);
         }
+        if let (Some(salt), Some(record)) = (&row.salt, row.password_record) {
+            slot = slot.password(Salt::parse(salt, "salt").map_err(decode)?, record);
+        }
         Ok(slot)
     }
 }
@@ -136,8 +141,9 @@ async fn insert_slots(conn: &mut PgConnection, vault: &Vault, key: &'static str)
         sqlx::query(
             "INSERT INTO auth.vault_slots (created_at, updated_at, last_used_at, kdf_memory, \
              kdf_passes, kdf_lanes, id, user_id, kind, scheme, label, kdf_alg, kdf_salt, \
-             prf_salt, credential_id, wrap, rp_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+             prf_salt, credential_id, wrap, rp_id, salt, password_record) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+             $18, $19)",
         )
         .bind(slot.created_at)
         .bind(slot.updated_at)
@@ -156,6 +162,8 @@ async fn insert_slots(conn: &mut PgConnection, vault: &Vault, key: &'static str)
         .bind(slot.credential_id.as_ref().map(CredentialId::as_str))
         .bind(slot.wrap.as_str())
         .bind(slot.rp_id.as_ref().map(RpId::as_str))
+        .bind(slot.salt.as_ref().map(Salt::as_str))
+        .bind(slot.password_record.as_deref())
         .execute(&mut *conn)
         .await
         .map_err(internal(key))?;
@@ -186,8 +194,8 @@ impl VaultRepository for SqlxVaultRepository {
         };
         let slots: Vec<SlotRow> = sqlx::query_as(
             "SELECT id, kind, scheme, label, kdf_alg, kdf_memory, kdf_passes, kdf_lanes, \
-             kdf_salt, prf_salt, credential_id, rp_id, wrap, last_used_at, created_at, \
-             updated_at FROM auth.vault_slots WHERE user_id = $1 ORDER BY id",
+             kdf_salt, prf_salt, credential_id, rp_id, salt, password_record, wrap, last_used_at, \
+             created_at, updated_at FROM auth.vault_slots WHERE user_id = $1 ORDER BY id",
         )
         .bind(user.as_uuid())
         .fetch_all(&mut *tx)

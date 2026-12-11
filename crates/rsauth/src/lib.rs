@@ -315,7 +315,7 @@ pub mod vault {
     pub use rsauth_vault::{
         Change, Changes, DataKey, Disable, Header, KdfParams, Keys, Kid, Legacy, NewVault, Random,
         RecoveryKey, Rotation, SCHEME, Secret, Slot, SlotKind, VaultError, check_rp_id, encoding,
-        frame, new_id, new_prf_salt, prf, unlock,
+        frame, new_id, new_prf_salt, password, prf, unlock,
     };
 
     #[cfg(feature = "vault-os")]

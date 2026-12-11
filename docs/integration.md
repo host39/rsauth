@@ -1071,7 +1071,7 @@ const reset = enrollmentBodySchema.parse(await (await post(authRoutes.passwordRe
 const enrollment = reset.data.enrollment;                         // then the OPAQUE enrollment calls
 ```
 
-A reset cannot recover an end-to-end encrypted vault: its data key needs a recovery key or another slot ([ADR-007](./adr/007-e2ee-vault.md)). Without axum, `auth.recovery()` is `Some` while recovery is on: `forgot(&address, &client)?` returns a `Delivery` to spawn after answering, as `EmailService::start` does, and `reset_token(&token, &client).await?` or `reset_code(&address, &code, &client).await?` returns the `Enrollment` to answer as `EnrollmentResponse`. Custom `EmailRepository` implementations must implement `redeem_link(purpose, ...)`, which replaced `redeem_token`.
+A reset cannot recover an end-to-end encrypted vault: its data key needs a recovery key or another slot ([ADR-007](./adr/007-e2ee-vault.md)), and a vault password slot reads `stale` from then on until the person unlocks with another slot and replaces it ([Unlock With the Sign-In Password](#unlock-with-the-sign-in-password)). Without axum, `auth.recovery()` is `Some` while recovery is on: `forgot(&address, &client)?` returns a `Delivery` to spawn after answering, as `EmailService::start` does, and `reset_token(&token, &client).await?` or `reset_code(&address, &code, &client).await?` returns the `Enrollment` to answer as `EnrollmentResponse`. Custom `EmailRepository` implementations must implement `redeem_link(purpose, ...)`, which replaced `redeem_token`.
 
 ### Call It Without axum
 
@@ -1266,6 +1266,30 @@ if (count > 0) {
 `extendRequestOptions` removes any `extensions.prf` the server set, whatever `count` is, so a key only evaluates the vault's own salts; `extendCreationOptions(options, salt)` replaces the whole `prf` object at the factor's registration, so one ceremony makes both the factor and a slot's credential (post `splitCredential(made).body`, make the slot from its `prf`). Never post `credential.toJSON()` itself: the PRF output is the slot's secret, and the server answers `400 VALIDATION_ERROR` on `credential.clientExtensionResults.prf` to a body that carries it (`rsauth::check_prf` for applications that read the JSON themselves), so a leak shows in development.
 
 Native Rust clients use the same policy through `rsauth::vault::prf` (`Setup::options`, `request_options`, `extend_request`, `extend_creation`, `split`, `Credential::created` and `asserted`, `open`) and `Keys::confirm` with a fresh assertion, passing the JSON to the platform's WebAuthn API. A client that talks CTAP2 directly must hash the salt as browsers do (`SHA-256("WebAuthn PRF" || 0x00 || salt)`).
+
+### Unlock With the Sign-In Password
+
+With password sign-in on (OPAQUE, see [OPAQUE Password Authentication](#16-opaque-password-authentication)), the sign-in password can be a slot of its own ([ADR-016](./adr/016-vault-password-slots.md)). Every OPAQUE registration and sign-in gives the client a 64-byte export key that the server never sees; a `password` slot wraps the data key under `HKDF-SHA256(export_key, salt, "rsauth/vault/kek/password/v1")`. Nothing changes on the server beyond running the migration `20261218120000_add_vault_password_slots`. While password sign-in is off, the server refuses the kind (`400 VALIDATION_ERROR` on the slot's `kind`).
+
+- **Add it.** After a sign-in, `passwordSlot(keys, newSlotId(), label, exportKey)` (`Keys::password` in Rust) and `change(keys, header, { insert: [slot] }, seen)`. `exportKey` is the `exportKey` of `@serenity-kit/opaque`'s `finishLogin` or `finishRegistration` (`LoggedIn::export_key` and `Registered::export_key` in `rsauth::opaque`). A vault needs another slot beside it: the server refuses a vault whose only slot is a password slot (`400 VALIDATION_ERROR` on `slots`), because a reset would lose the data for good.
+- **Unlock.** After each sign-in, `findPasswordSlot(header)` and `open(header, slot.id, { kind: "password", exportKey }, seen)`. No second prompt.
+- **Change the password.** The change's finish gives the new export key. Right after it, rewrap the slot under the same id: `change(keys, header, { replace: [passwordSlot(keys, slot.id, slot.label, newExportKey)] }, seen)`. The change revokes the other sessions, but the device that changed the password keeps its session and its keys.
+- **Stale slots.** `GET /auth/vault` marks a password slot `stale: true` when its wrap no longer matches the account's password: the rewrap after a change was lost, an administrator enrolled the account again, or the person recovered the password by email. Do not offer a stale slot; unlock with another slot, then replace it with a new wrap from the current export key. The flag is a hint (not sealed); an unwrap that fails throws `StalePassword` (`VaultError::StalePassword`), and the client handles it the same way.
+
+```ts
+// `login` is the result of `opaque.client.finishLogin` (see Browsers under OPAQUE Password Authentication).
+const { exportKey } = login;
+const header = (await api.get("/auth/vault")).data;
+const slot = findPasswordSlot(header);
+if (slot && !slot.stale) {
+  try {
+    const keys = open(header, slot.id, { kind: "password", exportKey }, seenEpoch);
+  } catch (error) {
+    if (!isVaultError(error, "StalePassword")) throw error;
+    // Ask for another slot, then replace this one with passwordSlot(keys, slot.id, slot.label, exportKey).
+  }
+}
+```
 
 ### Legacy Wraps
 
@@ -1538,7 +1562,7 @@ Registration is the same shape: `opaque.client.startRegistration({ password })`,
 
 A password change runs a login and a registration at once: `POST authRoutes.opaquePasswordStart` with `{ credentialRequest, registrationRequest }` (from `startLogin` with the current password and `startRegistration` with the new one), then `finishLogin` and `finishRegistration` on the answer's `credentialResponse` and `registrationResponse`, then `POST authRoutes.opaquePasswordFinish` with `{ change, credentialFinalization, registrationRecord }` (`204`; the other sessions end). A wrong current password fails as `400 VALIDATION_ERROR` on `current` and counts toward the lockout; an account without an OPAQUE record (an invited account that has not enrolled) fails at the start with the same error, before anything counts; with a second factor, the change needs a recent step-up (`STEP_UP_REQUIRED`).
 
-`exportKey` from `finishLogin` and `finishRegistration` is a 64-byte key that only this password and this server's record give back. RsAuth does not use it yet (a vault slot from it is planned); do not send it to the server.
+`exportKey` from `finishLogin` and `finishRegistration` is a 64-byte key that only this password and this server's record give back. It can unlock the vault ([Unlock With the Sign-In Password](#unlock-with-the-sign-in-password)); never send it to the server. After a password change, rewrap the vault's password slot with the new one right away.
 
 ### Invitations and Password Resets
 

@@ -1,6 +1,7 @@
 //! `OpaqueServer`: the server side of OPAQUE (RFC 9807), and `OpaqueRepository`: the storage of
-//! OPAQUE records and of the server's states between round trips. Only `OpaqueService` and the
-//! administrator's enrollments use them, and only while password sign-in is enabled (ADR-011).
+//! OPAQUE records and of the server's states between round trips. Only `OpaqueService`, the
+//! administrator's enrollments, and the vault's password slots (ADR-016) use them, and only while
+//! password sign-in is enabled (ADR-011).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -67,6 +68,11 @@ pub trait OpaqueServer: Send + Sync {
 pub trait OpaqueRepository: Send + Sync {
     /// The account and its OPAQUE record (if any), matched case-insensitively.
     async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>>;
+
+    /// The credential identifier of the account's record, random per registration (a sign-up,
+    /// a password change, or an enrollment); `None` while the account has no record. The vault
+    /// binds password slots to its digest (ADR-016).
+    async fn identifier(&self, user: UserId) -> AuthResult<Option<Vec<u8>>>;
 
     /// Self-registration with an OPAQUE record, in one transaction: take a fixed advisory lock
     /// (the one `UserRepository::update` takes), count the active administrators

@@ -38,4 +38,9 @@ credentialId?: string,
  * Security key slots only, optional: the relying party id the credential is bound to
  * (ADR-012), a lowercase domain or `localhost`. Sealed by the client.
  */
-rpId?: string, };
+rpId?: string, 
+/**
+ * Password slots only: the HKDF salt of the key derived from the OPAQUE export key, 16 to
+ * 64 bytes (ADR-016).
+ */
+salt?: string, };

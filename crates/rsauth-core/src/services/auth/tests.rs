@@ -80,6 +80,10 @@ impl OpaqueRepository for Sealed {
         self.touched()
     }
 
+    async fn identifier(&self, _user: UserId) -> AuthResult<Option<Vec<u8>>> {
+        self.touched()
+    }
+
     async fn sign_up(
         &self,
         _user: NewUser,
@@ -820,4 +824,103 @@ async fn the_application_approves_pending_accounts() {
     assert_eq!(error.code(), "ENTITY_NOT_FOUND");
     let me = auth.me(&pending).await.expect("found");
     assert_eq!(me.username, Username::new("alice").expect("valid"));
+}
+
+/// Password vault slots (ADR-016) exist only while password sign-in is enabled: with email
+/// sign-in alone the kind is refused and a stored password slot reads as stale, and the sealed
+/// OPAQUE storage is never called.
+#[tokio::test]
+async fn password_vault_slots_need_password_sign_in() {
+    use crate::entities::KeySlot;
+    use crate::ports::{Digest, VaultRepository};
+    use crate::services::{NewVault, SlotInput};
+    use crate::values::{Label, Salt, Scheme, SlotId, SlotKind, Wrap};
+
+    let fakes = Fakes::new();
+    let config = AuthConfig::builder()
+        .methods(vec![AuthMethod::Email])
+        .email(email())
+        .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
+        .vault(true)
+        .build()
+        .expect("valid config");
+    let auth = AuthService::new(email_only(&fakes), config)
+        .await
+        .expect("starts");
+    let vault = auth.vault().expect("vault on").clone();
+    let signed = email_sign_in(&auth, &fakes, "alice@example.com").await;
+    let principal = auth.identify(signed.token.expose()).await.expect("session");
+    auth.email()
+        .expect("email")
+        .setup(&principal, Some(SETUP))
+        .await
+        .expect("first administrator");
+    let caller = auth.verify(signed.token.expose()).await.expect("approved");
+
+    let encode = crate::values::base64::encode;
+    let wrap = |byte: u8| format!("{}.{}", encode(&[byte; 24]), encode(&[byte; 48]));
+    let recovery = SlotInput::new(
+        "0195a2b4-7c1d-7e3f-8a9b-000000000002",
+        "recovery_key",
+        "rsauth/v1",
+        "",
+        wrap(2),
+    );
+    let password = SlotInput::new(
+        "0195a2b4-7c1d-7e3f-8a9b-000000000004",
+        "password",
+        "rsauth/v1",
+        "",
+        wrap(4),
+    )
+    .password(encode(&[4; 32]));
+    let digest = Digest::sha256(fakes.tokens.as_ref(), &[1; 32]);
+    let input = |slots| NewVault::new(encode(&[1; 16]), encode(&digest), encode(&[1; 32]), slots);
+    let error = vault
+        .create(&caller, input(vec![recovery.clone(), password]))
+        .await
+        .expect_err("password sign-in is off");
+    assert!(
+        matches!(&error, AuthError::Validation { field, .. } if field == "slots[1].kind"),
+        "{error:?}"
+    );
+    vault
+        .create(&caller, input(vec![recovery]))
+        .await
+        .expect("other kinds work");
+
+    // A password slot stored while password sign-in was on can no longer be used.
+    let mut stored = VaultRepository::find(fakes.store.as_ref(), caller.user_id)
+        .await
+        .expect("read")
+        .expect("stored");
+    let now = Utc::now();
+    stored.slots.push(
+        KeySlot::new(
+            SlotId::parse("0195a2b4-7c1d-7e3f-8a9b-000000000004", "id").expect("id"),
+            SlotKind::Password,
+            Scheme::parse("rsauth/v1", "scheme").expect("scheme"),
+            Label::default(),
+            Wrap::parse(&wrap(4), "wrap").expect("wrap"),
+            now,
+        )
+        .password(
+            Salt::parse(&encode(&[4; 32]), "salt").expect("salt"),
+            vec![4; 32],
+        ),
+    );
+    let epoch = stored.epoch;
+    assert!(
+        VaultRepository::save(fakes.store.as_ref(), &stored, epoch)
+            .await
+            .expect("saved")
+    );
+    let read = vault.get(&caller).await.expect("read");
+    let slot = read
+        .slots
+        .iter()
+        .find(|slot| slot.kind == SlotKind::Password)
+        .expect("kept");
+    assert!(slot.stale);
 }

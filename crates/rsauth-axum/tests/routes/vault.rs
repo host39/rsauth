@@ -7,10 +7,11 @@ use rsauth_core::ports::Digest;
 use rsauth_core::values::base64::encode;
 use serde_json::{Value, json};
 
-use crate::support::{App, get, patch, post};
+use crate::support::{App, PASSWORD, get, patch, post};
 
 const PASSPHRASE: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
 const RECOVERY: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000002";
+const PASSWORD_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000004";
 
 fn wrap(byte: u8) -> String {
     format!("{}.{}", encode(&[byte; 24]), encode(&[byte; 48]))
@@ -277,4 +278,88 @@ async fn each_account_reaches_only_its_own_vault() {
         reply.body["data"]["slots"].as_array().map(Vec::len),
         Some(2)
     );
+}
+
+fn password_slot(byte: u8) -> Value {
+    json!({
+        "id": PASSWORD_SLOT,
+        "kind": "password",
+        "scheme": "rsauth/v1",
+        "label": "Password",
+        "wrap": wrap(byte),
+        "salt": encode(&[byte; 32]),
+    })
+}
+
+/// The `stale` flag of the password slot in a vault reply.
+fn stale(reply: &Value) -> Value {
+    reply["data"]["slots"]
+        .as_array()
+        .and_then(|slots| slots.iter().find(|slot| slot["kind"] == "password"))
+        .map(|slot| slot["stale"].clone())
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn password_slots_turn_stale_when_the_password_changes() {
+    let (app, token) = vault_app().await;
+    let mut create = body(&app);
+    create["slots"] = json!([
+        { "id": RECOVERY, "kind": "recovery_key", "scheme": "rsauth/v1", "wrap": wrap(2) },
+        password_slot(4),
+    ]);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(create))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(stale(&reply.body), json!(false));
+    assert_eq!(reply.body["data"]["slots"][1]["salt"], encode(&[4; 32]));
+    assert_eq!(reply.body["data"]["slots"][0]["stale"], json!(false));
+    assert!(reply.body["data"]["slots"][0].get("salt").is_none());
+
+    app.fakes.clock.advance(chrono::TimeDelta::seconds(1));
+    let reply = app.change(&token, PASSWORD, "a brand new password").await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let reply = app.send(get("/auth/vault").token(&token)).await;
+    assert_eq!(stale(&reply.body), json!(true), "{}", reply.body);
+
+    let rewrap = json!({
+        "epoch": 1,
+        "proof": proof(1),
+        "seal": encode(&[6; 32]),
+        "replace": [password_slot(5)],
+    });
+    let reply = app
+        .send(patch("/auth/vault").token(&token).json(rewrap))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(stale(&reply.body), json!(false));
+}
+
+#[tokio::test]
+async fn a_password_slot_is_never_alone() {
+    let (app, token) = vault_app().await;
+    let mut create = body(&app);
+    create["slots"] = json!([password_slot(4)]);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(create))
+        .await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
+    assert_eq!(reply.body["field"], "slots", "{}", reply.body);
+
+    let mut create = body(&app);
+    create["slots"] = json!([
+        { "id": RECOVERY, "kind": "recovery_key", "scheme": "rsauth/v1", "wrap": wrap(2) },
+        password_slot(4),
+    ]);
+    let reply = app
+        .send(post("/auth/vault").token(&token).json(create))
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let alone =
+        json!({ "epoch": 1, "proof": proof(1), "seal": encode(&[6; 32]), "remove": [RECOVERY] });
+    let reply = app
+        .send(patch("/auth/vault").token(&token).json(alone))
+        .await;
+    reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
 }

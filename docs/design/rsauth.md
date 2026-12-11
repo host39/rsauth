@@ -148,8 +148,10 @@ struct Challenge {   // a mailed email sign-in or address confirmation
 ```rust
 struct Vault { user_id: UserId, kid: Kid, epoch: i64, verifier: Verifier, seal: Seal, slots: Vec<KeySlot>, created_at, updated_at } // one per account; all opaque
 struct KeySlot {
-    id: SlotId, kind: SlotKind /* passphrase, recovery_key, security_key */, scheme: Scheme, label: Label,
+    id: SlotId, kind: SlotKind /* passphrase, recovery_key, security_key, password */, scheme: Scheme, label: Label,
     kdf: Option<KdfParams>, prf_salt: Option<PrfSalt>, credential_id: Option<CredentialId>, rp_id: Option<RpId>, wrap: Wrap,
+    salt: Option<Salt>, password_record: Option<Vec<u8>>, // password slots only: HKDF salt, SHA-256 of the record's credential identifier
+    stale: bool,                                          // worked out on read, never stored (ADR-016)
     last_used_at: Option<DateTime<Utc>>, created_at, updated_at,
 }
 struct VaultStatus { kid: Kid, epoch: i64 }
@@ -322,6 +324,7 @@ trait OpaqueRepository {
     async fn start(&self, state: &OpaqueState) -> Result<()>;
     async fn take(&self, hash: &TokenHash, purpose: OpaquePurpose, at) -> Result<Option<OpaqueState>>; // deletes and returns an unexpired state of that purpose
     async fn purge(&self, before) -> Result<u64>;                                     // expired states and expired enrollments
+    async fn identifier(&self, user: UserId) -> Result<Option<Vec<u8>>>;              // the record's credential identifier; the vault binds password slots to its digest (ADR-016)
 }
 trait PasskeyVerifier {                                                               // `WebAuthnVerifier` in rsauth-webauthn
     fn register(&self, expected: &Expectation, response: &Attestation) -> Result<NewCredential, Rejection>;
@@ -712,7 +715,7 @@ One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); bina
 | `kdf_lanes` | `integer` | null; passphrase slots only |
 | `id` | `uuid` | not null; chosen by the client, so unique per vault only (primary key with `user_id`) |
 | `user_id` | `uuid` | not null, references `auth.vaults (user_id)` on delete cascade |
-| `kind` | `text` | not null, `CHECK (kind IN ('passphrase','recovery_key','security_key'))` |
+| `kind` | `text` | not null, `CHECK (kind IN ('passphrase','recovery_key','security_key','password'))` (`password` from migration `20261218120000_add_vault_password_slots`) |
 | `scheme` | `text` | not null |
 | `label` | `text` | not null, default `''` |
 | `kdf_alg` | `text` | null; with the other `kdf_*` columns, all set for a passphrase slot and all null otherwise (`CHECK`) |
@@ -721,8 +724,10 @@ One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); bina
 | `credential_id` | `text` | null; unique per vault where set |
 | `wrap` | `text` | not null; `nonce.ciphertext` |
 | `rp_id` | `text` | null; the relying party id of a security key slot's credential, never set on other kinds (`CHECK`); migration `20261213120000_add_vault_rp_ids` ([ADR-012](../adr/012-vault-security-keys.md)) |
+| `salt` | `text` | null; the HKDF salt of a password slot; with `password_record`, both set for a password slot and both null otherwise (`CHECK`); migration `20261218120000_add_vault_password_slots` ([ADR-016](../adr/016-vault-password-slots.md)) |
+| `password_record` | `bytea` | null; 32 bytes (`CHECK`), SHA-256 of the account's OPAQUE credential identifier when the slot was wrapped; not sealed |
 
-A partial unique index allows one `passphrase` slot per account (`vault_slots_passphrase_key`), and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`; migration `20261211120000_create_vault_epochs`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
+Partial unique indexes allow one `passphrase` slot (`vault_slots_passphrase_key`) and one `password` slot (`vault_slots_password_key`) per account, and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`; migration `20261211120000_create_vault_epochs`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
 
 ## HTTP (`rsauth-axum`)
 
@@ -918,12 +923,13 @@ Booleans are `true`, `false`, `1`, `0`, `yes`, `no`, `on`, or `off`. The URL's c
 Optional end-to-end encryption ([ADR-007](../adr/007-e2ee-vault.md)); `AUTH_VAULT=true` turns it on (default off).
 
 - **Isolation.** While it is off, `RsAuth::vault()` is `None`, the router has no vault routes, and the vault ports are never called (a sealed-port test keeps it so). Turning it on needs `Ports::vaults` and `Ports::digest` (`build()` fails with `BuildError::VaultUnavailable` otherwise; the facade supplies both with its `postgres` and `crypto` features). The tables exist either way.
-- **Keys.** A client makes a 32-byte data key and a 16-byte key id (`kid`), wraps the key into one slot per secret (`passphrase` through Argon2id, `recovery_key`, `security_key` from a WebAuthn PRF output) with XChaCha20-Poly1305, and seals the header (`kid`, `epoch`, `verifier`, slots) with an HMAC under the data key. The server stores the opaque result and never sees a key or a secret.
+- **Keys.** A client makes a 32-byte data key and a 16-byte key id (`kid`), wraps the key into one slot per secret (`passphrase` through Argon2id, `recovery_key`, `security_key` from a WebAuthn PRF output, `password` from the OPAQUE export key) with XChaCha20-Poly1305, and seals the header (`kid`, `epoch`, `verifier`, slots) with an HMAC under the data key. The server stores the opaque result and never sees a key or a secret.
 - **Proof.** Writes after creation carry `proof`, an HKDF output of the data key; the server hashes it with `Digest` and compares it with the stored `verifier` in constant time (`PROOF_INVALID`). A stolen session token cannot remove slots, add its own, rotate, or disable.
 - **Epoch.** Every change carries the epoch it read and the server stores `epoch + 1` only while that still holds (`VAULT_CONFLICT`). Clients also remember the highest epoch they saw and refuse an older header (`Keys::current`), since the server cannot be trusted with epochs.
-- **Limits.** One to 24 slots; at most one `passphrase`, 10 `recovery_key`, and 10 `security_key` slots, one slot per security key credential. Removing a slot does not revoke a wrap someone already copied; only rotation does.
+- **Limits.** One to 24 slots; at most one `passphrase`, 10 `recovery_key`, 10 `security_key`, and one `password` slot, one slot per security key credential, and never a `password` slot alone. Removing a slot does not revoke a wrap someone already copied; only rotation does.
 - **Client crate.** `rsauth-vault` (facade feature `vault`, `rsauth::vault`) holds everything a client does, on plain types with randomness passed in. The byte formats, seal layout, and trust limits are in the ADR.
 - **Security keys.** A `security_key` slot stores its credential's relying party id (`rpId`, optional and sealed). The server verifies no WebAuthn ceremony for the vault: `rsauth_vault::prf` builds the creation and request options (PRF salt per slot, user verification required), reads the PRF output, and extends the second factor's options so one touch signs in and unlocks, dropping any PRF input the server set ([ADR-012](../adr/012-vault-security-keys.md)). New slots are always bound to an `rpId`. WebAuthn finish bodies that carry PRF results answer `VALIDATION_ERROR` (`check_prf`), so a client that leaks the output fails in development.
+- **Password slots** ([ADR-016](../adr/016-vault-password-slots.md)). The key is HKDF-SHA256 of the OPAQUE export key with the slot's `salt` (info `rsauth/vault/kek/password/v1`); only the client derives it. The kind exists only while password sign-in is enabled too (`VALIDATION_ERROR` on `kind` otherwise; the vault service holds `Ports::opaque_records` only then, and a sealed-port test keeps the OPAQUE ports untouched otherwise). The server binds each new wrap to the SHA-256 (`Digest`) of the account's record credential identifier (`OpaqueRepository::identifier`) and answers `stale: true` on every read once the record changed (a change without the rewrap, an enrollment, a recovery reset), the account has none, or password sign-in is off. After a change the client rewraps the slot in one `PATCH`; the unwrap fails with `VaultError::StalePassword` for a stale slot.
 - Logs: `rsauth.vault.created`, `rsauth.vault.changed`, `rsauth.vault.rotated`, `rsauth.vault.disabled`, `rsauth.vault.reauth-required`, `rsauth.vault.proof-invalid`; infrastructure keys `rsauth.vault.ports-missing`, `rsauth.vault.epoch-overflow`, `rsauth.vault.kind-unknown`, and `rsauth.vaults.*` in storage. Proofs, wraps, and keys are never logged.
 
 ## OPAQUE Password Authentication

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rsauth_core::{
-    CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, Role, RpId, Scheme, Seal, SlotId,
+    CredentialId, KdfParams, KeySlot, Kid, Label, PrfSalt, Role, RpId, Salt, Scheme, Seal, SlotId,
     SlotKind, UserId, UserRepository, Vault, VaultRepository, Verifier, Wrap,
 };
 use rsauth_postgres::{SqlxUserRepository, SqlxVaultRepository};
@@ -77,6 +77,18 @@ fn slots() -> Vec<KeySlot> {
             CredentialId::parse(&encode(&[4; 16]), "credential").expect("credential"),
         )
         .rp_id(RpId::parse("vault.example.com", "rp").expect("rp")),
+        KeySlot::new(
+            id(5),
+            SlotKind::Password,
+            scheme.clone(),
+            Label::parse("Password", "label").expect("label"),
+            wrap(5),
+            at(0),
+        )
+        .password(
+            Salt::parse(&encode(&[5; 32]), "salt").expect("salt"),
+            vec![6; 32],
+        ),
     ]
 }
 
@@ -125,6 +137,48 @@ async fn vaults_round_trip(pool: PgPool) {
         .execute(&pool)
         .await;
     assert!(refused.is_err(), "the check refuses it");
+    // The password slot keeps its salt and the record it is bound to; only it has them.
+    assert_eq!(read.slots[4].password_record, Some(vec![6; 32]));
+    assert_eq!(
+        read.slots[4].salt.as_ref().map(Salt::bytes),
+        Some(vec![5; 32])
+    );
+    let refused = sqlx::query("UPDATE auth.vault_slots SET salt = 'AAAA' WHERE id = $1")
+        .bind(id(3).as_uuid())
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err(), "a salt on another kind");
+    let refused = sqlx::query("UPDATE auth.vault_slots SET password_record = NULL WHERE id = $1")
+        .bind(id(5).as_uuid())
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err(), "a password slot without its record");
+    let refused =
+        sqlx::query("UPDATE auth.vault_slots SET password_record = '\\x01' WHERE id = $1")
+            .bind(id(5).as_uuid())
+            .execute(&pool)
+            .await;
+    assert!(refused.is_err(), "a digest of another size");
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_vault_holds_one_password_slot(pool: PgPool) {
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let user = create(&pool, "alice", Role::User).await;
+    let mut stored = vault(user.id, 1);
+    let mut second = stored.slots[4].clone();
+    second.id = id(6);
+    stored.slots.push(second);
+    assert!(
+        vaults.insert(&stored).await.is_err(),
+        "the index refuses it"
+    );
+    assert_eq!(
+        vaults.find(user.id).await.expect("read"),
+        None,
+        "rolled back"
+    );
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
@@ -180,7 +234,7 @@ async fn one_of_two_concurrent_saves_wins(pool: PgPool) {
     assert_eq!(saved, 1);
     let read = vaults.find(user.id).await.expect("read").expect("vault");
     assert_eq!(read.epoch, 2);
-    assert_eq!(read.slots.len(), 4);
+    assert_eq!(read.slots.len(), 5);
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

@@ -3,4 +3,4 @@
 /**
  * A slot's way to unlock the vault.
  */
-export type VaultSlotKind = "passphrase" | "recovery_key" | "security_key";
+export type VaultSlotKind = "passphrase" | "recovery_key" | "security_key" | "password";

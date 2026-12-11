@@ -8,7 +8,7 @@ use opaque_ke::{
 };
 use rand_core::OsRng;
 use rsauth_core::{AuthError, Password};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::suite::{Stretch, Suite};
 
@@ -42,7 +42,8 @@ pub struct Registered {
     /// The record to upload (`registrationRecord`).
     pub upload: Vec<u8>,
     /// The export key: 64 bytes that only this password and this server's record give back
-    /// (for keys the client derives; the server never learns it).
+    /// (for keys the client derives, such as a vault password slot (ADR-016); the server never
+    /// learns it). Wiped when dropped; the registration's own copy is wiped here.
     pub export_key: Zeroizing<Vec<u8>>,
     /// The server's public key, which the record binds.
     pub server_key: Vec<u8>,
@@ -69,7 +70,7 @@ impl Registration {
         let response = RegistrationResponse::<Suite>::deserialize(response)
             .map_err(|_| ClientError::Malformed)?;
         let stretch = Stretch::default();
-        let result = self
+        let mut result = self
             .state
             .finish(
                 &mut OsRng,
@@ -78,9 +79,12 @@ impl Registration {
                 ClientRegistrationFinishParameters::new(Identifiers::default(), Some(&stretch)),
             )
             .map_err(|_| ClientError::Failed)?;
+        let export_key = Zeroizing::new(result.export_key.to_vec());
+        // opaque-ke's result does not wipe itself.
+        result.export_key.as_mut_slice().zeroize();
         Ok(Registered {
             upload: result.message.serialize().to_vec(),
-            export_key: Zeroizing::new(result.export_key.to_vec()),
+            export_key,
             server_key: result.server_s_pk.serialize().to_vec(),
         })
     }
@@ -99,7 +103,8 @@ pub struct LoggedIn {
     pub finalization: Vec<u8>,
     /// The key both sides now share (64 bytes); RsAuth issues its own session token instead.
     pub session_key: Zeroizing<Vec<u8>>,
-    /// The export key, the same one the registration gave.
+    /// The export key, the same one the registration gave: the key of a vault password slot
+    /// (ADR-016). Wiped when dropped; the login's own copy is wiped here.
     pub export_key: Zeroizing<Vec<u8>>,
     /// The server's public key, which a client may pin.
     pub server_key: Vec<u8>,
@@ -126,7 +131,7 @@ impl Login {
         let response = CredentialResponse::<Suite>::deserialize(response)
             .map_err(|_| ClientError::Malformed)?;
         let stretch = Stretch::default();
-        let result = self
+        let mut result = self
             .state
             .finish(
                 &mut OsRng,
@@ -138,10 +143,15 @@ impl Login {
                 opaque_ke::errors::ProtocolError::InvalidLoginError => ClientError::Rejected,
                 _ => ClientError::Failed,
             })?;
+        let session_key = Zeroizing::new(result.session_key.to_vec());
+        let export_key = Zeroizing::new(result.export_key.to_vec());
+        // opaque-ke's result does not wipe itself.
+        result.session_key.as_mut_slice().zeroize();
+        result.export_key.as_mut_slice().zeroize();
         Ok(LoggedIn {
             finalization: result.message.serialize().to_vec(),
-            session_key: Zeroizing::new(result.session_key.to_vec()),
-            export_key: Zeroizing::new(result.export_key.to_vec()),
+            session_key,
+            export_key,
             server_key: result.server_s_pk.serialize().to_vec(),
         })
     }

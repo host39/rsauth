@@ -127,11 +127,21 @@ async fn a_saved_record_replaces_the_previous_one(pool: PgPool) {
         .expect("reads")
         .expect("exists");
     assert!(none.is_none());
+    assert_eq!(records.identifier(alice.id).await.expect("reads"), None);
     records.save(alice.id, record(1, 5)).await.expect("saved");
+    assert_eq!(
+        records.identifier(alice.id).await.expect("reads"),
+        Some(vec![1; 43])
+    );
     records
         .save(alice.id, record(2, 9))
         .await
         .expect("replaced");
+    assert_eq!(
+        records.identifier(alice.id).await.expect("reads"),
+        Some(vec![2; 43]),
+        "a new registration has another one"
+    );
     let (_, stored) = OpaqueRepository::find(&records, &name)
         .await
         .expect("reads")

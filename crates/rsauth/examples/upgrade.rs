@@ -9,7 +9,8 @@
 //! - `upgrade check` runs this version's migrate step on that database and checks, through the
 //!   facade, that everything the manifest lists still works, and that email sign-in works on the
 //!   upgraded schema (an administrator confirms an address and signs in with it), and that the
-//!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
+//!   key vault `seed` stored still verifies and unlocks with its passphrase, its recovery key,
+//!   and (format 10 and later) its password slot with the export key of the owner's password,
 //!   and still accepts a change, that the account `seed` gave an authenticator app still
 //!   takes the second step (with a recovery code), that the OPAQUE account `seed` wrote
 //!   still signs in with the export key it had, that a passkey `seed` registered for sign-in
@@ -65,8 +66,9 @@ const DATABASE_PREFIX: &str = "rsauth_upgrade";
 /// format 6 added `opaque`, format 7 added a security key slot bound to a relying party id
 /// (`securityKeySlot`, `prfOutput`, `rpId`) to `vault`, and from format 8 every sample password
 /// is an OPAQUE one (before, all but the `opaque` account's were classic, which the upgrade to
-/// OPAQUE only drops). Format 9 added `signInKeys`, passkeys registered for sign-in.
-const FORMAT: u64 = 9;
+/// OPAQUE only drops). Format 9 added `signInKeys`, passkeys registered for sign-in. Format 10
+/// added a password slot (`passwordSlot`, `exportKey`) to `vault`.
+const FORMAT: u64 = 10;
 
 /// The first format whose sample passwords are all OPAQUE.
 const OPAQUE_FORMAT: u64 = 8;
@@ -221,8 +223,8 @@ async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
 }
 
 /// Registers `username` with its sample password and the setup token over OPAQUE, with the
-/// facade's Rust client.
-async fn register(auth: &RsAuth, username: &str) -> Result<SignedIn> {
+/// facade's Rust client. Returns the session and the export key of the password.
+async fn register(auth: &RsAuth, username: &str) -> Result<(SignedIn, Vec<u8>)> {
     let opaque = auth
         .opaque()
         .ok_or("upgrade.config.invalid password sign-in is off")?;
@@ -230,7 +232,7 @@ async fn register(auth: &RsAuth, username: &str) -> Result<SignedIn> {
     let (registration, request) = Registration::start(&secret)?;
     let step = opaque.register_start(username, &request).await?;
     let registered = registration.finish(&secret, &step.response)?;
-    Ok(opaque
+    let signed = opaque
         .register_finish(
             step.token.expose(),
             username,
@@ -238,7 +240,8 @@ async fn register(auth: &RsAuth, username: &str) -> Result<SignedIn> {
             &registered.upload,
             &client(),
         )
-        .await?)
+        .await?;
+    Ok((signed, registered.export_key.to_vec()))
 }
 
 /// An account `admin` invites with `role`, which enrolls its sample password. Returns it with
@@ -372,14 +375,14 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     let service = auth.service();
 
     let (first, _, _) = ACCOUNTS[0];
-    let registered = register(&auth, first).await?;
+    let (registered, export_key) = register(&auth, first).await?;
     let admin = service.verify(registered.token.expose()).await?;
     let mut ids = HashMap::from([(first, registered.user.id)]);
     let mut sessions = vec![json!({ "username": first, "token": registered.token.expose() })];
     seed_accounts(&auth, &admin, &mut ids, &mut sessions).await?;
     lock_unknown(&auth).await?;
     let microsoft = seed_microsoft(service).await?;
-    let vault = seed_vault(&auth, &admin, first).await?;
+    let vault = seed_vault(&auth, &admin, first, &export_key).await?;
     let mfa = seed_mfa(&auth, &admin).await?;
     let passkeys = seed_passkeys(&auth, &admin).await?;
     let sign_in_keys = seed_sign_in_keys(&auth, &admin).await?;
@@ -538,6 +541,10 @@ fn slot_input(slot: &Slot) -> Result<SlotInput> {
         Some(rp_id) => input.rp_id(rp_id.clone()),
         None => input,
     };
+    let input = match &slot.salt {
+        Some(salt) => input.password(salt.clone()),
+        None => input,
+    };
     Ok(match &slot.kdf {
         Some(kdf) => input.kdf(KdfInput::new(
             kdf.alg.clone(),
@@ -570,6 +577,8 @@ fn to_header(vault: &Vault) -> Result<Header> {
             prf_salt: slot.prf_salt.as_ref().map(|salt| salt.as_str().to_owned()),
             credential_id: slot.credential_id.as_ref().map(|id| id.as_str().to_owned()),
             rp_id: slot.rp_id.as_ref().map(|id| id.as_str().to_owned()),
+            salt: slot.salt.as_ref().map(|salt| salt.as_str().to_owned()),
+            stale: slot.stale,
         });
     }
     Ok(Header {
@@ -582,14 +591,20 @@ fn to_header(vault: &Vault) -> Result<Header> {
 }
 
 /// Creates the vault of `username` with the client library: a passphrase slot, a recovery key
-/// slot, and a security key slot bound to [`VAULT_RP_ID`] (with a made-up PRF output). Returns
-/// its manifest entry.
-async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result<Vec<Value>> {
+/// slot, a security key slot bound to [`VAULT_RP_ID`] (with a made-up PRF output), and a password
+/// slot from `export_key`, the export key of the account's password. Returns its manifest entry.
+async fn seed_vault(
+    auth: &RsAuth,
+    caller: &Principal,
+    username: &str,
+    export_key: &[u8],
+) -> Result<Vec<Value>> {
     let service = auth.vault().ok_or("upgrade.config.invalid vault is off")?;
     let mut random = random();
     let keys = Keys::generate(&mut random);
     let recovery = RecoveryKey::generate(&mut random);
-    let (first, second, third) = (
+    let (first, second, third, fourth) = (
+        new_id(&mut random),
         new_id(&mut random),
         new_id(&mut random),
         new_id(&mut random),
@@ -603,6 +618,7 @@ async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result
         keys.passphrase(&mut random, &first, "Passphrase", VAULT_PASSPHRASE)?,
         keys.recovery(&mut random, &second, "Paper", &recovery)?,
         keys.security_key(&mut random, &third, "Key", &target, &output, VAULT_RP_ID)?,
+        keys.password(&mut random, &fourth, "Password", export_key)?,
     ];
     let request = keys.create(slots, 1)?;
     let inputs = request
@@ -634,6 +650,8 @@ async fn seed_vault(auth: &RsAuth, caller: &Principal, username: &str) -> Result
         "securityKeySlot": third,
         "prfOutput": encoding::encode(&output),
         "rpId": VAULT_RP_ID,
+        "passwordSlot": fourth,
+        "exportKey": encoding::encode(export_key),
     })])
 }
 
@@ -971,6 +989,49 @@ fn check_vault_key(header: &Header, entry: &Value, keys: &Keys) -> Result {
     Ok(())
 }
 
+/// From format 10: the password slot `seed` stored is not stale (the owner's password did not
+/// change), the owner's password still gives the export key it was made with, and the slot
+/// unlocks with it.
+async fn check_vault_password(
+    auth: &RsAuth,
+    header: &Header,
+    entry: &Value,
+    keys: &Keys,
+) -> Result {
+    let Some(id) = entry["passwordSlot"].as_str() else {
+        return Ok(());
+    };
+    let slot = header
+        .slots
+        .iter()
+        .find(|slot| slot.id == id)
+        .ok_or_else(|| format!("slot {id} is gone"))?;
+    if slot.stale {
+        return Err(format!("slot {id} is reported stale").into());
+    }
+    let username = text(entry, "username")?;
+    let opaque = auth
+        .opaque()
+        .ok_or("upgrade.config.invalid OPAQUE is off")?;
+    let secret = password(username);
+    let (started, request) = Login::start(&secret)?;
+    let step = opaque.login_start(username, &request, &client()).await?;
+    let logged = started.finish(&secret, &step.response)?;
+    // Finish the sign-in, so its start does not count as a failure.
+    opaque
+        .login_finish(step.token.expose(), &logged.finalization, &client())
+        .await?;
+    let export_key = encoding::decode(text(entry, "exportKey")?, "exportKey")?;
+    if *logged.export_key != export_key {
+        return Err(format!("the export key of {username} changed").into());
+    }
+    let opened = unlock(header, id, &Secret::Password(&export_key), None, &[])?;
+    if opened.key() != keys.key() {
+        return Err(format!("slot {id} holds another key").into());
+    }
+    Ok(())
+}
+
 async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
     for entry in entries(manifest, "vault") {
         let username = text(&entry, "username")?;
@@ -1038,6 +1099,9 @@ async fn check_vault(auth: &RsAuth, manifest: &Value) -> Result {
         by_passphrase.check(&header)?;
         check_vault_key(&header, &entry, &by_passphrase)
             .map_err(|error| failed("security key slot", &error))?;
+        check_vault_password(auth, &header, &entry, &by_passphrase)
+            .await
+            .map_err(|error| failed("password slot", &error))?;
 
         let added = by_passphrase.recovery(&mut random(), &new_id(&mut random()), "Spare", &key)?;
         let (change, expected) = by_passphrase

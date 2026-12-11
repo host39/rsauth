@@ -17,7 +17,8 @@ pub const PROOF_BYTES: usize = 32;
 pub const NONCE_BYTES: usize = 24;
 /// Shortest and longest ciphertext of a wrap in bytes (a tag alone is 16).
 pub const WRAP_BYTES: std::ops::RangeInclusive<usize> = 16..=256;
-/// Shortest and longest salt (Argon2id salt or PRF salt) in bytes.
+/// Shortest and longest salt (Argon2id salt, PRF salt, or the HKDF salt of a password slot) in
+/// bytes.
 pub const SALT_BYTES: std::ops::RangeInclusive<usize> = 16..=64;
 /// Shortest and longest seal in bytes.
 pub const SEAL_BYTES: std::ops::RangeInclusive<usize> = 16..=64;
@@ -123,7 +124,7 @@ opaque! {
 }
 
 opaque! {
-    /// An Argon2id salt.
+    /// An Argon2id salt, or the HKDF salt of a password slot.
     Salt, SALT_BYTES
 }
 
@@ -168,7 +169,7 @@ impl Wrap {
     }
 }
 
-/// A slot's way to unlock the vault. More kinds may come (a `password` slot with OPAQUE).
+/// A slot's way to unlock the vault. More kinds may come.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum SlotKind {
@@ -178,16 +179,25 @@ pub enum SlotKind {
     RecoveryKey,
     /// The PRF output of a security key or passkey; at most ten, one per credential.
     SecurityKey,
+    /// The export key of the account's OPAQUE password (ADR-016); at most one, never the only
+    /// slot, and only while password sign-in is enabled.
+    Password,
 }
 
 impl SlotKind {
-    pub const ALL: [Self; 3] = [Self::Passphrase, Self::RecoveryKey, Self::SecurityKey];
+    pub const ALL: [Self; 4] = [
+        Self::Passphrase,
+        Self::RecoveryKey,
+        Self::SecurityKey,
+        Self::Password,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Passphrase => "passphrase",
             Self::RecoveryKey => "recovery_key",
             Self::SecurityKey => "security_key",
+            Self::Password => "password",
         }
     }
 
@@ -196,14 +206,17 @@ impl SlotKind {
             .into_iter()
             .find(|kind| kind.as_str() == text)
             .ok_or_else(|| {
-                AuthError::validation(field, "Must be passphrase, recovery_key, or security_key.")
+                AuthError::validation(
+                    field,
+                    "Must be passphrase, recovery_key, security_key, or password.",
+                )
             })
     }
 
     /// The most slots of this kind one vault may hold.
     pub fn max(self) -> usize {
         match self {
-            Self::Passphrase => 1,
+            Self::Passphrase | Self::Password => 1,
             Self::RecoveryKey | Self::SecurityKey => 10,
         }
     }
@@ -440,8 +453,9 @@ mod tests {
         for kind in SlotKind::ALL {
             assert_eq!(SlotKind::parse(kind.as_str(), "kind").expect("valid"), kind);
         }
-        assert!(SlotKind::parse("password", "kind").is_err());
+        assert!(SlotKind::parse("prf", "kind").is_err());
         assert_eq!(SlotKind::Passphrase.max(), 1);
+        assert_eq!(SlotKind::Password.max(), 1);
         assert_eq!(SlotKind::SecurityKey.max(), 10);
     }
 

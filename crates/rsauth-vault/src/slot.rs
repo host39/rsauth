@@ -10,6 +10,7 @@ use crate::error::VaultError;
 use crate::frame::frame;
 use crate::kdf::KdfParams;
 use crate::key::{DataKey, KEY_BYTES, Kid, NONCE_BYTES, hkdf};
+use crate::password;
 use crate::recovery::RecoveryKey;
 use crate::{Random, random};
 
@@ -34,6 +35,8 @@ pub enum SlotKind {
     Passphrase,
     RecoveryKey,
     SecurityKey,
+    /// The export key of the account's OPAQUE password (ADR-016).
+    Password,
 }
 
 impl SlotKind {
@@ -42,6 +45,7 @@ impl SlotKind {
             Self::Passphrase => "passphrase",
             Self::RecoveryKey => "recovery_key",
             Self::SecurityKey => "security_key",
+            Self::Password => "password",
         }
     }
 }
@@ -70,6 +74,16 @@ pub struct Slot {
     /// Sealed when present; slots of earlier clients have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
+    /// The HKDF salt of a password slot (ADR-016), base64url. Sealed, and part of the wrap's
+    /// associated data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<String>,
+    /// The server's hint that a password slot no longer opens with the account's password (it
+    /// changed or was reset since the wrap). Read from `GET /auth/vault`, never sent, and not
+    /// sealed: a server can lie about it, so the unwrap is what counts
+    /// ([`VaultError::StalePassword`]).
+    #[serde(default, skip_serializing)]
+    pub stale: bool,
 }
 
 /// What unlocks a slot.
@@ -80,6 +94,9 @@ pub enum Secret<'a> {
     /// The WebAuthn PRF output (32 bytes) of the slot's credential, evaluated on its
     /// `prf_salt` ([`crate::prf`] reads it from the browser's credential).
     SecurityKey(&'a [u8]),
+    /// The OPAQUE export key (64 bytes) of the sign-in, registration, password change, or
+    /// enrollment that just finished ([`crate::password`]).
+    Password(&'a [u8]),
 }
 
 /// A new slot id: a random (version 4) UUID, lowercase and hyphenated.
@@ -218,6 +235,9 @@ impl Slot {
                     "rsauth/vault/kek/security_key/v1",
                 ))
             }
+            (SlotKind::Password, Secret::Password(export_key)) => {
+                password::kek(export_key, &self.salt_bytes()?)
+            }
             _ => Err(VaultError::WrongSecret),
         }
     }
@@ -231,6 +251,20 @@ impl Slot {
         )?;
         if !(16..=64).contains(&salt.len()) {
             return Err(VaultError::invalid("prfSalt must be 16 to 64 bytes"));
+        }
+        Ok(salt)
+    }
+
+    /// The decoded HKDF salt of a password slot.
+    pub(crate) fn salt_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let salt = decode(
+            self.salt
+                .as_deref()
+                .ok_or_else(|| VaultError::invalid("a password slot needs salt"))?,
+            "salt",
+        )?;
+        if !password::SALT_RANGE.contains(&salt.len()) {
+            return Err(VaultError::invalid("salt must be 16 to 64 bytes"));
         }
         Ok(salt)
     }
@@ -268,6 +302,7 @@ impl Slot {
                 fields.push(self.credential_bytes()?);
                 fields.push(self.prf_salt_bytes()?);
             }
+            SlotKind::Password => fields.push(self.salt_bytes()?),
             SlotKind::RecoveryKey => {}
         }
         let parts: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
@@ -293,7 +328,9 @@ impl Slot {
     }
 
     /// Opens a `rsauth/v1` wrap with `secret`. A wrong secret, or a wrap changed or moved to
-    /// another slot or key, is [`VaultError::WrongSecret`].
+    /// another slot or key, is [`VaultError::WrongSecret`]; for a password slot it is
+    /// [`VaultError::StalePassword`], since the export key of a finished OPAQUE exchange is
+    /// right by construction and only another registration of the password gives another one.
     pub fn open(&self, kid: &Kid, secret: &Secret<'_>) -> Result<DataKey, VaultError> {
         if self.scheme != SCHEME {
             return Err(VaultError::UnknownScheme(self.scheme.clone()));
@@ -301,13 +338,12 @@ impl Slot {
         let (nonce, sealed) = self.parts()?;
         let kek = DataKey::new(*self.kek(secret)?);
         let aad = self.aad(kid)?;
-        let plain = kek
-            .open(&nonce, &sealed, &aad)
-            .map_err(|_| VaultError::WrongSecret)?;
-        let bytes: [u8; KEY_BYTES] = plain
-            .as_slice()
-            .try_into()
-            .map_err(|_| VaultError::WrongSecret)?;
+        let wrong = || match self.kind {
+            SlotKind::Password => VaultError::StalePassword,
+            _ => VaultError::WrongSecret,
+        };
+        let plain = kek.open(&nonce, &sealed, &aad).map_err(|_| wrong())?;
+        let bytes: [u8; KEY_BYTES] = plain.as_slice().try_into().map_err(|_| wrong())?;
         Ok(DataKey::new(bytes))
     }
 
@@ -361,6 +397,16 @@ impl Slot {
         // server that drops or changes it still breaks the seal.
         if let Some(rp_id) = &self.rp_id {
             parts.push(rp_id.as_bytes());
+        }
+        // The salt of a password slot, the raw bytes, appended the same way (a password slot
+        // has no relying party id, so the ninth part is one or the other, told by the kind).
+        let salt = self
+            .salt
+            .as_deref()
+            .map(|salt| decode(salt, "salt"))
+            .transpose()?;
+        if let Some(salt) = &salt {
+            parts.push(salt);
         }
         Ok(frame("rsauth/vault/slot/v1", &parts))
     }

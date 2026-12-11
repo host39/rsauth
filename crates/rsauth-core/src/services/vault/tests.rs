@@ -13,6 +13,7 @@ use crate::values::base64::encode;
 const PASSPHRASE_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000001";
 const RECOVERY_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000002";
 const KEY_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000003";
+const PASSWORD_SLOT: &str = "0195a2b4-7c1d-7e3f-8a9b-000000000004";
 
 struct Setup {
     harness: Harness,
@@ -69,6 +70,11 @@ fn recovery(id: &str, byte: u8) -> SlotInput {
 fn security_key(id: &str, byte: u8) -> SlotInput {
     SlotInput::new(id, "security_key", "rsauth/v1", "Blue key", wrap(byte))
         .security_key(encode(&[byte; 32]), encode(&[byte; 64]))
+}
+
+fn password(id: &str, byte: u8) -> SlotInput {
+    SlotInput::new(id, "password", "rsauth/v1", "Password", wrap(byte))
+        .password(encode(&[byte; 32]))
 }
 
 fn slot_id(index: usize) -> String {
@@ -275,7 +281,7 @@ async fn slot_sets_are_checked_on_create() {
         (
             vec![SlotInput::new(
                 RECOVERY_SLOT,
-                "password",
+                "prf",
                 "rsauth/v1",
                 "",
                 wrap(1),
@@ -816,6 +822,285 @@ fn equality_is_constant_time_and_exact() {
     assert!(same(&[1, 2, 3], &[1, 2, 3]));
     assert!(!same(&[1, 2, 3], &[1, 2, 4]));
     assert!(!same(&[1, 2], &[1, 2, 3]));
+}
+
+/// A vault of the caller with a recovery key slot and a password slot.
+async fn with_password() -> Setup {
+    let setup = setup().await;
+    let input = NewVault::new(
+        kid(1),
+        verifier(1),
+        seal(1),
+        vec![recovery(RECOVERY_SLOT, 2), password(PASSWORD_SLOT, 5)],
+    );
+    setup
+        .vault
+        .create(&setup.caller, input)
+        .await
+        .expect("created");
+    setup
+}
+
+fn password_slot(vault: &Vault) -> &KeySlot {
+    vault
+        .slots
+        .iter()
+        .find(|slot| slot.kind == SlotKind::Password)
+        .expect("a password slot")
+}
+
+#[tokio::test]
+async fn password_slots_are_bound_to_the_current_password() {
+    let setup = with_password().await;
+    let vault = setup.vault.get(&setup.caller).await.expect("stored");
+    let slot = password_slot(&vault);
+    assert!(!slot.stale);
+    assert_eq!(slot.salt.as_ref().map(Salt::bytes), Some(vec![5; 32]));
+    let identifier = setup
+        .harness
+        .fakes
+        .store
+        .identifier(setup.caller.user_id)
+        .await
+        .expect("read")
+        .expect("a record");
+    let digest = setup.harness.fakes.tokens.sha256(&identifier).to_vec();
+    assert_eq!(slot.password_record, Some(digest));
+    assert!(
+        vault
+            .slots
+            .iter()
+            .filter(|slot| slot.kind != SlotKind::Password)
+            .all(|slot| !slot.stale && slot.password_record.is_none() && slot.salt.is_none())
+    );
+}
+
+#[tokio::test]
+async fn a_password_change_makes_the_slot_stale_until_it_is_rewrapped() {
+    let setup = with_password().await;
+    setup.harness.fakes.clock.advance(TimeDelta::minutes(1));
+    crate::services::fixture::change(
+        &setup.harness.opaque,
+        &setup.caller,
+        crate::services::fixture::PASSWORD,
+        "a brand new password",
+        &crate::services::fixture::client(),
+    )
+    .await
+    .expect("changed");
+    let vault = setup.vault.get(&setup.caller).await.expect("stored");
+    assert!(
+        password_slot(&vault).stale,
+        "wrapped against the old password"
+    );
+
+    // A relabel keeps the old wrap, so the slot stays stale.
+    let relabel = VaultChange::new(1, proof(1), seal(2)).replace(
+        SlotInput::new(PASSWORD_SLOT, "password", "rsauth/v1", "Sign-in", wrap(5))
+            .password(encode(&[5; 32])),
+    );
+    let vault = setup
+        .vault
+        .change(&setup.caller, relabel)
+        .await
+        .expect("relabeled");
+    assert!(password_slot(&vault).stale, "the same wrap");
+    assert_eq!(password_slot(&vault).label.as_str(), "Sign-in");
+
+    // The client rewraps under the new export key: bound to the new password.
+    let rewrap = VaultChange::new(2, proof(1), seal(3)).replace(password(PASSWORD_SLOT, 6));
+    let vault = setup
+        .vault
+        .change(&setup.caller, rewrap)
+        .await
+        .expect("rewrapped");
+    assert!(!password_slot(&vault).stale);
+    let stored = setup.vault.get(&setup.caller).await.expect("stored");
+    assert!(!password_slot(&stored).stale);
+}
+
+#[tokio::test]
+async fn a_password_reset_makes_the_slot_stale() {
+    let setup = setup().await;
+    let member = setup
+        .harness
+        .create(&setup.caller, "member", crate::values::Role::User)
+        .await;
+    let signed = setup
+        .harness
+        .login("member", crate::services::fixture::PASSWORD)
+        .await
+        .expect("signed in");
+    let principal = setup.harness.principal(&signed).await;
+    let input = NewVault::new(
+        kid(1),
+        verifier(1),
+        seal(1),
+        vec![recovery(RECOVERY_SLOT, 2), password(PASSWORD_SLOT, 5)],
+    );
+    setup
+        .vault
+        .create(&principal, input)
+        .await
+        .expect("created");
+
+    // An administrator's reset deletes the record: the slot is stale, and no new password
+    // slot can be made until the person enrolls again.
+    setup.harness.fakes.clock.advance(TimeDelta::minutes(1));
+    let enrollment = setup
+        .harness
+        .admin
+        .enroll(&setup.caller, member.id)
+        .await
+        .expect("reset");
+    let reader = Principal {
+        user_id: member.id,
+        ..setup.caller.clone()
+    };
+    let vault = setup.vault.get(&reader).await.expect("kept");
+    assert!(password_slot(&vault).stale, "no record");
+    let replace = VaultChange::new(1, proof(1), seal(2)).replace(password(PASSWORD_SLOT, 6));
+    let error = setup
+        .vault
+        .change(&reader, replace)
+        .await
+        .expect_err("no password");
+    assert_eq!(field(&error), "replace[0].kind");
+
+    // The new password does not bring the old slot back: its export key differs.
+    crate::services::fixture::enroll(
+        &setup.harness.opaque,
+        enrollment.token.expose(),
+        "the password after a reset",
+    )
+    .await
+    .expect("enrolled");
+    let vault = setup.vault.get(&reader).await.expect("kept");
+    assert!(password_slot(&vault).stale, "another record");
+}
+
+#[tokio::test]
+async fn password_slots_keep_their_rules() {
+    let setup = setup().await;
+    let cases = [
+        (
+            vec![password(PASSWORD_SLOT, 5)],
+            "slots",
+            "a password slot alone",
+        ),
+        (
+            vec![
+                recovery(RECOVERY_SLOT, 2),
+                password(PASSWORD_SLOT, 5),
+                password(&slot_id(9), 6),
+            ],
+            "slots",
+            "two password slots",
+        ),
+        (
+            vec![
+                recovery(RECOVERY_SLOT, 2),
+                SlotInput::new(PASSWORD_SLOT, "password", "rsauth/v1", "", wrap(5)),
+            ],
+            "slots[1].salt",
+            "no salt",
+        ),
+        (
+            vec![
+                recovery(RECOVERY_SLOT, 2),
+                SlotInput::new(PASSWORD_SLOT, "password", "rsauth/v1", "", wrap(5))
+                    .password(encode(&[5; 8])),
+            ],
+            "slots[1].salt",
+            "a short salt",
+        ),
+        (
+            vec![recovery(RECOVERY_SLOT, 2).password(encode(&[5; 32]))],
+            "slots[0].salt",
+            "a salt on another kind",
+        ),
+        (
+            vec![
+                recovery(RECOVERY_SLOT, 2),
+                password(PASSWORD_SLOT, 5).kdf(KdfInput::new(
+                    "argon2id",
+                    65536,
+                    10,
+                    1,
+                    encode(&[1; 16]),
+                )),
+            ],
+            "slots[1].kdf",
+            "KDF parameters on a password slot",
+        ),
+    ];
+    for (slots, name, case) in cases {
+        let error = setup
+            .vault
+            .create(
+                &setup.caller,
+                NewVault::new(kid(1), verifier(1), seal(1), slots),
+            )
+            .await
+            .expect_err(case);
+        assert_eq!(field(&error), name, "{case}");
+    }
+
+    // The last slot beside a password slot stays.
+    let setup = with_password().await;
+    let change = VaultChange::new(1, proof(1), seal(2)).remove(RECOVERY_SLOT);
+    let error = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect_err("password alone");
+    assert_eq!(field(&error), "slots");
+    let change = VaultChange::new(1, proof(1), seal(2))
+        .remove(RECOVERY_SLOT)
+        .insert(passphrase(PASSPHRASE_SLOT, 1));
+    setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect("another slot replaces it");
+    let change = VaultChange::new(2, proof(1), seal(3)).remove(PASSWORD_SLOT);
+    let vault = setup
+        .vault
+        .change(&setup.caller, change)
+        .await
+        .expect("password slots can go");
+    assert_eq!(vault.slots.len(), 1);
+}
+
+#[tokio::test]
+async fn rotation_binds_the_new_password_wrap() {
+    let setup = with_password().await;
+    setup.harness.fakes.clock.advance(TimeDelta::minutes(1));
+    crate::services::fixture::change(
+        &setup.harness.opaque,
+        &setup.caller,
+        crate::services::fixture::PASSWORD,
+        "a brand new password",
+        &crate::services::fixture::client(),
+    )
+    .await
+    .expect("changed");
+    let rotation = Rotation::new(
+        1,
+        proof(1),
+        NewVault::new(
+            kid(2),
+            verifier(2),
+            seal(2),
+            vec![recovery(RECOVERY_SLOT, 3), password(PASSWORD_SLOT, 7)],
+        ),
+    );
+    let vault = setup
+        .vault
+        .rotate(&setup.caller, rotation)
+        .await
+        .expect("rotated");
+    assert!(!password_slot(&vault).stale);
 }
 
 /// Vault ports that must stay untouched: every call panics.

@@ -1012,6 +1012,7 @@ export const VAULT_SLOT_KINDS = [
   "passphrase",
   "recovery_key",
   "security_key",
+  "password",
 ] as const satisfies readonly VaultSlotKind[];
 
 export const vaultSlotKindSchema = z.enum(VAULT_SLOT_KINDS) satisfies z.ZodType<VaultSlotKind>;
@@ -1053,8 +1054,24 @@ export const vaultSlotRequestSchema = z
     credentialId: base64url.optional(),
     /** Security key slots only: the relying party id of the credential (ADR-012). */
     rpId: relyingPartyId.optional(),
+    /** Password slots only: the HKDF salt of the key from the OPAQUE export key (ADR-016). */
+    salt: base64url.optional(),
   })
   .superRefine((slot, context) => {
+    if (slot.salt !== undefined && slot.kind !== "password") {
+      context.addIssue({
+        code: "custom",
+        path: ["salt"],
+        message: "Only password slots have a salt.",
+      });
+    }
+    if (slot.salt === undefined && slot.kind === "password") {
+      context.addIssue({
+        code: "custom",
+        path: ["salt"],
+        message: "Password slots need a salt.",
+      });
+    }
     if (slot.rpId !== undefined && slot.kind !== "security_key") {
       context.addIssue({
         code: "custom",
@@ -1076,6 +1093,8 @@ export const vaultSlotResponseSchema = z.object({
   prfSalt: z.string().optional(),
   credentialId: z.string().optional(),
   rpId: z.string().optional(),
+  salt: z.string().optional(),
+  stale: z.boolean(),
   lastUsedAt: timestamp.optional(),
   createdAt: timestamp,
   updatedAt: timestamp,
