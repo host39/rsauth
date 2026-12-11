@@ -17,7 +17,7 @@
 //! nothing in this module runs: no route reaches it, no mail is sent, and the sessions it issued
 //! no longer verify.
 
-mod message;
+pub(crate) mod message;
 mod recovery;
 
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::TimeDelta;
 
-use crate::config::{AuthConfig, EmailAccounts, EmailConfig};
+use crate::config::{AuthConfig, EmailConfig, Signups};
 use crate::entities::{
     Challenge, ChallengeKey, NewUser, Principal, Purpose, User, code, derive_username, read_code,
 };
@@ -481,8 +481,8 @@ impl EmailService {
     /// the address's local part, then numbered and random suffixes while one is taken.
     async fn provision(&self, email: &Email) -> AuthResult<User> {
         let pending = match self.config.new_accounts() {
-            EmailAccounts::Pending => true,
-            EmailAccounts::Open => false,
+            Signups::Pending => true,
+            Signups::Open => false,
             _ => return Err(AuthError::RegistrationClosed),
         };
         let now = self.clock.now();
@@ -585,7 +585,7 @@ impl Delivery {
             Kind::SignIn => {
                 let mailed = match service.emails.account(&self.email).await? {
                     Some(user) => !user.is_disabled(),
-                    None => service.config.new_accounts() != EmailAccounts::Off,
+                    None => service.config.new_accounts() != Signups::Off,
                 };
                 Ok(Some(Plan {
                     purpose: Purpose::SignIn,

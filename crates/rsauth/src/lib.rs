@@ -112,12 +112,13 @@ mod builder;
 pub use crate::builder::{BuildError, RsAuth, RsAuthBuilder};
 pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
-    EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
-    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
-    OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
-    Purpose, RateLimiter, RecoveryService, Registration, Role, Session, SessionId, SessionService,
-    SessionToken, SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailBuilder, EmailConfig,
+    EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder, MicrosoftCloud,
+    MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal, Purpose,
+    RateLimiter, RecoveryService, Registration, Role, Session, SessionId, SessionService,
+    SessionToken, SetupStatus, SignedIn, Signups, User, UserChanges, UserId, Username, bearer,
+    client_ip,
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
@@ -127,6 +128,11 @@ pub use rsauth_core::{
 pub use rsauth_core::{
     Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
     RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential, check_prf,
+};
+/// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set.
+pub use rsauth_core::{
+    Decided, MAX_NOTE_CHARS, Notice, Review, SignupBuilder, SignupConfig, SignupInput,
+    SignupRequest, SignupService, Verdict,
 };
 
 /// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
@@ -217,11 +223,11 @@ pub mod ports {
         PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
     };
     pub use rsauth_core::{
-        Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
+        Admission, Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
         IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
         PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, ReplayRepository,
-        Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
-        UserRepository,
+        Reservation, SessionRepository, SignupRepository, Subject, SystemClock, TokenHash,
+        TokenIssuer, UserPatch, UserRepository,
     };
     pub use rsauth_core::{
         CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,

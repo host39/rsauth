@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use lettre::transport::smtp::client::{Certificate, CertificateStore, Tls, TlsParameters};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rsauth_core::testing::Fakes;
-use rsauth_core::{AuthConfig, AuthMethod, ClientInfo, EmailAccounts, EmailConfig};
+use rsauth_core::{AuthConfig, AuthMethod, ClientInfo, EmailConfig, Signups};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -27,7 +27,7 @@ const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 async fn mail() -> Mail {
     let fakes = Fakes::new();
     let email = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .product("Example")
         .build()
         .expect("valid");

@@ -71,8 +71,9 @@ pub struct SetupStatusResponse {
     /// No active administrator exists yet: the first one needs the setup token (with
     /// `POST /auth/register`, `POST /auth/microsoft/setup`, or `POST /auth/oidc/setup`).
     pub needs_setup: bool,
-    /// Anyone may sign up with a password once the first account exists.
-    pub registration_open: bool,
+    /// Who may sign up with a password once the first account exists: nobody (`off`), anyone
+    /// as an account that waits for an administrator's approval (`pending`), or anyone (`open`).
+    pub registration: Signups,
     /// The sign-in methods this server accepts, so a client offers only those. A method this
     /// release does not know (from a newer server) is skipped when reading.
     #[serde(default, deserialize_with = "known_methods")]
@@ -92,6 +93,31 @@ pub struct SetupStatusResponse {
     /// Password recovery by email is on (`POST /auth/password/forgot` and
     /// `POST /auth/password/reset`), so a sign-in screen offers "Forgot password".
     pub password_recovery: bool,
+}
+
+/// Who may create an account themselves (`AUTH_REGISTRATION`, `GET /auth/setup`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "lowercase")]
+#[schema(as = rsauth::Signups)]
+#[non_exhaustive]
+pub enum Signups {
+    /// Nobody: an administrator creates every account.
+    Off,
+    /// Anyone, as an account that waits for an administrator's approval.
+    Pending,
+    /// Anyone, as an account that can use the application at once.
+    Open,
+}
+
+impl From<rsauth_core::Signups> for Signups {
+    fn from(signups: rsauth_core::Signups) -> Self {
+        match signups {
+            rsauth_core::Signups::Pending => Self::Pending,
+            rsauth_core::Signups::Open => Self::Open,
+            _ => Self::Off,
+        }
+    }
 }
 
 /// The OpenID Connect provider of a server (`GET /auth/setup`): what the sign-in screen shows,
@@ -401,7 +427,7 @@ mod tests {
     fn setup_status_lists_lowercase_methods_and_reads_older_servers() {
         let status = SetupStatusResponse {
             needs_setup: false,
-            registration_open: false,
+            registration: Signups::Off,
             methods: vec![SignInMethod::Microsoft, SignInMethod::Password],
             oidc: None,
             password_protocol: None,
@@ -411,28 +437,28 @@ mod tests {
             serde_json::to_value(&status).expect("serializes"),
             serde_json::json!({
                 "needsSetup": false,
-                "registrationOpen": false,
+                "registration": "off",
                 "methods": ["microsoft", "password"],
                 "passwordRecovery": false,
             })
         );
         let older: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":true,"registrationOpen":false,"passwordRecovery":false}"#,
+            r#"{"needsSetup":true,"registration":"off","passwordRecovery":false}"#,
         )
         .expect("reads");
         assert!(older.methods.is_empty());
         let newer: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"methods":["passkey","microsoft"]}"#,
+            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"methods":["passkey","microsoft"]}"#,
         )
         .expect("reads");
         assert_eq!(newer.methods, [SignInMethod::Microsoft]);
         let protocol: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"passwordProtocol":"opaque"}"#,
+            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"passwordProtocol":"opaque"}"#,
         )
         .expect("reads");
         assert_eq!(protocol.password_protocol, Some(PasswordProtocol::Opaque));
         let unknown: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registrationOpen":false,"passwordRecovery":false,"passwordProtocol":"quantum"}"#,
+            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"passwordProtocol":"quantum"}"#,
         )
         .expect("reads");
         assert_eq!(unknown.password_protocol, None);
@@ -442,7 +468,7 @@ mod tests {
         assert_eq!(SignInMethod::parse("saml"), None);
         let oidc = SetupStatusResponse {
             needs_setup: false,
-            registration_open: false,
+            registration: Signups::Off,
             methods: vec![SignInMethod::Oidc],
             oidc: Some(OidcProviderResponse {
                 name: "Example SSO".to_owned(),

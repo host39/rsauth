@@ -15,12 +15,13 @@ use crate::entities::{
     Added, Attempt, Ceremony, CeremonyPurpose, Challenge, ChallengeKey, Factors, IdentityKey,
     Lockout, MfaChallenge, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
     OpaqueRecord, OpaqueState, Passkey, PasswordCredential, Purpose, RegisterPolicy, Removal,
-    Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Reservation, Session, SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Verdict,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
     EmailRepository, IdentityRepository, OpaqueRepository, PasskeyRepository, ReplayRepository,
-    SessionRepository, UserRepository, VaultRepository,
+    SessionRepository, SignupRepository, UserRepository, VaultRepository,
 };
 use crate::values::{
     Assurance, AuthMethod, ChallengeId, Email, Page, PasskeyId, Role, SessionId, SlotId, TokenHash,
@@ -62,6 +63,8 @@ struct State {
     opaque_states: HashMap<TokenHash, OpaqueState>,
     /// Pending OPAQUE enrollments, by account.
     enrollments: HashMap<UserId, OpaqueEnrollment>,
+    /// Requests of pending accounts for approval, by account.
+    signups: HashMap<UserId, SignupRequest>,
 }
 
 impl State {
@@ -107,8 +110,14 @@ impl State {
             .count() as u64
     }
 
-    fn insert(&mut self, user: NewUser, role: Role, credential: NewPassword) -> AuthResult<User> {
-        let user = self.add(user, role, false)?;
+    fn insert(
+        &mut self,
+        user: NewUser,
+        role: Role,
+        pending: bool,
+        credential: NewPassword,
+    ) -> AuthResult<User> {
+        let user = self.add(user, role, pending)?;
         self.credentials.insert(
             user.id,
             PasswordCredential {
@@ -250,13 +259,13 @@ impl UserRepository for MemoryStore {
         policy: RegisterPolicy,
     ) -> AuthResult<User> {
         let mut state = self.open()?;
-        let role = policy.decide(state.administrators())?;
-        state.insert(user, role, credential)
+        let admission = policy.decide(state.administrators())?;
+        state.insert(user, admission.role, admission.pending, credential)
     }
 
     async fn create(&self, user: NewUser, credential: NewPassword) -> AuthResult<User> {
         let role = user.role;
-        self.open()?.insert(user, role, credential)
+        self.open()?.insert(user, role, false, credential)
     }
 
     async fn get(&self, id: UserId) -> AuthResult<Option<User>> {
@@ -337,6 +346,7 @@ impl UserRepository for MemoryStore {
             .opaque_states
             .retain(|_, opaque| opaque.user_id != Some(id));
         state.enrollments.remove(&id);
+        state.signups.remove(&id);
         Ok(true)
     }
 
@@ -444,6 +454,63 @@ fn to_record(user: UserId, record: NewRecord, created_at: DateTime<Utc>) -> Opaq
 }
 
 #[async_trait]
+impl SignupRepository for MemoryStore {
+    async fn save(&self, request: &SignupRequest) -> AuthResult<bool> {
+        let mut state = self.open()?;
+        if !state
+            .users
+            .get(&request.user_id)
+            .is_some_and(User::is_pending)
+        {
+            return Ok(false);
+        }
+        state.signups.insert(request.user_id, request.clone());
+        Ok(true)
+    }
+
+    async fn get(&self, user: UserId) -> AuthResult<Option<SignupRequest>> {
+        Ok(self.open()?.signups.get(&user).cloned())
+    }
+
+    async fn find(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(SignupRequest, Verdict)>> {
+        let state = self.open()?;
+        Ok(state
+            .signups
+            .values()
+            .filter(|request| request.expires_at > at)
+            .find_map(|request| {
+                if request.approve_hash == *hash {
+                    Some((request.clone(), Verdict::Approve))
+                } else if request.reject_hash == *hash {
+                    Some((request.clone(), Verdict::Reject))
+                } else {
+                    None
+                }
+            }))
+    }
+
+    async fn delete(&self, user: UserId) -> AuthResult<bool> {
+        Ok(self.open()?.signups.remove(&user).is_some())
+    }
+
+    async fn administrators(&self) -> AuthResult<Vec<Email>> {
+        let state = self.open()?;
+        let mut emails: Vec<Email> = state
+            .users
+            .values()
+            .filter(|user| user.is_active_administrator())
+            .filter_map(|user| user.verified_email().cloned())
+            .collect();
+        emails.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(emails)
+    }
+}
+
+#[async_trait]
 impl OpaqueRepository for MemoryStore {
     async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
         let state = self.open()?;
@@ -462,8 +529,8 @@ impl OpaqueRepository for MemoryStore {
         policy: RegisterPolicy,
     ) -> AuthResult<User> {
         let mut state = self.open()?;
-        let role = policy.decide(state.administrators())?;
-        let user = state.add(user, role, false)?;
+        let admission = policy.decide(state.administrators())?;
+        let user = state.add(user, admission.role, admission.pending)?;
         let at = record.at;
         state
             .records
@@ -1445,6 +1512,7 @@ impl PasskeyRepository for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Signups;
     use crate::values::DisplayName;
 
     fn new_user(username: &str) -> NewUser {
@@ -1466,7 +1534,7 @@ mod tests {
 
     /// What a service decides while it still sees zero users.
     const STALE_FIRST: RegisterPolicy = RegisterPolicy {
-        registration_open: false,
+        registration: Signups::Off,
         setup_token_ok: true,
     };
 
@@ -1486,7 +1554,7 @@ mod tests {
         assert!(matches!(second, AuthError::RegistrationClosed));
         // With open registration it becomes a plain user, never a second administrator.
         let open = RegisterPolicy {
-            registration_open: true,
+            registration: Signups::Open,
             ..STALE_FIRST
         };
         let third = store
@@ -1540,7 +1608,10 @@ mod tests {
         assert!(store.lock(&subject, seen, until).await.expect("locked"));
         // A second failure that saw the same state does not lock again.
         assert!(!store.lock(&subject, seen, until).await.expect("not locked"));
-        let stored = store.get(user.id).await.expect("read").expect("exists");
+        let stored = UserRepository::get(&store, user.id)
+            .await
+            .expect("read")
+            .expect("exists");
         assert_eq!(stored.lockout.lockouts, 1);
         // A correct password cannot clear it while it lasts.
         let locked = store.clear(&subject, at).await.expect("ok");

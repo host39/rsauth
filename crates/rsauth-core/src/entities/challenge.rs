@@ -28,6 +28,13 @@ pub enum Purpose {
     /// Set a new password for an account that forgot it (`recover`): code or link, mailed only
     /// to the account's verified address.
     Recover,
+    /// Ask the administrators to approve or reject a pending account (`signup`): an approve and
+    /// a reject link, no code. Mails only (ADR-014).
+    Signup,
+    /// Tell the person that their account was approved (`approved`): a notice. Mails only.
+    Approved,
+    /// Tell the person that their request was rejected (`rejected`): a notice. Mails only.
+    Rejected,
 }
 
 impl Purpose {
@@ -37,6 +44,9 @@ impl Purpose {
             Self::Change => "change",
             Self::Changed => "changed",
             Self::Recover => "recover",
+            Self::Signup => "signup",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
         }
     }
 }

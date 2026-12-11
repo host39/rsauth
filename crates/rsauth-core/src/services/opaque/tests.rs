@@ -4,6 +4,7 @@
 //! factor after a proven password, registration, password changes, the move from classic, and
 //! the protocols that seal one another off.
 
+use crate::config::Signups;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -172,8 +173,25 @@ async fn registration_follows_the_classic_rules() {
 }
 
 #[tokio::test]
+async fn pending_registration_creates_accounts_that_wait_for_approval() {
+    let (harness, opaque) =
+        with(config(PasswordProtocol::Opaque).registration(Signups::Pending)).await;
+    let root = register(&opaque, "root", PASSWORD).await;
+    assert!(!root.user.is_pending());
+    let signed = register(&opaque, "alice", PASSWORD).await;
+    assert_eq!(signed.user.role, Role::User);
+    assert!(signed.user.is_pending());
+    let error = harness
+        .auth
+        .verify(signed.token.expose())
+        .await
+        .expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+}
+
+#[tokio::test]
 async fn a_taken_username_shows_at_the_finish() {
-    let (_, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (_, opaque) = with(config(PasswordProtocol::Opaque).registration(Signups::Open)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .register_start("ROOT", &FakeOpaque::request())
@@ -414,7 +432,8 @@ async fn starts_count_against_the_client_ip() {
 
 #[tokio::test]
 async fn states_work_once_and_expire() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) =
+        with(config(PasswordProtocol::Opaque).registration(Signups::Open)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .login_start("root", &FakeOpaque::request(), &client())
@@ -484,7 +503,8 @@ async fn a_record_replaced_during_the_sign_in_withdraws_its_session() {
 
 #[tokio::test]
 async fn disabled_accounts_fail_only_after_the_password() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) =
+        with(config(PasswordProtocol::Opaque).registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -614,7 +634,8 @@ async fn changes_the_password_after_proving_the_current_one() {
 
 #[tokio::test]
 async fn a_change_state_belongs_to_its_caller() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) =
+        with(config(PasswordProtocol::Opaque).registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let root = harness.principal(&root).await;
@@ -710,7 +731,7 @@ async fn a_classic_account_moves_to_opaque_and_cannot_go_back() {
 
 #[tokio::test]
 async fn an_administrator_reset_under_both_replaces_the_record() {
-    let (harness, opaque) = with(config(PasswordProtocol::Both).registration_open(true)).await;
+    let (harness, opaque) = with(config(PasswordProtocol::Both).registration(Signups::Open)).await;
     let root = harness.root().await;
     let user = register(&opaque, "user", PASSWORD).await;
     let password = Password::new("a temporary password".to_owned()).expect("valid");
@@ -954,7 +975,7 @@ async fn a_classic_password_set_deletes_the_opaque_record() {
         .await
         .expect_err("the record is gone");
     // The same for a classic password change of the account.
-    let (both, opaque) = with(config(PasswordProtocol::Both).registration_open(true)).await;
+    let (both, opaque) = with(config(PasswordProtocol::Both).registration(Signups::Open)).await;
     let signed = both.register("root").await.expect("classic registration");
     let principal = both.principal(&signed).await;
     OpaqueRepository::save(
@@ -1054,7 +1075,8 @@ async fn an_invited_account_enrolls_and_then_signs_in() {
 
 #[tokio::test]
 async fn a_reset_to_an_enrollment_replaces_every_credential() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) =
+        with(config(PasswordProtocol::Opaque).registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;

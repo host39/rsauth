@@ -15,6 +15,7 @@ mod replays;
 mod rows;
 mod sessions;
 mod shared;
+mod signups;
 mod users;
 mod vaults;
 
@@ -25,5 +26,6 @@ pub use crate::repositories::opaque::SqlxOpaqueRepository;
 pub use crate::repositories::passkeys::SqlxPasskeyRepository;
 pub use crate::repositories::replays::SqlxReplayRepository;
 pub use crate::repositories::sessions::SqlxSessionRepository;
+pub use crate::repositories::signups::SqlxSignupRepository;
 pub use crate::repositories::users::SqlxUserRepository;
 pub use crate::repositories::vaults::SqlxVaultRepository;

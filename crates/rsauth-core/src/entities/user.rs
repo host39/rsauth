@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::config::Signups;
 use crate::entities::lockout::Lockout;
 use crate::error::{AuthError, AuthResult};
 use crate::values::{DisplayName, Email, Role, UserId, Username};
@@ -119,32 +120,51 @@ impl UserPatch {
     }
 }
 
-/// What `PasswordService::register` decided before the repository lock: whether open
-/// registration is on and whether the caller presented the right setup token. The repository
+/// What `PasswordService::register` decided before the repository lock: who may register
+/// (`AUTH_REGISTRATION`) and whether the caller presented the right setup token. The repository
 /// counts the active administrators again inside its lock and calls [`RegisterPolicy::decide`],
 /// so two concurrent first registrations produce exactly one administrator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RegisterPolicy {
-    pub registration_open: bool,
+    pub registration: Signups,
     pub setup_token_ok: bool,
 }
 
+/// What [`RegisterPolicy::decide`] admits a new self-registered account as.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Admission {
+    pub role: Role,
+    /// The account waits for approval ([`User::pending_since`] set at its creation).
+    pub pending: bool,
+}
+
 impl RegisterPolicy {
-    /// The role for a new self-registered account, given the number of active administrators
+    /// How a new self-registered account is admitted, given the number of active administrators
     /// ([`User::is_active_administrator`]) that `administrators` counts. While there is none
-    /// (first-run setup), the account becomes an administrator and needs the setup token;
-    /// afterwards registration must be open and creates plain users.
-    pub fn decide(&self, administrators: u64) -> AuthResult<Role> {
+    /// (first-run setup), the account becomes an active administrator and needs the setup token;
+    /// afterwards registration must be `pending` (a pending plain user) or `open` (an active
+    /// plain user).
+    pub fn decide(&self, administrators: u64) -> AuthResult<Admission> {
         if administrators == 0 {
-            if self.setup_token_ok {
-                Ok(Role::Administrator)
+            return if self.setup_token_ok {
+                Ok(Admission {
+                    role: Role::Administrator,
+                    pending: false,
+                })
             } else {
                 Err(AuthError::SetupRequired)
-            }
-        } else if self.registration_open {
-            Ok(Role::User)
-        } else {
-            Err(AuthError::RegistrationClosed)
+            };
+        }
+        match self.registration {
+            Signups::Off => Err(AuthError::RegistrationClosed),
+            Signups::Pending => Ok(Admission {
+                role: Role::User,
+                pending: true,
+            }),
+            _ => Ok(Admission {
+                role: Role::User,
+                pending: false,
+            }),
         }
     }
 }
@@ -173,32 +193,43 @@ mod tests {
     #[test]
     fn first_registration_needs_the_setup_token() {
         let without = RegisterPolicy {
-            registration_open: true,
+            registration: Signups::Open,
             setup_token_ok: false,
         };
         assert!(matches!(without.decide(0), Err(AuthError::SetupRequired)));
         let with = RegisterPolicy {
-            registration_open: false,
+            registration: Signups::Pending,
             setup_token_ok: true,
         };
-        assert_eq!(with.decide(0).expect("first"), Role::Administrator);
+        let first = with.decide(0).expect("first");
+        assert_eq!(first.role, Role::Administrator);
+        assert!(!first.pending);
     }
 
     #[test]
-    fn later_registrations_follow_registration_open() {
+    fn later_registrations_follow_the_registration_setting() {
         let closed = RegisterPolicy {
-            registration_open: false,
+            registration: Signups::Off,
             setup_token_ok: true,
         };
         assert!(matches!(
             closed.decide(1),
             Err(AuthError::RegistrationClosed)
         ));
-        let open = RegisterPolicy {
-            registration_open: true,
+        let pending = RegisterPolicy {
+            registration: Signups::Pending,
             setup_token_ok: true,
         };
-        assert_eq!(open.decide(3).expect("open"), Role::User);
+        let admitted = pending.decide(3).expect("pending");
+        assert_eq!(admitted.role, Role::User);
+        assert!(admitted.pending);
+        let open = RegisterPolicy {
+            registration: Signups::Open,
+            setup_token_ok: true,
+        };
+        let admitted = open.decide(3).expect("open");
+        assert_eq!(admitted.role, Role::User);
+        assert!(!admitted.pending);
     }
 
     #[test]

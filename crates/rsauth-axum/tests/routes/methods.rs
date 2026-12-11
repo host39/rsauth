@@ -8,7 +8,8 @@ use axum::routing::get as get_route;
 use rsauth_axum::{AuthUser, OptionalAuthUser};
 use rsauth_core::testing::{FAKE_TENANT, FakeVerifier};
 use rsauth_core::{
-    AuthConfig, AuthMethod, MicrosoftConfig, NewAccounts, Principal, Role, UserChanges, Username,
+    AuthConfig, AuthMethod, MicrosoftConfig, NewAccounts, Principal, Role, Signups, UserChanges,
+    Username,
 };
 use serde_json::json;
 
@@ -25,7 +26,7 @@ async fn app(methods: &[AuthMethod], new_accounts: NewAccounts) -> App {
         AuthConfig::builder()
             .methods(methods.to_vec())
             .microsoft(microsoft)
-            .registration_open(true),
+            .registration(Signups::Open),
     )
     .await;
     for (token, subject, email) in [
@@ -111,7 +112,7 @@ async fn microsoft_only_mounts_no_password_route() {
         reply.body["data"],
         json!({
             "needsSetup": false,
-            "registrationOpen": false,
+            "registration": "off",
             "methods": ["microsoft"],
             "passwordRecovery": false,
         })
@@ -234,7 +235,7 @@ async fn both_methods_work_side_by_side() {
         reply.body["data"]["methods"],
         json!(["password", "microsoft"])
     );
-    assert_eq!(reply.body["data"]["registrationOpen"], true);
+    assert_eq!(reply.body["data"]["registration"], "open");
 }
 
 #[tokio::test]

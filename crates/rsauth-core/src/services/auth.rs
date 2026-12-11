@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, Signups};
 use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
@@ -21,6 +21,7 @@ use crate::services::opaque::OpaqueService;
 use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::signup::SignupService;
 use crate::services::stepup::StepUp;
 use crate::services::vault::VaultService;
 use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
@@ -36,6 +37,7 @@ pub struct AuthService {
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
     recovery: Option<Arc<RecoveryService>>,
+    signup: Option<Arc<SignupService>>,
     vault: Option<Arc<VaultService>>,
     mfa: Option<Arc<MfaService>>,
 }
@@ -138,6 +140,10 @@ impl AuthService {
                 )),
                 _ => None,
             };
+        let signup = match config.signup() {
+            Some(settings) => Some(Arc::new(SignupService::new(&ports, settings)?)),
+            None => None,
+        };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
@@ -149,6 +155,7 @@ impl AuthService {
             oidc,
             email,
             recovery,
+            signup,
             vault,
             mfa,
         })
@@ -190,6 +197,12 @@ impl AuthService {
         self.recovery.as_ref()
     }
 
+    /// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set:
+    /// a pending account's request, the approval mail, and the decision links.
+    pub fn signup(&self) -> Option<&Arc<SignupService>> {
+        self.signup.as_ref()
+    }
+
     /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.vault.as_ref()
@@ -212,7 +225,11 @@ impl AuthService {
     pub async fn setup_status(&self) -> AuthResult<SetupStatus> {
         Ok(SetupStatus {
             needs_setup: self.users.administrators().await? == 0,
-            registration_open: self.password.is_some() && self.config.registration_open(),
+            registration: if self.password.is_some() {
+                self.config.registration()
+            } else {
+                Signups::Off
+            },
             methods: self.config.methods().to_vec(),
             password_protocol: self
                 .password
@@ -317,6 +334,27 @@ impl AuthService {
         let user = self.users.update(id, &patch, self.clock.now()).await?;
         tracing::info!(user_id = %id, "rsauth.user.approved");
         Ok(user)
+    }
+
+    /// Rejects a pending account, without a signed-in caller: deletes it. `Forbidden` for an
+    /// account that is not pending, `NotFound` when it does not exist. With self-signup on,
+    /// `SignupService::reject` does the same and also tells the person.
+    pub async fn reject(&self, id: UserId) -> AuthResult<()> {
+        let user = self
+            .users
+            .get(id)
+            .await?
+            .ok_or(AuthError::not_found("User"))?;
+        if !user.is_pending() {
+            return Err(AuthError::forbidden(
+                "This account is not waiting for approval.",
+            ));
+        }
+        if !self.users.delete(id).await? {
+            return Err(AuthError::not_found("User"));
+        }
+        tracing::info!(user_id = %id, "rsauth.user.rejected");
+        Ok(())
     }
 
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no

@@ -54,7 +54,7 @@ pub(crate) fn compose(
                  is."
             ),
         ),
-        Purpose::SignIn | Purpose::Changed => (
+        _ => (
             match product {
                 Some(product) => format!("Your sign-in code for {product}"),
                 None => "Your sign-in code".to_owned(),
@@ -98,6 +98,7 @@ pub(crate) fn compose(
         code,
         link,
         purpose,
+        reject: None,
     }
 }
 
@@ -140,11 +141,12 @@ pub(crate) fn notice(config: &EmailConfig, to: Email, new: &Email) -> Mail {
         code: String::new(),
         link: None,
         purpose: Purpose::Changed,
+        reject: None,
     }
 }
 
 /// `value` with the characters HTML gives meaning to replaced by entities.
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for char in value.chars() {
         match char {

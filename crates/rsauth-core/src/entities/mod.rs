@@ -14,6 +14,7 @@ mod opaque;
 mod passkey;
 mod principal;
 mod session;
+mod signup;
 mod user;
 mod vault;
 
@@ -39,5 +40,6 @@ pub use crate::entities::passkey::{
 };
 pub use crate::entities::principal::Principal;
 pub use crate::entities::session::Session;
-pub use crate::entities::user::{NewUser, RegisterPolicy, User, UserPatch};
+pub use crate::entities::signup::{MAX_NOTE_CHARS, SignupRequest, Verdict};
+pub use crate::entities::user::{Admission, NewUser, RegisterPolicy, User, UserPatch};
 pub use crate::entities::vault::{KeySlot, MAX_SLOTS, Vault, VaultStatus};

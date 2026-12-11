@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use rsauth_core::Signups;
 use rsauth_core::testing::Fakes;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -232,6 +233,6 @@ async fn uses_the_default_configuration_without_one() {
         .build()
         .await
         .expect("built");
-    assert!(!auth.config().registration_open());
+    assert_eq!(auth.config().registration(), Signups::Off);
     assert_eq!(auth.config().rate_limit_per_minute(), 60);
 }

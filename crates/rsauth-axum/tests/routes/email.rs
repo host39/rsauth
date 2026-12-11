@@ -4,7 +4,7 @@
 
 use axum::http::StatusCode;
 use rsauth_core::testing::FakeMailer;
-use rsauth_core::{AuthConfig, AuthMethod, EmailAccounts, EmailConfig, Mail};
+use rsauth_core::{AuthConfig, AuthMethod, EmailConfig, Mail, Signups};
 use serde_json::json;
 
 use crate::support::{App, SETUP, get, post};
@@ -12,7 +12,7 @@ use crate::support::{App, SETUP, get, post};
 const JANE: &str = "jane@example.com";
 const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
 
-async fn app(methods: &[AuthMethod], new_accounts: EmailAccounts) -> App {
+async fn app(methods: &[AuthMethod], new_accounts: Signups) -> App {
     let email = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .product("Example")
         .new_accounts(new_accounts)
@@ -53,7 +53,7 @@ async fn start(app: &App, email: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn signs_in_with_the_mailed_code() {
-    let app = app(&[AuthMethod::Email], EmailAccounts::Pending).await;
+    let app = app(&[AuthMethod::Email], Signups::Pending).await;
     let reply = app.send(get("/auth/setup")).await;
     assert_eq!(reply.body["data"]["methods"], json!(["email"]));
     let body = start(&app, "Jane@Example.com").await;
@@ -104,7 +104,7 @@ async fn signs_in_with_the_mailed_code() {
 
 #[tokio::test]
 async fn signs_in_with_the_link_token_once() {
-    let app = app(&[AuthMethod::Email], EmailAccounts::Open).await;
+    let app = app(&[AuthMethod::Email], Signups::Open).await;
     start(&app, JANE).await;
     let mail = mailed(&app, 1).await.remove(0);
     let token = FakeMailer::token(&mail).expect("a link");
@@ -126,7 +126,7 @@ async fn signs_in_with_the_link_token_once() {
 
 #[tokio::test]
 async fn start_answers_alike_for_every_address() {
-    let app = app(&[AuthMethod::Email], EmailAccounts::Off).await;
+    let app = app(&[AuthMethod::Email], Signups::Off).await;
     let unknown = start(&app, "nobody@example.com").await;
     let other = start(&app, "someone.else@example.org").await;
     assert_eq!(unknown, other);
@@ -149,7 +149,7 @@ async fn start_answers_alike_for_every_address() {
 
 #[tokio::test]
 async fn verify_takes_exactly_one_form() {
-    let app = app(&[AuthMethod::Email], EmailAccounts::Open).await;
+    let app = app(&[AuthMethod::Email], Signups::Open).await;
     for (body, field) in [
         (json!({}), "email"),
         (json!({ "email": JANE }), "code"),
@@ -167,11 +167,7 @@ async fn verify_takes_exactly_one_form() {
 
 #[tokio::test]
 async fn adds_an_address_to_a_password_account() {
-    let app = app(
-        &[AuthMethod::Password, AuthMethod::Email],
-        EmailAccounts::Off,
-    )
-    .await;
+    let app = app(&[AuthMethod::Password, AuthMethod::Email], Signups::Off).await;
     let root = app.root().await;
     let reply = app
         .send(
@@ -209,11 +205,7 @@ async fn adds_an_address_to_a_password_account() {
 
 #[tokio::test]
 async fn an_address_change_needs_a_recent_sign_in() {
-    let app = app(
-        &[AuthMethod::Password, AuthMethod::Email],
-        EmailAccounts::Off,
-    )
-    .await;
+    let app = app(&[AuthMethod::Password, AuthMethod::Email], Signups::Off).await;
     let root = app.root().await;
     app.fakes.clock.advance(chrono::TimeDelta::minutes(11));
     let reply = app
@@ -261,7 +253,7 @@ async fn verify_answers_as_before_while_mfa_is_off() {
     let email = || {
         EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
             .product("Example")
-            .new_accounts(EmailAccounts::Open)
+            .new_accounts(Signups::Open)
             .build()
             .expect("valid")
     };

@@ -8,6 +8,7 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
+mod signup;
 mod webauthn;
 
 use std::borrow::Borrow;
@@ -20,7 +21,7 @@ use chrono::TimeDelta;
 
 use crate::values::{AuthMethod, IpRange};
 
-pub use crate::config::email::{EmailAccounts, EmailBuilder, EmailConfig};
+pub use crate::config::email::{EmailBuilder, EmailConfig, Signups};
 pub use crate::config::mfa::{DEFAULT_ISSUER, MfaBuilder, MfaConfig};
 pub use crate::config::microsoft::{
     MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
@@ -28,10 +29,11 @@ pub use crate::config::microsoft::{
 pub use crate::config::oidc::{OIDC_ALGORITHMS, OidcBuilder, OidcConfig};
 pub(crate) use crate::config::opaque::OpaqueSetup;
 pub use crate::config::opaque::PasswordProtocol;
+pub use crate::config::signup::{SignupBuilder, SignupConfig};
 pub use crate::config::webauthn::{WebAuthnBuilder, WebAuthnConfig};
 
 const METHODS: &str = "AUTH_METHODS";
-const REGISTRATION_OPEN: &str = "AUTH_REGISTRATION_OPEN";
+const REGISTRATION: &str = "AUTH_REGISTRATION";
 const VAULT: &str = "AUTH_VAULT";
 const SETUP_TOKEN: &str = "AUTH_SETUP_TOKEN";
 const SESSION_TTL_DAYS: &str = "AUTH_SESSION_TTL_DAYS";
@@ -47,12 +49,12 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 56] = [
+const ORDER: [&str; 62] = [
     METHODS,
     opaque::PROTOCOL,
     opaque::SETUP,
     opaque::ENROLL_HOURS,
-    REGISTRATION_OPEN,
+    REGISTRATION,
     VAULT,
     SETUP_TOKEN,
     SESSION_TTL_DAYS,
@@ -89,6 +91,12 @@ const ORDER: [&str; 56] = [
     email::PER_HOUR,
     email::IP_PER_HOUR,
     email::MAX_ATTEMPTS,
+    signup::LINK_URL,
+    signup::NOTIFY,
+    signup::TTL_DAYS,
+    signup::TOKEN_ONLY,
+    signup::PER_HOUR,
+    signup::IP_PER_HOUR,
     mfa::MFA,
     mfa::KEY,
     mfa::KEY_PREVIOUS,
@@ -135,8 +143,9 @@ pub struct AuthConfig {
     microsoft: Option<MicrosoftConfig>,
     oidc: Option<OidcConfig>,
     email: Option<EmailConfig>,
+    signup: Option<SignupConfig>,
     mfa: Option<MfaConfig>,
-    registration_open: bool,
+    registration: Signups,
     vault: bool,
     setup_token: Option<String>,
     session_ttl: TimeDelta,
@@ -163,8 +172,9 @@ impl Default for AuthConfig {
             microsoft: None,
             oidc: None,
             email: None,
+            signup: None,
             mfa: None,
-            registration_open: false,
+            registration: Signups::Off,
             vault: false,
             setup_token: None,
             session_ttl: TimeDelta::days(30),
@@ -221,6 +231,7 @@ impl AuthConfig {
         } else {
             None
         };
+        let signup = SignupConfig::parse(&mut reader);
         // The password protocol is read only while password sign-in is enabled, and the OPAQUE
         // setup only while the protocol includes OPAQUE.
         let password_protocol = if methods.contains(&AuthMethod::Password) {
@@ -242,7 +253,7 @@ impl AuthConfig {
         } else {
             (None, opaque::DEFAULT_ENROLL_HOURS)
         };
-        let registration_open = reader.flag(REGISTRATION_OPEN, defaults.registration_open);
+        let registration = reader.choice(REGISTRATION, defaults.registration);
         let vault = reader.flag(VAULT, defaults.vault);
         // Two-factor settings are read only while it is on.
         let mfa = if reader.flag(mfa::MFA, false) {
@@ -265,7 +276,7 @@ impl AuthConfig {
             .methods(methods)
             .password_protocol(password_protocol)
             .opaque_enrollment(TimeDelta::hours(enroll_hours.into()))
-            .registration_open(registration_open)
+            .registration(registration)
             .vault(vault)
             .session_ttl(TimeDelta::days(session_ttl.into()))
             .session_max(TimeDelta::days(session_max.into()))
@@ -290,6 +301,9 @@ impl AuthConfig {
         }
         if let Some(email) = email {
             builder = builder.email(email);
+        }
+        if let Some(signup) = signup {
+            builder = builder.signup(signup);
         }
         if let Some(mfa) = mfa {
             builder = builder.mfa(mfa);
@@ -374,6 +388,11 @@ impl AuthConfig {
             .filter(|_| self.enabled(AuthMethod::Oidc))
     }
 
+    /// The self-signup settings (`AUTH_SIGNUP_LINK_URL` and the rest, ADR-014), while set.
+    pub fn signup(&self) -> Option<&SignupConfig> {
+        self.signup.as_ref()
+    }
+
     /// The email sign-in settings, while `email` is enabled.
     pub fn email(&self) -> Option<&EmailConfig> {
         self.email
@@ -397,9 +416,11 @@ impl AuthConfig {
             || self.enabled(AuthMethod::Email)
     }
 
-    /// Whether anyone may sign up after the first (administrator) account. Default `false`.
-    pub fn registration_open(&self) -> bool {
-        self.registration_open
+    /// Who may register with a password after the first (administrator) account
+    /// (`AUTH_REGISTRATION`): nobody (`off`, the default), anyone as a pending account that
+    /// waits for approval (`pending`), or anyone as an active account (`open`).
+    pub fn registration(&self) -> Signups {
+        self.registration
     }
 
     /// Whether the end-to-end encryption vault is on (`AUTH_VAULT`, ADR-007). Default `false`:
@@ -490,7 +511,8 @@ impl fmt::Debug for AuthConfig {
             .field("microsoft", &self.microsoft())
             .field("oidc", &self.oidc())
             .field("email", &self.email())
-            .field("registration_open", &self.registration_open)
+            .field("registration", &self.registration)
+            .field("signup", &self.signup)
             .field("vault", &self.vault)
             .field("mfa", &self.mfa)
             .field("setup_token", &self.setup_token.as_ref().map(|_| "***"))
@@ -569,14 +591,21 @@ impl AuthConfigBuilder {
         self
     }
 
+    /// Turns on self-signup notifications and approval links with these settings (ADR-014).
+    pub fn signup(mut self, signup: SignupConfig) -> Self {
+        self.config.signup = Some(signup);
+        self
+    }
+
     /// The email sign-in settings, used while [`AuthMethod::Email`] is enabled.
     pub fn email(mut self, email: EmailConfig) -> Self {
         self.config.email = Some(email);
         self
     }
 
-    pub fn registration_open(mut self, open: bool) -> Self {
-        self.config.registration_open = open;
+    /// Who may register with a password after the first account (`AUTH_REGISTRATION`).
+    pub fn registration(mut self, registration: Signups) -> Self {
+        self.config.registration = registration;
         self
     }
 
@@ -881,7 +910,7 @@ mod tests {
         assert!(config.enabled(AuthMethod::Password));
         assert!(!config.enabled(AuthMethod::Microsoft));
         assert!(config.microsoft().is_none());
-        assert!(!config.registration_open());
+        assert_eq!(config.registration(), Signups::Off);
         assert!(!config.vault());
         assert_eq!(config.setup_token(), None);
         assert_eq!(config.session_ttl(), TimeDelta::days(30));
@@ -900,7 +929,7 @@ mod tests {
     #[test]
     fn reads_every_variable() {
         let config = AuthConfig::parse(&env(&[
-            ("AUTH_REGISTRATION_OPEN", "TRUE"),
+            ("AUTH_REGISTRATION", "PENDING"),
             ("AUTH_VAULT", "true"),
             ("AUTH_SETUP_TOKEN", "a-long-enough-setup-token"),
             ("AUTH_SESSION_TTL_DAYS", "7"),
@@ -914,7 +943,7 @@ mod tests {
             ("AUTH_RECENT_SIGNIN_MINUTES", "5"),
         ]))
         .expect("valid");
-        assert!(config.registration_open());
+        assert_eq!(config.registration(), Signups::Pending);
         assert!(config.vault());
         assert_eq!(config.setup_token(), Some("a-long-enough-setup-token"));
         assert_eq!(config.session_ttl(), TimeDelta::days(7));
@@ -1171,7 +1200,7 @@ mod tests {
     fn reports_every_invalid_variable() {
         assert_eq!(
             fields(&[
-                ("AUTH_REGISTRATION_OPEN", "yes"),
+                ("AUTH_REGISTRATION", "yes"),
                 ("AUTH_SESSION_TTL_DAYS", "0"),
                 ("AUTH_TRUSTED_PROXIES", "10.0.0.0/8,proxy.local"),
                 ("AUTH_LOCKOUT_THRESHOLD", "-1"),
@@ -1180,7 +1209,7 @@ mod tests {
                 ("AUTH_RECENT_SIGNIN_MINUTES", "1441"),
             ]),
             [
-                "AUTH_REGISTRATION_OPEN",
+                "AUTH_REGISTRATION",
                 "AUTH_SESSION_TTL_DAYS",
                 "AUTH_TRUSTED_PROXIES",
                 "AUTH_LOCKOUT_THRESHOLD",
@@ -1365,7 +1394,7 @@ mod tests {
         let email = config.email().expect("email settings");
         assert_eq!(email.link_url(), "https://app.example/auth/email");
         assert_eq!(email.product(), Some("Example"));
-        assert_eq!(email.new_accounts(), EmailAccounts::Pending);
+        assert_eq!(email.new_accounts(), Signups::Pending);
         assert_eq!(email.ttl(), TimeDelta::minutes(10));
         assert_eq!(email.per_hour(), 3);
         assert_eq!(email.ip_per_hour(), 50);
@@ -1548,8 +1577,11 @@ mod tests {
 
     #[test]
     fn accepts_borrowed_maps() {
-        let env: HashMap<&str, &str> = HashMap::from([("AUTH_REGISTRATION_OPEN", "true")]);
-        assert!(AuthConfig::parse(&env).expect("valid").registration_open());
+        let env: HashMap<&str, &str> = HashMap::from([("AUTH_REGISTRATION", "open")]);
+        assert_eq!(
+            AuthConfig::parse(&env).expect("valid").registration(),
+            Signups::Open
+        );
     }
 
     #[test]
@@ -1561,7 +1593,7 @@ mod tests {
             .expect_err("invalid");
         assert_eq!(error.fields, ["failure_window", "touch_interval"]);
         let config = AuthConfig::builder()
-            .registration_open(true)
+            .registration(Signups::Open)
             .session_ttl(TimeDelta::hours(1))
             .session_max(TimeDelta::hours(2))
             .build()

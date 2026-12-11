@@ -39,10 +39,15 @@ import {
   recoveryCodesBodySchema,
   registerRequestSchema,
   retryAfterSecs,
+  SIGNUPS,
   sessionListBodySchema,
   setupStatusBodySchema,
   setupStatusResponseSchema,
   signInBodySchema,
+  signupDecisionBodySchema,
+  signupReviewBodySchema,
+  signupSubmitRequestSchema,
+  signupTokenRequestSchema,
   totpConfirmRequestSchema,
   totpSetupBodySchema,
   type UserRole,
@@ -77,14 +82,14 @@ describe("responses", () => {
     const body = setupStatusBodySchema.parse({
       data: {
         needsSetup: true,
-        registrationOpen: false,
+        registration: "off",
         methods: ["microsoft", "saml", "password"],
         passwordRecovery: false,
       },
     });
     assert.deepEqual(body.data, {
       needsSetup: true,
-      registrationOpen: false,
+      registration: "off",
       methods: ["microsoft", "password"],
       passwordRecovery: false,
     });
@@ -94,7 +99,7 @@ describe("responses", () => {
     const body = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: false,
+        registration: "off",
         methods: ["oidc"],
         passwordRecovery: false,
         oidc: { name: "Example SSO", issuer: "https://auth.example.com", clientId: "my-app" },
@@ -106,7 +111,7 @@ describe("responses", () => {
 
   test("an older server's setup status means password sign-in", () => {
     const body = setupStatusBodySchema.parse({
-      data: { needsSetup: true, registrationOpen: false, passwordRecovery: false },
+      data: { needsSetup: true, registration: "off", passwordRecovery: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
     assert.equal(body.data.passwordProtocol, undefined);
@@ -116,7 +121,7 @@ describe("responses", () => {
     const opaque = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: true,
+        registration: "pending",
         passwordProtocol: "opaque",
         passwordRecovery: true,
       },
@@ -125,13 +130,16 @@ describe("responses", () => {
     const newer = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: true,
+        registration: "pending",
         passwordProtocol: "opaque-pq",
         passwordRecovery: false,
       },
     });
     assert.equal(newer.data.passwordProtocol, undefined);
     assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
+    assert.deepEqual([...SIGNUPS], ["off", "pending", "open"]);
+    const closed = { ...newer.data, registrationOpen: true, registration: undefined };
+    assert.equal(setupStatusBodySchema.safeParse({ data: closed }).success, false);
   });
 
   test("pending accounts, and an older server's users are approved", () => {
@@ -365,7 +373,7 @@ test("password recovery takes a code with its address or the token of a link", (
   assert.equal(passwordResetRequestSchema.safeParse({ token: "a-token" }).success, true);
   assert.equal(passwordResetRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
   assert.equal(passwordResetRequestSchema.safeParse({ email: "jane@example.com" }).success, false);
-  const status = { needsSetup: false, registrationOpen: false, methods: ["password"] };
+  const status = { needsSetup: false, registration: "off", methods: ["password"] };
   assert.equal(setupStatusResponseSchema.safeParse(status).success, false);
   const recovery = { ...status, passwordRecovery: true };
   assert.equal(setupStatusResponseSchema.parse(recovery).passwordRecovery, true);
@@ -786,4 +794,38 @@ test("a classic sign-in under both protocols may hint the move", () => {
     data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user },
   });
   assert.equal(older.data.passwordUpgrade, undefined);
+});
+
+test("self-signup requests and answers parse", () => {
+  assert.equal(authRoutes.signup, "/auth/signup");
+  assert.equal(authRoutes.rejectUser("a b"), "/admin/users/a%20b/reject");
+  const body = signupSubmitRequestSchema.parse({ note: "  From accounting  " });
+  assert.equal(body.note, "From accounting");
+  assert.equal(signupSubmitRequestSchema.safeParse({ note: "x".repeat(1001) }).success, false);
+  assert.equal(signupSubmitRequestSchema.safeParse({ email: "nope" }).success, false);
+  assert.equal(signupTokenRequestSchema.safeParse({ token: "" }).success, false);
+  const user = {
+    id: "0193a8a4-6f1e-7b7a-9c55-2d1f4e6b8a90",
+    username: "jane",
+    displayName: "Jane",
+    role: "user",
+    disabled: false,
+    pending: true,
+    createdAt: "2026-12-06T18:15:34Z",
+    updatedAt: "2026-12-06T18:15:34Z",
+  };
+  const review = signupReviewBodySchema.parse({
+    data: {
+      user,
+      verdict: "approve",
+      method: "password",
+      email: "jane@example.com",
+      emailVerified: false,
+      requestedAt: "2026-12-06T18:15:34Z",
+      expiresAt: "2026-12-13T18:15:34Z",
+    },
+  });
+  assert.equal(review.data.verdict, "approve");
+  const decided = signupDecisionBodySchema.parse({ data: { user, verdict: "reject" } });
+  assert.equal(decided.data.verdict, "reject");
 });

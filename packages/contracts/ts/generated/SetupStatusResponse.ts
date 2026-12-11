@@ -2,6 +2,7 @@
 import type { OidcProviderResponse } from "./OidcProviderResponse";
 import type { PasswordProtocol } from "./PasswordProtocol";
 import type { SignInMethod } from "./SignInMethod";
+import type { Signups } from "./Signups";
 
 /**
  * `GET /auth/setup`: what a first-run or sign-in screen needs to know.
@@ -13,9 +14,10 @@ export type SetupStatusResponse = {
  */
 needsSetup: boolean, 
 /**
- * Anyone may sign up with a password once the first account exists.
+ * Who may sign up with a password once the first account exists: nobody (`off`), anyone
+ * as an account that waits for an administrator's approval (`pending`), or anyone (`open`).
  */
-registrationOpen: boolean, 
+registration: Signups, 
 /**
  * The sign-in methods this server accepts, so a client offers only those. A method this
  * release does not know (from a newer server) is skipped when reading.

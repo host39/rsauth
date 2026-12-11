@@ -3,6 +3,7 @@
 //! first sign-in with a username from `preferred_username`; disabled accounts are refused; and
 //! first-run setup works with the setup token.
 
+use crate::config::Signups;
 use crate::config::{AuthConfig, NewAccounts, OidcConfig};
 use crate::entities::{Principal, Provider, UserPatch};
 use crate::error::AuthError;
@@ -23,7 +24,7 @@ async fn start(fakes: &Fakes, methods: &[AuthMethod], new_accounts: NewAccounts)
     let config = AuthConfig::builder()
         .methods(methods.to_vec())
         .oidc(oidc)
-        .registration_open(true)
+        .registration(Signups::Open)
         .setup_token(SETUP)
         .build()
         .expect("valid");
@@ -349,7 +350,7 @@ async fn setup_status_names_the_provider() {
     assert_eq!(provider.name, "Example SSO");
     assert_eq!(provider.issuer, FAKE_ISSUER);
     assert_eq!(provider.client_id, "my-app");
-    assert!(!status.registration_open);
+    assert_eq!(status.registration, Signups::Off);
 }
 
 /// A token whose signature is re-encoded (an ECDSA signature `(r, s)` is also valid as

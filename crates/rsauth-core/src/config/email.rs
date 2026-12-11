@@ -50,23 +50,30 @@ const PLACEHOLDERS: [&str; 7] = [
     "password",
 ];
 
-/// What the first email sign-in of an address without an account does.
+/// Who may create an account themselves: password registration (`AUTH_REGISTRATION`) and the
+/// first email sign-in of an address without an account (`AUTH_EMAIL_NEW_ACCOUNTS`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
-pub enum EmailAccounts {
-    /// No account is created and no mail goes to addresses without one (`off`, the default),
-    /// like closed password registration.
+pub enum Signups {
+    /// Nobody (`off`, the default): no account is created, and email sign-in mails no address
+    /// without one.
     #[default]
     Off,
-    /// A pending account is created on the first redemption (`pending`), like a first provider
-    /// sign-in: the guard refuses it until the application or an administrator approves it.
+    /// A pending account is created (`pending`), like a first provider sign-in: the guard
+    /// refuses it until the application or an administrator approves it.
     Pending,
-    /// An active account is created on the first redemption (`open`, also read from `active`),
-    /// like open password registration.
+    /// An active account is created (`open`, also read from `active`).
     Open,
 }
 
-impl EmailAccounts {
+impl Signups {
+    /// Whether anyone may sign up at all (`pending` or `open`).
+    pub fn allowed(&self) -> bool {
+        *self != Self::Off
+    }
+}
+
+impl Signups {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -76,13 +83,13 @@ impl EmailAccounts {
     }
 }
 
-impl fmt::Display for EmailAccounts {
+impl fmt::Display for Signups {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl FromStr for EmailAccounts {
+impl FromStr for Signups {
     type Err = ConfigError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -138,7 +145,7 @@ pub struct EmailConfig {
     previous_secret: Option<Secret>,
     product: Option<String>,
     recovery_url: Option<String>,
-    new_accounts: EmailAccounts,
+    new_accounts: Signups,
     ttl: TimeDelta,
     per_hour: u32,
     ip_per_hour: u32,
@@ -165,7 +172,7 @@ impl EmailConfig {
                 previous_secret: None,
                 product: None,
                 recovery_url: None,
-                new_accounts: EmailAccounts::default(),
+                new_accounts: Signups::default(),
                 ttl: TimeDelta::minutes(DEFAULT_TTL_MINUTES.into()),
                 per_hour: DEFAULT_PER_HOUR,
                 ip_per_hour: DEFAULT_IP_PER_HOUR,
@@ -220,8 +227,8 @@ impl EmailConfig {
     }
 
     /// What the first sign-in of an address without an account does. Default
-    /// [`EmailAccounts::Off`].
-    pub fn new_accounts(&self) -> EmailAccounts {
+    /// [`Signups::Off`].
+    pub fn new_accounts(&self) -> Signups {
         self.new_accounts
     }
 
@@ -259,7 +266,7 @@ impl EmailConfig {
         let previous = reader.text(SECRET_PREVIOUS);
         let product = reader.text(PRODUCT);
         let recovery = reader.text(RECOVERY_URL);
-        let new_accounts = reader.choice(NEW_ACCOUNTS, EmailAccounts::default());
+        let new_accounts = reader.choice(NEW_ACCOUNTS, Signups::default());
         let ttl = reader.number(TTL_MINUTES, DEFAULT_TTL_MINUTES, MAX_TTL_MINUTES);
         let per_hour = reader.number(PER_HOUR, DEFAULT_PER_HOUR, MAX_PER_HOUR);
         let ip_per_hour = reader.number(IP_PER_HOUR, DEFAULT_IP_PER_HOUR, u32::MAX);
@@ -327,7 +334,7 @@ impl EmailBuilder {
     }
 
     #[must_use]
-    pub fn new_accounts(mut self, new_accounts: EmailAccounts) -> Self {
+    pub fn new_accounts(mut self, new_accounts: Signups) -> Self {
         self.config.new_accounts = new_accounts;
         self
     }
@@ -412,7 +419,7 @@ impl EmailBuilder {
 /// Whether `value` is a page a link may point at: `https://` with a host (or `http://` to the
 /// loopback host, for development), an optional query, no fragment, no user info, at most 512
 /// characters.
-fn link_url(value: &str) -> bool {
+pub(crate) fn link_url(value: &str) -> bool {
     let (base, query) = value.split_once('?').unwrap_or((value, ""));
     value.chars().count() <= MAX_URL_CHARS
         && !value.contains('#')
@@ -512,22 +519,10 @@ mod tests {
 
     #[test]
     fn reads_new_account_modes() {
-        assert_eq!(
-            "off".parse::<EmailAccounts>().ok(),
-            Some(EmailAccounts::Off)
-        );
-        assert_eq!(
-            "Pending".parse::<EmailAccounts>().ok(),
-            Some(EmailAccounts::Pending)
-        );
-        assert_eq!(
-            "open".parse::<EmailAccounts>().ok(),
-            Some(EmailAccounts::Open)
-        );
-        assert_eq!(
-            "active".parse::<EmailAccounts>().ok(),
-            Some(EmailAccounts::Open)
-        );
-        assert!("closed".parse::<EmailAccounts>().is_err());
+        assert_eq!("off".parse::<Signups>().ok(), Some(Signups::Off));
+        assert_eq!("Pending".parse::<Signups>().ok(), Some(Signups::Pending));
+        assert_eq!("open".parse::<Signups>().ok(), Some(Signups::Open));
+        assert_eq!("active".parse::<Signups>().ok(), Some(Signups::Open));
+        assert!("closed".parse::<Signups>().is_err());
     }
 }
