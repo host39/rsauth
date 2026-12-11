@@ -48,7 +48,7 @@ const RECENT_SIGNIN_MINUTES: &str = "AUTH_RECENT_SIGNIN_MINUTES";
 const FAILURE_WINDOW: &str = "failure_window";
 const TOUCH_INTERVAL: &str = "touch_interval";
 /// The order errors list fields in: the variables as documented, then builder-only settings.
-const ORDER: [&str; 63] = [
+const ORDER: [&str; 62] = [
     METHODS,
     opaque::SETUP,
     opaque::ENROLL_HOURS,
@@ -94,7 +94,6 @@ const ORDER: [&str; 63] = [
     signup::LINK_URL,
     signup::NOTIFY,
     signup::TTL_DAYS,
-    signup::TOKEN_ONLY,
     signup::PER_HOUR,
     signup::IP_PER_HOUR,
     mfa::MFA,

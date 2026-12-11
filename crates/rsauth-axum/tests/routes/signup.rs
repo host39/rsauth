@@ -1,6 +1,6 @@
 //! Self-signup over HTTP: a pending registration sends its request, the administrator gets both
-//! links, the decision page reviews and decides with a signed-in administrator (or the token
-//! alone when allowed), the person is told, and the routes exist only while signup is on.
+//! links, the decision page reviews and decides with a signed-in administrator (never with the
+//! token alone), the person is told, and the routes exist only while signup is on.
 
 use axum::http::StatusCode;
 use rsauth_core::testing::FakeMailer;
@@ -12,10 +12,9 @@ use crate::support::{App, post};
 const ADMIN_MAIL: &str = "admin@example.com";
 const JANE: &str = "jane@example.com";
 
-async fn app(token_only: bool) -> App {
+async fn app() -> App {
     let signup = SignupConfig::builder("https://app.example/admin/signup")
         .notify(vec![Email::new(ADMIN_MAIL).expect("valid")])
-        .token_only(token_only)
         .build()
         .expect("valid");
     App::with(
@@ -69,7 +68,7 @@ async fn requested(app: &App) -> (String, String, String) {
 
 #[tokio::test]
 async fn an_administrator_reviews_and_approves_from_the_mail() {
-    let app = app(false).await;
+    let app = app().await;
     let root = app.root().await;
     let (jane, approve, _) = requested(&app).await;
     let anonymous = app
@@ -118,12 +117,20 @@ async fn an_administrator_reviews_and_approves_from_the_mail() {
 }
 
 #[tokio::test]
-async fn the_token_alone_decides_when_allowed() {
-    let app = app(true).await;
-    app.root().await;
+async fn the_token_alone_never_decides() {
+    let app = app().await;
+    let root = app.root().await;
     let (_, _, reject) = requested(&app).await;
-    let decided = app
+    let anonymous = app
         .send(post("/auth/signup/decide").json(json!({ "token": reject })))
+        .await;
+    anonymous.assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
+    let decided = app
+        .send(
+            post("/auth/signup/decide")
+                .token(&root)
+                .json(json!({ "token": reject })),
+        )
         .await;
     assert_eq!(decided.status, StatusCode::OK, "{}", decided.body);
     assert_eq!(decided.body["data"]["verdict"], "reject");
@@ -132,7 +139,7 @@ async fn the_token_alone_decides_when_allowed() {
 
 #[tokio::test]
 async fn administrators_reject_pending_accounts_only() {
-    let app = app(false).await;
+    let app = app().await;
     let root = app.root().await;
     let (_, _, _) = requested(&app).await;
     let users = app
