@@ -179,7 +179,7 @@ pub(crate) fn check_id(id: &str) -> Result<(), VaultError> {
 
 impl Slot {
     /// Whether a client at relying party `rp_id` may offer this slot: a security key slot of the
-    /// scheme `rsauth/v1` bound to `rp_id`. A slot of another scheme is left to its own handler.
+    /// scheme `rsauth/v1` bound to `rp_id`.
     pub fn serves(&self, rp_id: &str) -> bool {
         self.kind == SlotKind::SecurityKey
             && self.scheme == SCHEME

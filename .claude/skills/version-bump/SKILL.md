@@ -23,7 +23,7 @@ One version covers the whole repository. Change all of these together, in one co
 | `README.md` | The "Status" paragraph, if it names the version |
 | `docs/design/rsauth.md` | The `Status:` line, if it names the version |
 
-Do not change versions inside released changelog entries, migrations, or the upgrade harness's manifest `FORMAT` (that is a file format number, not the release version).
+Do not change versions inside released changelog entries or migrations.
 
 ## Steps
 

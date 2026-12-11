@@ -110,21 +110,6 @@ pub struct Disable {
     pub proof: String,
 }
 
-/// Opens slots of schemes other than `rsauth/v1` that an application registers: wraps it made
-/// in its own format before it moved them into the vault.
-///
-/// A handler is a way in for a hostile server: the seal is checked with whatever key the
-/// handler returns. Register only formats that are authenticated encryption binding the key id
-/// (so the server cannot build a slot that yields a key of its own), bound the KDF parameters
-/// they read, and replace legacy slots with `rsauth/v1` ones as soon as a device can.
-pub trait Legacy {
-    /// The scheme name this handler opens (`my-app/keyring/v1`).
-    fn scheme(&self) -> &str;
-
-    /// The data key from `slot`, or [`VaultError::WrongSecret`].
-    fn open(&self, kid: &Kid, slot: &Slot, secret: &Secret<'_>) -> Result<DataKey, VaultError>;
-}
-
 fn sorted(mut slots: Vec<Slot>) -> Vec<Slot> {
     slots.sort_by(|left, right| left.id.cmp(&right.id));
     slots
@@ -715,15 +700,14 @@ impl Changes<'_> {
     }
 }
 
-/// Opens `header` with the secret of slot `id`: unwraps the data key (a `rsauth/v1` slot, or a
-/// registered [`Legacy`] scheme), then checks the header with it ([`Keys::verify`] with
+/// Opens `header` with the secret of slot `id`: unwraps the data key (only `rsauth/v1` slots
+/// open), then checks the header with it ([`Keys::verify`] with
 /// `seen`), so a vault the server changed, or rolled back below `seen`, never unlocks.
 pub fn unlock(
     header: &Header,
     id: &str,
     secret: &Secret<'_>,
     seen: Option<i64>,
-    legacy: &[&dyn Legacy],
 ) -> Result<Keys, VaultError> {
     let kid = Kid::parse(&header.kid)?;
     let slot = header
@@ -731,15 +715,10 @@ pub fn unlock(
         .iter()
         .find(|slot| slot.id == id)
         .ok_or(VaultError::MissingSlot)?;
-    let key = if slot.scheme == SCHEME {
-        slot.open(&kid, secret)?
-    } else {
-        legacy
-            .iter()
-            .find(|handler| handler.scheme() == slot.scheme)
-            .ok_or_else(|| VaultError::UnknownScheme(slot.scheme.clone()))?
-            .open(&kid, slot, secret)?
-    };
+    if slot.scheme != SCHEME {
+        return Err(VaultError::UnknownScheme(slot.scheme.clone()));
+    }
+    let key = slot.open(&kid, secret)?;
     let keys = Keys::new(key, kid);
     keys.verify(header, seen)?;
     Ok(keys)

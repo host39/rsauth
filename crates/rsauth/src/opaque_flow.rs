@@ -335,7 +335,6 @@ async fn a_password_vault_slot_follows_the_password() {
         &password_id,
         &Secret::Password(&logged.export_key),
         Some(1),
-        &[],
     )
     .expect("opens");
 
@@ -379,7 +378,6 @@ async fn a_password_vault_slot_follows_the_password() {
             &password_id,
             &Secret::Password(&renewed.export_key),
             Some(1),
-            &[]
         )
         .err(),
         Some(VaultError::StalePassword)
@@ -415,7 +413,6 @@ async fn a_password_vault_slot_follows_the_password() {
         &password_id,
         &Secret::Password(&logged.export_key),
         Some(2),
-        &[],
     )
     .expect("opens");
     assert_eq!(opened.key(), keys.key());

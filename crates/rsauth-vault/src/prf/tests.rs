@@ -475,7 +475,7 @@ fn the_seal_covers_the_relying_party() {
     assert_eq!(vault.keys.check(&moved), Err(VaultError::Seal));
     let output = output(&[1; 48], &[11; 32]);
     assert_eq!(
-        crate::unlock(&moved, BLUE_ID, &Secret::SecurityKey(&output), Some(1), &[]).map(|_| ()),
+        crate::unlock(&moved, BLUE_ID, &Secret::SecurityKey(&output), Some(1)).map(|_| ()),
         Err(VaultError::Seal)
     );
     assert!(!moved.slots[position].serves(RP));
@@ -672,11 +672,8 @@ fn damaged_or_foreign_slots_are_skipped() {
     let found = Target::slots(RP, &slots).expect("the others still unlock");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].credential_id, [2; 16]);
-    slots[green].scheme = "example/legacy".to_owned();
-    assert!(
-        !slots[green].serves(RP),
-        "another scheme has its own handler"
-    );
+    slots[green].scheme = "example/other".to_owned();
+    assert!(!slots[green].serves(RP), "only rsauth/v1 slots open");
     assert_eq!(Target::slots(RP, &slots).map(|found| found.len()), Ok(0));
     assert_eq!(
         request_options(

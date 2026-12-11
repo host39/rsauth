@@ -26,8 +26,8 @@ pub struct KeySlot {
     pub prf_salt: Option<PrfSalt>,
     /// The WebAuthn credential; set for security key slots only.
     pub credential_id: Option<CredentialId>,
-    /// The relying party id the credential is bound to (ADR-012); security key slots only, and
-    /// optional, since slots of earlier clients have none.
+    /// The relying party id the credential is bound to (ADR-012); set for security key slots
+    /// only.
     pub rp_id: Option<RpId>,
     /// The HKDF salt of the key derived from the OPAQUE export key; password slots only
     /// (ADR-016).

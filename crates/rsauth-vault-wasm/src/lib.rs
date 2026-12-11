@@ -348,18 +348,14 @@ pub fn open(
     let secret: Unlock = read(secret)?;
     let opened = match &secret {
         Unlock::Passphrase { passphrase } => {
-            unlock(&header, id, &Secret::Passphrase(passphrase), seen, &[])
+            unlock(&header, id, &Secret::Passphrase(passphrase), seen)
         }
         Unlock::RecoveryKey { recovery } => {
             let recovery = RecoveryKey::parse(recovery).map_err(thrown)?;
-            unlock(&header, id, &Secret::RecoveryKey(&recovery), seen, &[])
+            unlock(&header, id, &Secret::RecoveryKey(&recovery), seen)
         }
-        Unlock::SecurityKey { output } => {
-            unlock(&header, id, &Secret::SecurityKey(output), seen, &[])
-        }
-        Unlock::Password { export_key } => {
-            unlock(&header, id, &Secret::Password(export_key), seen, &[])
-        }
+        Unlock::SecurityKey { output } => unlock(&header, id, &Secret::SecurityKey(output), seen),
+        Unlock::Password { export_key } => unlock(&header, id, &Secret::Password(export_key), seen),
     };
     Ok(opened.map_err(thrown)?.export().to_string())
 }

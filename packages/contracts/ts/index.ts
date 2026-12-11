@@ -1086,6 +1086,13 @@ export const vaultSlotRequestSchema = z
         message: "Only security key slots have a relying party id.",
       });
     }
+    if (slot.rpId === undefined && slot.kind === "security_key") {
+      context.addIssue({
+        code: "custom",
+        path: ["rpId"],
+        message: "A security key slot needs a relying party id.",
+      });
+    }
   }) satisfies z.ZodType<VaultSlotRequest>;
 
 export const vaultSlotResponseSchema = z.object({

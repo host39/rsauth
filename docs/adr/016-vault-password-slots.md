@@ -46,7 +46,7 @@ The server and the client refuse a slot set in which every slot is a password sl
 
 ### Storage
 
-Migration `20261218120000_add_vault_password_slots` adds `password` to `auth.vault_slots.kind`, the columns `salt text` and `password_record bytea` (32 bytes), a check that both are set exactly for password slots, and a partial unique index (`vault_slots_password_key`) for one password slot per user. The new `OpaqueRepository::identifier(user, suite, server_key)` reads the record's credential identifier when the record was made with that suite and server key. The upgrade harness (manifest format 10) seeds a password slot with its export key and checks that it still opens after the upgrade.
+Migration `20261218120000_add_vault_password_slots` adds `password` to `auth.vault_slots.kind`, the columns `salt text` and `password_record bytea` (32 bytes), a check that both are set exactly for password slots, and a partial unique index (`vault_slots_password_key`) for one password slot per user. The new `OpaqueRepository::identifier(user, suite, server_key)` reads the record's credential identifier when the record was made with that suite and server key.
 
 ### Threat Model
 

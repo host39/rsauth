@@ -744,7 +744,7 @@ async fn the_client_library_and_the_service_agree() {
     let stored = header(&vault);
     keys.check(&stored).expect("the stored header checks");
     let id = stored.slots[0].id.clone();
-    let opened = unlock(&stored, &id, &Secret::RecoveryKey(&recovery), None, &[]).expect("unlocks");
+    let opened = unlock(&stored, &id, &Secret::RecoveryKey(&recovery), None).expect("unlocks");
     assert_eq!(opened.key(), keys.key());
 
     // A change made by the client is accepted with its proof and checks afterwards.

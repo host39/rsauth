@@ -4,8 +4,7 @@ use crate::encoding::{decode, encode};
 use crate::kdf::{KdfParams, MIN_MEMORY};
 use crate::slot::SCHEME;
 use crate::{
-    DataKey, Header, Keys, Kid, Legacy, RecoveryKey, Secret, Slot, SlotKind, VaultError, new_id,
-    unlock,
+    DataKey, Header, Keys, Kid, RecoveryKey, Secret, Slot, SlotKind, VaultError, new_id, unlock,
 };
 
 /// A deterministic byte stream: 0, 1, 2, ... from `start`.
@@ -98,7 +97,6 @@ fn every_slot_unlocks_and_checks_the_seal() {
         PASSPHRASE_ID,
         &Secret::Passphrase(PASSPHRASE),
         None,
-        &[],
     )
     .expect("passphrase");
     assert_eq!(opened.key(), vault.keys.key());
@@ -107,7 +105,6 @@ fn every_slot_unlocks_and_checks_the_seal() {
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
         None,
-        &[],
     )
     .expect("recovery key");
     assert_eq!(opened.kid(), vault.keys.kid());
@@ -151,7 +148,6 @@ fn wrong_secrets_fail() {
         PASSPHRASE_ID,
         &Secret::Passphrase("not the passphrase"),
         None,
-        &[],
     )
     .expect_err("wrong");
     assert_eq!(error, VaultError::WrongSecret);
@@ -161,7 +157,6 @@ fn wrong_secrets_fail() {
         RECOVERY_ID,
         &Secret::RecoveryKey(&other),
         None,
-        &[],
     )
     .expect_err("wrong");
     assert_eq!(error, VaultError::WrongSecret);
@@ -170,18 +165,11 @@ fn wrong_secrets_fail() {
         RECOVERY_ID,
         &Secret::Passphrase(PASSPHRASE),
         None,
-        &[],
     )
     .expect_err("kind");
     assert_eq!(error, VaultError::WrongSecret);
-    let error = unlock(
-        &vault.header,
-        KEY_ID,
-        &Secret::Passphrase(PASSPHRASE),
-        None,
-        &[],
-    )
-    .expect_err("missing");
+    let error =
+        unlock(&vault.header, KEY_ID, &Secret::Passphrase(PASSPHRASE), None).expect_err("missing");
     assert_eq!(error, VaultError::MissingSlot);
 }
 
@@ -260,7 +248,6 @@ fn the_seal_catches_a_changed_header() {
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
         None,
-        &[],
     )
     .expect_err("changed");
     assert_eq!(error, VaultError::Seal);
@@ -320,10 +307,9 @@ fn changes_seal_the_next_epoch() {
         .keys
         .check(&next)
         .expect("the server's next header checks");
-    let opened = unlock(&next, KEY_ID, &Secret::SecurityKey(&[3; 32]), None, &[]).expect("key");
+    let opened = unlock(&next, KEY_ID, &Secret::SecurityKey(&[3; 32]), None).expect("key");
     assert_eq!(opened.key(), vault.keys.key());
-    let error =
-        unlock(&next, KEY_ID, &Secret::SecurityKey(&[4; 32]), None, &[]).expect_err("other");
+    let error = unlock(&next, KEY_ID, &Secret::SecurityKey(&[4; 32]), None).expect_err("other");
     assert_eq!(error, VaultError::WrongSecret);
     let error = vault
         .keys
@@ -421,7 +407,6 @@ fn rotation_moves_to_a_new_key() {
         RECOVERY_ID,
         &Secret::RecoveryKey(&vault.recovery),
         None,
-        &[],
     )
     .expect("new");
     assert_eq!(opened.key(), fresh.key());
@@ -434,34 +419,8 @@ fn rotation_moves_to_a_new_key() {
     );
 }
 
-/// A legacy scheme as an application registers it: the key wrapped under the raw recovery key
-/// with associated data of its own.
-struct Older;
-
-impl Legacy for Older {
-    fn scheme(&self) -> &str {
-        "my-app/keyring/v1"
-    }
-
-    fn open(&self, kid: &Kid, slot: &Slot, secret: &Secret<'_>) -> Result<DataKey, VaultError> {
-        let Secret::RecoveryKey(key) = secret else {
-            return Err(VaultError::WrongSecret);
-        };
-        let (nonce, sealed) = slot.parts()?;
-        let aad = crate::frame::frame("my-app/wrap/recovery/v1", &[kid.to_string().as_bytes()]);
-        let plain = DataKey::new(*key.bytes())
-            .open(&nonce, &sealed, &aad)
-            .map_err(|_| VaultError::WrongSecret)?;
-        let bytes: [u8; 32] = plain
-            .as_slice()
-            .try_into()
-            .map_err(|_| VaultError::WrongSecret)?;
-        Ok(DataKey::new(bytes))
-    }
-}
-
 #[test]
-fn legacy_schemes_open_through_their_handler() {
+fn other_schemes_do_not_open() {
     let mut random = stream(7);
     let keys = keys();
     let recovery = RecoveryKey::new([5; 32]);
@@ -486,27 +445,12 @@ fn legacy_schemes_open_through_their_handler() {
         stale: false,
     };
     let header = keys.create(vec![slot], 1).expect("request").header();
-    let error = unlock(
-        &header,
-        RECOVERY_ID,
-        &Secret::RecoveryKey(&recovery),
-        None,
-        &[],
-    )
-    .expect_err("unregistered");
+    let error = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), None)
+        .expect_err("other scheme");
     assert_eq!(
         error,
         VaultError::UnknownScheme("my-app/keyring/v1".to_owned())
     );
-    let opened = unlock(
-        &header,
-        RECOVERY_ID,
-        &Secret::RecoveryKey(&recovery),
-        None,
-        &[&Older],
-    )
-    .expect("registered");
-    assert_eq!(opened.key(), keys.key());
 }
 
 #[test]
@@ -681,14 +625,7 @@ fn matches_the_test_vectors() {
     let header: Header = serde_json::from_value(expected["header"].clone()).expect("header");
     let recovery =
         RecoveryKey::parse(expected["recoveryKey"].as_str().expect("text")).expect("key");
-    let opened = unlock(
-        &header,
-        RECOVERY_ID,
-        &Secret::RecoveryKey(&recovery),
-        None,
-        &[],
-    )
-    .expect("open");
+    let opened = unlock(&header, RECOVERY_ID, &Secret::RecoveryKey(&recovery), None).expect("open");
     assert_eq!(encode(opened.key().bytes()), expected["dataKey"]);
 }
 
@@ -800,11 +737,11 @@ fn every_operation_refuses_a_rolled_back_header() {
     let vault = vault();
     let secret = Secret::RecoveryKey(&vault.recovery);
     assert_eq!(
-        unlock(&vault.header, RECOVERY_ID, &secret, Some(2), &[]).err(),
+        unlock(&vault.header, RECOVERY_ID, &secret, Some(2)).err(),
         Some(VaultError::Rollback)
     );
-    unlock(&vault.header, RECOVERY_ID, &secret, Some(1), &[]).expect("current");
-    unlock(&vault.header, RECOVERY_ID, &secret, None, &[]).expect("first read");
+    unlock(&vault.header, RECOVERY_ID, &secret, Some(1)).expect("current");
+    unlock(&vault.header, RECOVERY_ID, &secret, None).expect("first read");
     let changed = vault
         .keys
         .change(&vault.header, Some(2))
@@ -869,7 +806,6 @@ fn mangled_headers_never_panic() {
             RECOVERY_ID,
             &Secret::RecoveryKey(&vault.recovery),
             Some(1),
-            &[],
         );
     }
     assert!(parsed > 0, "some mutations still parse");
@@ -938,7 +874,6 @@ fn password_slots_open_with_their_export_key() {
         PASSWORD_ID,
         &Secret::Password(&OLD_EXPORT),
         Some(1),
-        &[],
     )
     .expect("opens");
     assert_eq!(opened.key(), vault.keys.key());
@@ -953,7 +888,6 @@ fn password_slots_open_with_their_export_key() {
             PASSWORD_ID,
             &Secret::RecoveryKey(&vault.recovery),
             None,
-            &[]
         )
         .err(),
         Some(VaultError::WrongSecret)
@@ -964,7 +898,6 @@ fn password_slots_open_with_their_export_key() {
             PASSWORD_ID,
             &Secret::Password(&[1; 32]),
             None,
-            &[]
         ),
         Err(VaultError::Invalid(_))
     ));
@@ -979,7 +912,6 @@ fn a_new_password_leaves_the_slot_stale_until_it_is_rewrapped() {
             PASSWORD_ID,
             &Secret::Password(&NEW_EXPORT),
             None,
-            &[]
         )
         .err(),
         Some(VaultError::StalePassword)
@@ -1004,19 +936,11 @@ fn a_new_password_leaves_the_slot_stale_until_it_is_rewrapped() {
         PASSWORD_ID,
         &Secret::Password(&NEW_EXPORT),
         Some(2),
-        &[],
     )
     .expect("the new password opens it");
     assert_eq!(opened.key(), vault.keys.key());
     assert_eq!(
-        unlock(
-            &header,
-            PASSWORD_ID,
-            &Secret::Password(&OLD_EXPORT),
-            None,
-            &[]
-        )
-        .err(),
+        unlock(&header, PASSWORD_ID, &Secret::Password(&OLD_EXPORT), None,).err(),
         Some(VaultError::StalePassword)
     );
 }
@@ -1033,14 +957,7 @@ fn the_seal_and_the_wrap_cover_the_password_salt() {
     slot.salt = Some(encode(&[0x33; 32]));
     assert_eq!(vault.keys.check(&header), Err(VaultError::Seal));
     assert_eq!(
-        unlock(
-            &header,
-            PASSWORD_ID,
-            &Secret::Password(&OLD_EXPORT),
-            None,
-            &[]
-        )
-        .err(),
+        unlock(&header, PASSWORD_ID, &Secret::Password(&OLD_EXPORT), None,).err(),
         Some(VaultError::StalePassword),
         "another salt gives another key"
     );

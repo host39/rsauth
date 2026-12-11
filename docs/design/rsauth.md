@@ -31,7 +31,7 @@ The design follows the same clean/DDD layering as the RustInit template (`host39
 - Account administration: invite (the person sets a password with a single-use enrollment token), disable, reset password (a fresh enrollment), change role, delete, with a last-administrator guard.
 - Session management: list own sessions (devices), revoke one, revoke all others.
 - Brute-force protection: temporary account lockout after repeated wrong passwords (even the correct password is refused until the lock ends), per-IP failure limits, and request rate limits on the public auth routes, with trusted-proxy handling.
-- Safe upgrades: the library is maintained and released separately from the apps that use it, so its schema, Rust API, and HTTP API follow the compatibility rules in [Upgrades and Compatibility](#upgrades-and-compatibility).
+- Upgrades: the library is maintained and released separately from the apps that use it; until after 1.0.0 it keeps no backward compatibility, and each release says what to change ([Upgrades and Compatibility](#upgrades-and-compatibility)).
 - Postgres storage in its own schema, `auth`, with its own migrations.
 
 ### Later (Designed For, Not Built)
@@ -498,7 +498,7 @@ Mailed email sign-in, address confirmation, and password recovery challenges ([A
 
 | Column | Type | Notes |
 | --- | --- | --- |
-| `created_at` | `timestamptz` | not null; index with `coalesce(mailbox, email)` for the per-address limit, and with `user_id` for the per-account limit |
+| `created_at` | `timestamptz` | not null; index with `mailbox` for the per-address limit, and with `user_id` for the per-account limit |
 | `expires_at` | `timestamptz` | not null; index for purging |
 | `consumed_at` | `timestamptz` | null; set when redeemed or superseded |
 | `attempts` | `integer` | not null, default 0; wrong codes |
@@ -508,7 +508,7 @@ Mailed email sign-in, address confirmation, and password recovery challenges ([A
 | `token_hash` | `bytea` | not null, unique; HMAC-SHA256 (key `AUTH_EMAIL_SECRET`) of the link token |
 | `purpose` | `text` | not null, `CHECK (purpose IN ('sign_in','change','recover'))` |
 | `email` | `text` | not null; the lowercase address mailed |
-| `mailbox` | `text` | null; the address without a `+tag`, which the per-address limit counts by (rows from before it count by `email`) |
+| `mailbox` | `text` | not null; the address without a `+tag`, which the per-address limit counts by |
 
 ### `auth.oidc_exchanges`
 
@@ -536,7 +536,7 @@ The OpenID Connect ID tokens already exchanged for a session, shared by every in
 
 ### `auth.totp_factors`
 
-One authenticator per account ([ADR-008](../adr/008-two-factor-authentication.md)); migration `20261209120000_create_mfa`.
+One authenticator per account ([ADR-008](../adr/008-two-factor-authentication.md)).
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -582,7 +582,7 @@ The same migration adds `auth.sessions.stepped_up_at` (`timestamptz`, null). All
 
 ### `auth.passkeys`
 
-Security keys and passkeys, at most 10 per account ([ADR-009](../adr/009-security-keys.md)); migration `20261210120000_create_passkeys`.
+Security keys and passkeys, at most 10 per account ([ADR-009](../adr/009-security-keys.md)).
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -600,7 +600,7 @@ Security keys and passkeys, at most 10 per account ([ADR-009](../adr/009-securit
 | `user_handle` | `bytea` | not null, 1 to 64 bytes; the 32-byte HMAC handle of the account (keys from before passkey sign-in: the account id's 16 bytes) |
 | `label` | `text` | not null, 1 to 64 characters |
 | `transports` | `text[]` | not null, default `{}` |
-| `sign_in` | `boolean` | not null, default `false`; a passkey registered for sign-in (migration `20261217120000_add_passkey_sign_in`) |
+| `sign_in` | `boolean` | not null, default `false`; a passkey registered for sign-in |
 
 ### `auth.webauthn_challenges`
 
@@ -619,7 +619,7 @@ Both tables exist whether or not `AUTH_MFA_WEBAUTHN` is on; the migration is exp
 
 ### `auth.passkey_challenges`
 
-Open passkey sign-in ceremonies ([ADR-015](../adr/015-passkey-sign-in.md)), bound to no account, single use (`DELETE ... RETURNING`), 5 minutes; migration `20261217120000_add_passkey_sign_in`. Exists whether or not `passkey` is enabled.
+Open passkey sign-in ceremonies ([ADR-015](../adr/015-passkey-sign-in.md)), bound to no account, single use (`DELETE ... RETURNING`), 5 minutes. Exists whether or not `passkey` is enabled.
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -630,7 +630,7 @@ Open passkey sign-in ceremonies ([ADR-015](../adr/015-passkey-sign-in.md)), boun
 
 ### `auth.opaque_credentials`
 
-One OPAQUE record per account, the only password credential ([ADR-011](../adr/011-opaque-password-authentication.md)); migration `20261212120000_create_opaque`.
+One OPAQUE record per account, the only password credential ([ADR-011](../adr/011-opaque-password-authentication.md)).
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -654,7 +654,7 @@ The server's side of an OPAQUE exchange between its round trips, under the SHA-2
 | `user_id` | `uuid` | references `auth.users` on delete cascade; null for an unknown username or a registration |
 | `token_hash` | `bytea` | primary key, 32 bytes |
 | `ip_window` | `timestamptz` | the start of the IP window the start reserved a failure in; set with `ip` |
-| `purpose` | `text` | not null, `CHECK (purpose IN ('login','register','change','enroll'))` (migration `20261216120000_drop_password_credentials` removed `upgrade`) |
+| `purpose` | `text` | not null, `CHECK (purpose IN ('login','register','change','enroll'))` |
 | `username` | `text` | the username of a sign-in or registration |
 | `identifier` | `bytea` | the credential identifier the finish stores or checks |
 | `state` | `bytea` | the OPAQUE server state of a sign-in or change |
@@ -723,11 +723,11 @@ One row per account that has a vault ([ADR-007](../adr/007-e2ee-vault.md)); bina
 | `prf_salt` | `text` | null; with `credential_id`, both set for a security key slot and both null otherwise (`CHECK`) |
 | `credential_id` | `text` | null; unique per vault where set |
 | `wrap` | `text` | not null; `nonce.ciphertext` |
-| `rp_id` | `text` | null; the relying party id of a security key slot's credential, never set on other kinds (`CHECK`); migration `20261213120000_add_vault_rp_ids` ([ADR-012](../adr/012-vault-security-keys.md)) |
+| `rp_id` | `text` | null; the relying party id of a security key slot's credential, never set on other kinds (`CHECK`) ([ADR-012](../adr/012-vault-security-keys.md)) |
 | `salt` | `text` | null; the HKDF salt of a password slot; with `password_record`, both set for a password slot and both null otherwise (`CHECK`); migration `20261218120000_add_vault_password_slots` ([ADR-016](../adr/016-vault-password-slots.md)) |
 | `password_record` | `bytea` | null; 32 bytes (`CHECK`), SHA-256 of the account's OPAQUE credential identifier when the slot was wrapped; not sealed |
 
-Partial unique indexes allow one `passphrase` slot (`vault_slots_passphrase_key`) and one `password` slot (`vault_slots_password_key`) per account, and another keeps a security key credential to one slot (`vault_slots_credential_key`). Migration `20261208120000_create_vaults` creates both tables; it is expand only, and the tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`; migration `20261211120000_create_vault_epochs`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
+Partial unique indexes allow one `passphrase` slot (`vault_slots_passphrase_key`) and one `password` slot (`vault_slots_password_key`) per account, and another keeps a security key credential to one slot (`vault_slots_credential_key`). The tables exist whether or not `AUTH_VAULT` is on. `auth.vault_epochs` (`user_id` primary key, `epoch`, `retired_at`) keeps the epoch of each account's last disabled vault, written in the transaction that deletes it, so a new vault starts above it.
 
 ## HTTP (`rsauth-axum`)
 
@@ -992,15 +992,15 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 - Postgres: `#[sqlx::test]` tests (ignored unless Postgres is available, `make test-db`) for the repositories, including two concurrent first registrations where exactly one becomes administrator.
 - Axum: route tests with `tower::ServiceExt::oneshot` against an in-memory service stack, and end-to-end tests against Postgres through the facade.
 - Applications: the facade's `testing` feature re-exports the in-memory fakes, so `RsAuth::builder().ports(Fakes::new().ports())` builds the real router and guard without a database.
-- CI: a slim lint job (`ubuntu-slim`), a Rust plus Postgres job (`ubuntu-latest`), and the upgrade job (`ubuntu-latest`, see [Upgrade Testing](#upgrade-testing)).
+- CI: a slim lint job (`ubuntu-slim`), a Rust plus Postgres job (`ubuntu-latest`).
 
 ## Upgrades and Compatibility
 
-The library is developed and released on its own schedule. New features (for example passkeys) will add tables and columns while applications keep running older and newer versions. These rules make upgrades routine.
+Until the first release after `1.0.0`, RsAuth keeps **no backward compatibility**: old protocols, formats, deprecated APIs, migration shims, and upgrade guarantees are removed instead of carried, and new ones are not added. Each release's changelog says what an application must change. The upgrade policy of [ADR-002](../adr/002-lockout-and-upgrades.md) (expand then contract, deprecation periods, rollbacks across releases, upgrade testing in CI) is deferred until then.
 
 ### Versions and Releases
 
-- Semantic version tags `vMAJOR.MINOR.PATCH`. Before 1.0, a minor bump may break; every break is listed in [`CHANGELOG.md`](../../CHANGELOG.md) under "Upgrade Notes" with the exact steps.
+- Semantic version tags `vMAJOR.MINOR.PATCH`. Before 1.0, any release may break; every break is listed in [`CHANGELOG.md`](../../CHANGELOG.md) under "Upgrade Notes" with the exact steps.
 - Applications pin a tag: `rsauth = { git = "https://github.com/host39/rsauth", tag = "<release>" }` (a `rev` until a release tag is on GitHub; versions stay `0.1.0` until the owner names the next one). The npm package `@rsauth/contracts` carries the same version.
 - The facade crate `rsauth` is the only supported Rust surface. The inner crates may change in any release.
 
@@ -1012,32 +1012,24 @@ The library is developed and released on its own schedule. New features (for exa
 ### Migrations
 
 - Embedded in the crate and tracked in `auth._sqlx_migrations`, separate from the application's own history. Applications call `rsauth::migrate(&pool)` first, then their own migrations, in their single migrate step. Upgrading the library and running that step applies the new auth migrations automatically.
-- Append-only once released: a released migration file never changes (sqlx checksums it).
-- Readers are lenient, so a newer release's rows keep working on an older one: an unknown sign-in method is skipped, an unknown assurance level reads as `aal1`, an unknown role as `user` (the least privilege), and stored usernames and display names are not re-validated. Updates write only the fields they change, so a value an older release reads leniently is never overwritten with that reading.
-- Expand, then contract. A change that would break the previous release (rename, drop, new NOT NULL column without a default) ships in two releases: first add the new shape and keep the old one working, then remove the old shape in a later release. So a rolling deploy, where the old app version still runs against the new schema for a few minutes, keeps working. The changelog says when a release must not be skipped.
-- **Schema check at startup.** `RsAuth::build()` compares the applied `auth` migrations with the embedded ones (`rsauth::schema_status`). Pending migrations: build fails with "Auth schema is out of date: run migrations". Applied migrations the library does not know (the database is newer than the code, for example after a rollback): build fails with "Auth schema is newer than this version of rsauth" unless the application opts in with `allow_newer_schema(true)`, which is safe only across expand-only releases. An applied migration whose checksum differs from the embedded file always fails the build. `rsauth::migrate` itself leaves unknown applied migrations alone (sqlx `ignore_missing`), so an older version's migrate step still runs on every start and the decision stays with `build()`.
+- Before 1.0 the history may be squashed into one baseline (it was, into `20261126170000_baseline`); a database that applied the old history then fails to migrate and must recreate the `auth` schema. After 1.0, a released migration file never changes (sqlx checksums it).
+- Readers are lenient with stored values: an unknown sign-in method is skipped, an unknown assurance level reads as `aal1`, an unknown role as `user` (the least privilege), and stored usernames and display names are not re-validated. Updates write only the fields they change, so a value read leniently is never overwritten with that reading.
+- **Schema check at startup.** `RsAuth::build()` compares the applied `auth` migrations with the embedded ones (`rsauth::schema_status`). Pending migrations fail it with "Auth schema is out of date: run migrations"; applied migrations the library does not know (the database is newer than the code) with "Auth schema is newer than this version of rsauth"; an applied migration whose checksum differs from the embedded file with "Auth schema does not match this version of rsauth". `rsauth::migrate` itself fails on unknown applied migrations too.
 
 ### Rust API
 
 - Public enums that may grow (`AuthError`, `Role`, `AuthMethod`, `Assurance`) are `#[non_exhaustive]`; applications keep a wildcard arm.
 - Configuration and inputs use builders or constructors, never public struct literals, so new options are additive.
-- Removals go through `#[deprecated]` for at least one minor release.
 - Dependency ranges (`axum`, `sqlx`, `utoipa`) match the RustInit template; bumping a major of one of them is called out in the changelog.
+- A compatibility test keeps the documented integration example compiling against the facade.
 
 ### HTTP API and Contracts
 
-- Within a major version, routes and fields are only added. New response fields are additive; new request fields are optional.
 - Error codes are stable strings; new codes may appear, so clients handle unknown codes generically.
+- Before 1.0, routes and fields may change or go in any release; the changelog lists them.
 
 ### Consumer Checklist (Applications)
 
 1. Keep all rsauth usage in one adapter module of the application, which maps `AuthError` into the application's error type and `AuthUser` into the application's own actor type. An upgrade then touches one module.
 2. Run `rsauth::migrate` before the application's migrations in the same migrate step and in CI.
-3. Upgrade by bumping the tag, reading the changelog's upgrade notes, running the migrate step, and running the full test suite (CI does this on the upgrade branch).
-
-### Upgrade Testing
-
-- The library's CI has an upgrade job (`make test-upgrade`, `scripts/check-upgrade.sh`): it checks out the previous release tag (`git describe --tags --abbrev=0`, leaving out tags on the commit itself) into a worktree, applies that release's migrations to a fresh database and inserts sample data through that release's code, upgrades to the current code, runs `migrate` again, and checks the sample data. It then runs the Postgres test suite with the current code as a regression run on the same server: each `#[sqlx::test]` migrates its own throwaway database from scratch, so the upgraded schema and rows are covered by the harness's `check` alone, and anything an upgrade must preserve belongs there.
-- The sample data comes from the upgrade harness, `crates/rsauth/examples/upgrade.rs`. Its `seed` (run from the previous tag) writes accounts in every state (active, disabled, locked; since manifest format 8 all with OPAQUE passwords), sessions, the lockout of an unknown username, Microsoft identities, a vault, an account with an authenticator app and one with a security key (each with recovery codes), and rows of an application table that references `auth.users (id)`, and records them in a manifest. Its `check` (run from the current code) requires that the schema is current, the sessions still verify, every account signs in or is refused as before, and deleting an account still removes the application's rows. The harness's commands, variables, and manifest are a contract between releases: `check` keeps reading every manifest an older `seed` wrote.
-- Before the first release tag there is nothing to upgrade from: the job seeds and checks with the current code, so the harness the first tag ships is known to work, and passes with a notice.
-- A compatibility test keeps the documented integration example compiling against the facade.
+3. Upgrade by bumping the tag, reading the changelog's upgrade notes, running the migrate step, and running the full test suite.

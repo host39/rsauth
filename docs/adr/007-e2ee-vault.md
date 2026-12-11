@@ -49,13 +49,7 @@ Binary values travel as base64url without padding. Associated data and MAC input
   A client that holds the DEK checks every header it reads (`Keys::check`): each slot must carry exactly the optional fields of its kind (`kdf` on a passphrase slot; `prfSalt`, `credentialId`, and `rpId` on a security key slot; `salt` on a password slot; none on a recovery key slot), as the server stores them, and the seal must match. So a server that changes, adds, drops, swaps, relabels, or downgrades slots, or serves another key, is noticed. The seal alone cannot show that a header is old: see Rollback below.
 - **Proof of possession:** `proof = HKDF(DEK, salt kid, info "rsauth/vault/proof/v1")` (32 bytes) and `verifier = SHA-256(proof)`. The client sends the verifier when it creates the vault and the proof with every later change; the server hashes the proof and compares in constant time. The proof shows the caller holds the DEK without revealing it.
 
-Applications may register **other schemes** with the client library (`scheme` is free text, at most 64 characters of `a-z 0-9 . _ / -`), so wraps they made earlier in their own format move into the vault unchanged and still open. The server checks only the shape of a wrap (a 24-byte nonce, 16 to 256 bytes of ciphertext), whatever its scheme.
-
-A handler is the `Legacy` trait (`scheme` and `open`), passed to `unlock`. It is a way in for a hostile server, because the seal is checked with whatever key the handler returns. The trait documents these requirements:
-
-- Register only formats that are authenticated encryption and bind the key id, so the server cannot build a slot that yields a key of its own.
-- Bound the KDF parameters the format reads, so a slot cannot make the client hang.
-- Replace legacy slots with `rsauth/v1` ones as soon as a device can.
+The client library opens only `rsauth/v1` slots; a slot of any other scheme fails with `UnknownScheme`. `scheme` stays in the slot (free text, at most 64 characters of `a-z 0-9 . _ / -`) so a later format can be told apart, and the server checks only the shape of a wrap (a 24-byte nonce, 16 to 256 bytes of ciphertext), whatever its scheme. Handlers for an application's own earlier wrap formats (the `Legacy` trait) were removed with the other backward compatibility before 1.0 ([#31](https://github.com/host39/rsauth/issues/31)).
 
 Clients fail closed on a slot kind they do not know (`SlotKind` is `#[non_exhaustive]`): a header that holds one fails to parse, so they do not guess and they refuse it. The server does the same in the other direction: when the core holds a slot kind the contract cannot name yet, the route answers an internal error (`rsauth.vault.kind-unknown`) rather than label it as another kind, which would break every client's seal check.
 

@@ -49,7 +49,7 @@ Options policy (fixed in the library so every client sends the same):
 
 ### Relying Party Id per Slot
 
-- A slot stores `rpId`, the RP id its credential is bound to, in `auth.vault_slots.rp_id` (migration `20261213120000_add_vault_rp_ids`). Every security key slot has one: `Keys::security_key` and `securityKeySlot` require it, the server refuses a security key slot without it (`VALIDATION_ERROR` on `slots[i].rpId`), and the client refuses a header holding one without it (`Seal`). The client and the server check it with the rules of `AUTH_WEBAUTHN_RP_ID` (a lowercase domain with at least one dot, or `localhost`; no IP address, scheme, or port), and only security key slots may have one.
+- A slot stores `rpId`, the RP id its credential is bound to. Every security key slot has one: `Keys::security_key` and `securityKeySlot` require it, the server refuses a security key slot without it (`VALIDATION_ERROR` on `slots[i].rpId`; `auth.vault_slots.rp_id` and a `CHECK`), and the client refuses a header holding one without it (`Seal`). The client and the server check it with the rules of `AUTH_WEBAUTHN_RP_ID` (a lowercase domain with at least one dot, or `localhost`; no IP address, scheme, or port), and only security key slots may have one.
 - A client offers a slot of the scheme `rsauth/v1` only where `rpId` equals its RP id (`Slot::serves`). A slot whose credential id or salt does not parse is skipped, not fatal to the others. The same hardware key registered at two RP ids is two credentials and so two slots; a settings page can group them by label.
 - **Sealed.** The slot's frame in the seal gains `frame("rsauth/vault/slot/rp_id/v1", [rp_id])` as a ninth part, so a server that adds, drops, or changes an RP id breaks the seal. The part is framed under its own label so that no other optional part (the salt of a password slot, ADR-016) encodes alike: a server that moves the RP id into `salt` changes the frame, and the client refuses a security key slot without `rpId` or with `salt` before it checks the seal. It is not part of the wrap's associated data: it is no input of the key. Clients built before this change compute the old frame and report `Seal` for a header holding a slot with `rpId` (fail closed), so applications update their clients before letting people add such slots.
 - RP id rules per platform: a web page uses its site's domain; Windows and Linux apps (native WebAuthn API, direct CTAP2) may use any RP id; Android apps any domain that publishes `assetlinks.json` for the app; Apple apps only the domains in their Associated Domains, so an application for self-hosted servers picks a fixed RP id it owns for its Apple apps.
@@ -101,7 +101,6 @@ As reported in late 2026 (issue #10); not tested on hardware by this change, to 
 ### Neutral
 
 - `transports` are not stored yet: `allowCredentials` carries no transport hints, so a browser may show more choices than needed.
-- The upgrade harness seeds a security key slot bound to an RP id (manifest format 7), so later releases must keep reading and unsealing `rpId`.
 - Native authenticator integrations (a `PrfAuthenticator` trait per platform) are left to a later change; the options and readers here are the JSON those APIs take too.
 
 ## Alternatives Considered

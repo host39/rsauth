@@ -3,9 +3,9 @@
 -- with the slot's HKDF salt (`salt`, base64url as clients send it). `password_record` is the
 -- SHA-256 of the credential identifier of the OPAQUE record the wrap was made against (random per
 -- registration), set by the server when it stores a new wrap, so the server can tell a client that
--- a password change or reset left the slot stale. Expand only: a release that does not know the
--- kind never writes it, and the columns stay NULL for the other kinds. Columns follow
--- .claude/rules/postgres-column-alignment.md (added columns append at the end of
+-- a password change or reset left the slot stale. The columns stay NULL for the other kinds, as
+-- the baseline's checks keep the security key and passphrase columns NULL on password slots.
+-- Columns follow .claude/rules/postgres-column-alignment.md (added columns append at the end of
 -- auth.vault_slots).
 ALTER TABLE auth.vault_slots DROP CONSTRAINT vault_slots_kind_check;
 

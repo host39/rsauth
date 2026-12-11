@@ -350,7 +350,8 @@ async fn slot_sets_are_checked_on_create() {
     );
 }
 
-/// A security key slot keeps the relying party id it was sent with.
+/// A security key slot keeps the relying party id it was sent with, and one without it is
+/// refused.
 #[tokio::test]
 async fn security_key_slots_store_their_relying_party() {
     let setup = setup().await;
@@ -361,7 +362,7 @@ async fn security_key_slots_store_their_relying_party() {
         seal(1),
         vec![
             security_key(KEY_SLOT, 1).rp_id("vault.example.com"),
-            security_key(other, 2),
+            security_key(other, 2).rp_id("example.org"),
         ],
     );
     let vault = setup
@@ -376,7 +377,25 @@ async fn security_key_slots_store_their_relying_party() {
         .iter()
         .map(|slot| slot.rp_id.as_ref().map(RpId::as_str))
         .collect();
-    assert_eq!(rp_ids, [Some("vault.example.com"), Some("example.com")]);
+    assert_eq!(rp_ids, [Some("vault.example.com"), Some("example.org")]);
+    let fresh = self::setup().await;
+    let error = fresh
+        .vault
+        .create(
+            &fresh.caller,
+            NewVault::new(
+                kid(1),
+                verifier(1),
+                seal(1),
+                vec![
+                    SlotInput::new(other, "security_key", "rsauth/v1", "Key", wrap(2))
+                        .security_key(encode(&[2; 32]), encode(&[2; 64])),
+                ],
+            ),
+        )
+        .await
+        .expect_err("no relying party");
+    assert_eq!(field(&error), "slots[0].rpId");
 }
 
 #[tokio::test]
@@ -385,14 +404,13 @@ async fn new_passphrase_slots_meet_the_argon2_floor() {
         SlotInput::new(PASSPHRASE_SLOT, "passphrase", scheme, "Passphrase", wrap(1))
             .kdf(KdfInput::new("argon2id", m, t, 1, encode(&[1; 16])))
     };
-    // OWASP's weakest settings and stronger pass; a slot another scheme wrapped keeps the
-    // wider bounds, so wraps that older clients made still move into a vault.
+    // OWASP's weakest settings and stronger pass, whatever the scheme.
     for (slot, accepted) in [
         (weak("rsauth/v1", 19 * 1024, 2), true),
         (weak("rsauth/v1", 46 * 1024, 1), true),
         (weak("rsauth/v1", 46 * 1024 - 1, 1), false),
         (weak("rsauth/v1", 19 * 1024, 1), false),
-        (weak("legacy/v1", 19 * 1024, 1), true),
+        (weak("example/v1", 19 * 1024, 1), false),
     ] {
         let setup = setup().await;
         let result = setup
