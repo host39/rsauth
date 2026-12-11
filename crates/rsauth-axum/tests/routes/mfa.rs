@@ -45,10 +45,6 @@ fn tick(app: &App) {
     app.fakes.clock.advance(TimeDelta::seconds(30));
 }
 
-fn login_body() -> Value {
-    json!({ "username": "root", "password": PASSWORD })
-}
-
 /// Enrolls an authenticator for the caller with `token`; returns the secret.
 async fn enroll(app: &App, token: &str) -> Vec<u8> {
     let reply = app
@@ -76,8 +72,8 @@ async fn while_off_there_are_no_routes_and_sign_in_answers_as_before() {
     for app in [&off, &on] {
         app.root().await;
     }
-    let before = off.send(post("/auth/login").json(login_body())).await;
-    let after = on.send(post("/auth/login").json(login_body())).await;
+    let before = off.sign_in("root", PASSWORD).await;
+    let after = on.sign_in("root", PASSWORD).await;
     assert_eq!(before.status, StatusCode::OK);
     // An account without a factor gets the very same answer while MFA is on (but for its
     // random id).
@@ -123,7 +119,7 @@ async fn an_enrolled_account_signs_in_in_two_steps() {
         json!({ "factors": ["totp"], "recoveryCodes": 0, "required": false })
     );
     tick(&app);
-    let reply = app.send(post("/auth/login").json(login_body())).await;
+    let reply = app.sign_in("root", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
     let data = &reply.body["data"];
     assert_eq!(data["status"], "mfa_required");
@@ -165,7 +161,7 @@ async fn a_required_role_enrolls_through_the_challenge() {
     )
     .await;
     app.root().await;
-    let reply = app.send(post("/auth/login").json(login_body())).await;
+    let reply = app.sign_in("root", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
     assert_eq!(reply.body["data"]["status"], "mfa_enrollment_required");
     assert_eq!(reply.body["data"]["factors"], json!([]));
@@ -207,10 +203,7 @@ async fn sensitive_routes_ask_for_a_step_up() {
     let token = app.root().await;
     let secret = enroll(&app, &token).await;
     app.fakes.clock.advance(TimeDelta::minutes(11));
-    let change = json!({ "current": PASSWORD, "new": "a brand new password" });
-    let refused = app
-        .send(post("/auth/password").token(&token).json(change.clone()))
-        .await;
+    let refused = app.change(&token, PASSWORD, "a brand new password").await;
     refused.assert_error(StatusCode::UNAUTHORIZED, "STEP_UP_REQUIRED");
     let stepped = app
         .send(
@@ -220,9 +213,7 @@ async fn sensitive_routes_ask_for_a_step_up() {
         )
         .await;
     assert_eq!(stepped.status, StatusCode::NO_CONTENT, "{}", stepped.body);
-    let changed = app
-        .send(post("/auth/password").token(&token).json(change))
-        .await;
+    let changed = app.change(&token, PASSWORD, "a brand new password").await;
     assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
     tick(&app);
     let codes = app
@@ -247,8 +238,7 @@ async fn sensitive_routes_ask_for_a_step_up() {
         )
         .await;
     assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
-    let login = json!({ "username": "root", "password": "a brand new password" });
-    let reply = app.send(post("/auth/login").json(login)).await;
+    let reply = app.sign_in("root", "a brand new password").await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 }
 
@@ -258,7 +248,7 @@ async fn wrong_codes_lock_the_second_step() {
     let token = app.root().await;
     let secret = enroll(&app, &token).await;
     tick(&app);
-    let reply = app.send(post("/auth/login").json(login_body())).await;
+    let reply = app.sign_in("root", PASSWORD).await;
     let challenge = reply.body["data"]["challenge"]
         .as_str()
         .expect("challenge")

@@ -27,7 +27,7 @@ fn ids(sessions: &[Session]) -> HashSet<SessionId> {
 #[ignore = "requires Postgres: run make test-db"]
 async fn finds_a_session_with_its_user_by_token_hash(pool: PgPool) {
     let (users, sessions) = repositories(&pool);
-    let user = create(&users, "alice", Role::Manager).await;
+    let user = create(&pool, "alice", Role::Manager).await;
     let addresses: [Option<IpAddr>; 4] = [
         Some("203.0.113.7".parse().expect("IPv4")),
         Some("2001:db8::1".parse().expect("IPv6")),
@@ -50,7 +50,7 @@ async fn finds_a_session_with_its_user_by_token_hash(pool: PgPool) {
     assert!(sessions.find(&unknown).await.expect("looked up").is_none());
 
     // The joined user reflects its current state, so a disabled account is visible to `verify`.
-    create(&users, "admin", Role::Administrator).await;
+    create(&pool, "admin", Role::Administrator).await;
     let disable = UserPatch {
         disabled: Some(true),
         ..UserPatch::default()
@@ -70,14 +70,14 @@ async fn finds_a_session_with_its_user_by_token_hash(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn refuses_sessions_of_missing_users_and_duplicate_hashes(pool: PgPool) {
-    let (users, sessions) = repositories(&pool);
+    let sessions = SqlxSessionRepository::new(pool.clone());
     let missing = sessions
         .insert(&session(UserId::generate(), 1))
         .await
         .expect_err("no such user");
     assert!(matches!(missing, AuthError::NotFound { entity: "User" }));
 
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     sessions
         .insert(&session(user.id, 1))
         .await
@@ -95,8 +95,8 @@ async fn refuses_sessions_of_missing_users_and_duplicate_hashes(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn touch_moves_last_use_and_expiry(pool: PgPool) {
-    let (users, sessions) = repositories(&pool);
-    let user = create(&users, "alice", Role::User).await;
+    let sessions = SqlxSessionRepository::new(pool.clone());
+    let user = create(&pool, "alice", Role::User).await;
     let stored = session(user.id, 1);
     sessions.insert(&stored).await.expect("inserted");
     sessions
@@ -120,9 +120,9 @@ async fn touch_moves_last_use_and_expiry(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn lists_and_deletes_only_the_owners_sessions(pool: PgPool) {
-    let (users, sessions) = repositories(&pool);
-    let alice = create(&users, "alice", Role::User).await;
-    let bob = create(&users, "bob", Role::User).await;
+    let sessions = SqlxSessionRepository::new(pool.clone());
+    let alice = create(&pool, "alice", Role::User).await;
+    let bob = create(&pool, "bob", Role::User).await;
     let mine = [
         session(alice.id, 1),
         session(alice.id, 2),
@@ -176,8 +176,8 @@ async fn lists_and_deletes_only_the_owners_sessions(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn purges_sessions_that_expired_at_or_before_the_cutoff(pool: PgPool) {
-    let (users, sessions) = repositories(&pool);
-    let user = create(&users, "alice", Role::User).await;
+    let sessions = SqlxSessionRepository::new(pool.clone());
+    let user = create(&pool, "alice", Role::User).await;
     let mut expired = session(user.id, 1);
     expired.expires_at = at(10);
     let mut boundary = session(user.id, 2);

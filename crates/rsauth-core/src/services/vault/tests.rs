@@ -860,21 +860,18 @@ async fn an_off_vault_has_no_service_and_touches_no_port() {
         .vaults(Arc::new(Sealed))
         .digest(Arc::new(Sealed));
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .setup_token("setup-token-for-tests")
         .build()
         .expect("valid");
     let auth = AuthService::new(ports, config).await.expect("starts");
     assert!(auth.vault().is_none());
     // Sign-in and everything shared still work.
-    let password = auth.password().expect("password sign-in");
-    let signed = password
-        .register(
-            crate::services::fixture::registration("root"),
-            Some("setup-token-for-tests"),
-            &crate::services::fixture::client(),
-        )
-        .await
-        .expect("registers");
+    let password = auth.opaque().expect("password sign-in");
+    let signed =
+        crate::services::fixture::register(password, "root", crate::services::fixture::PASSWORD)
+            .await
+            .expect("registers");
     auth.verify(signed.token.expose()).await.expect("verifies");
 }
 
@@ -884,6 +881,7 @@ async fn an_on_vault_needs_its_ports() {
     let mut ports = fakes.ports();
     ports.vaults = None;
     let config = AuthConfig::builder()
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .setup_token("setup-token-for-tests")
         .vault(true)
         .build()

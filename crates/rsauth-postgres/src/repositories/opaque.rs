@@ -18,10 +18,10 @@ use crate::repositories::shared::{advisory_lock, internal, orphaned};
 use crate::repositories::users::SqlxUserRepository;
 
 /// [`OpaqueRepository`] on Postgres, with runtime-checked queries (builds never need a
-/// database). Self-registration takes the same advisory lock as the classic registration, so
-/// the two protocols decide the first administrator together. Every change of an existing
-/// account's credentials locks its `auth.users` row first, as `set_password` does, so a move to
-/// OPAQUE and an administrator's reset cannot interleave.
+/// database). Self-registration takes the advisory lock of first-run setup and of the
+/// last-administrator guard, so the first administrator is decided once. Every change of an
+/// existing account's credentials locks its `auth.users` row first, so a password change, an
+/// enrollment, and an administrator's reset cannot interleave.
 #[derive(Clone, Debug)]
 pub struct SqlxOpaqueRepository {
     pool: PgPool,
@@ -63,16 +63,6 @@ impl SqlxOpaqueRepository {
                 AuthError::internal(key, error)
             }
         })?;
-        Ok(())
-    }
-
-    /// Deletes the account's classic password credential on `conn`.
-    async fn unset(conn: &mut PgConnection, user: UserId, key: &'static str) -> AuthResult<()> {
-        sqlx::query("DELETE FROM auth.password_credentials WHERE user_id = $1")
-            .bind(user.as_uuid())
-            .execute(conn)
-            .await
-            .map_err(internal(key))?;
         Ok(())
     }
 
@@ -271,7 +261,6 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         SqlxUserRepository::hold(&mut tx, user, KEY).await?;
         Self::upsert(&mut tx, user, &record, KEY).await?;
-        Self::unset(&mut tx, user, KEY).await?;
         sqlx::query("DELETE FROM auth.opaque_enrollments WHERE user_id = $1")
             .bind(user.as_uuid())
             .execute(&mut *tx)
@@ -297,7 +286,6 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         SqlxUserRepository::hold(&mut tx, user, KEY).await?;
         SqlxUserRepository::forget(&mut tx, user, KEY).await?;
-        Self::unset(&mut tx, user, KEY).await?;
         Self::offer(&mut tx, enrollment, KEY).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(())
@@ -346,30 +334,8 @@ impl OpaqueRepository for SqlxOpaqueRepository {
             return Ok(false);
         }
         Self::upsert(&mut tx, user, &record, KEY).await?;
-        Self::unset(&mut tx, user, KEY).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(true)
-    }
-
-    async fn release(
-        &self,
-        user: UserId,
-        ip: IpAddr,
-        at: DateTime<Utc>,
-    ) -> AuthResult<Vec<OpaqueState>> {
-        let rows: Vec<StateRow> = sqlx::query_as(concat!(
-            "DELETE FROM auth.opaque_states WHERE user_id = $1 AND purpose = $2 ",
-            "AND ip = $3::inet AND expires_at > $4 RETURNING ",
-            state_columns!()
-        ))
-        .bind(user.as_uuid())
-        .bind(OpaquePurpose::Login.as_str())
-        .bind(ip.to_string())
-        .bind(at)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal("rsauth.opaque-states.release.failed"))?;
-        rows.into_iter().map(OpaqueState::try_from).collect()
     }
 
     async fn start(&self, state: &OpaqueState) -> AuthResult<()> {

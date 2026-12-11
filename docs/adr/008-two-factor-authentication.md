@@ -63,9 +63,9 @@ pub enum SignIn {
 }
 ```
 
-returned by the new calls `PasswordService::sign_in`, `EmailService::redeem_code`, and `EmailService::redeem_token`. The existing `login`, `verify_code`, and `verify_token` keep their signatures and, while MFA is off, their behavior. While it is on, they still answer a session for an account that needs no second step, and fail with `MFA_REQUIRED` or `MFA_ENROLLMENT_REQUIRED` (both `401`) instead of issuing a challenge, so an application that has not moved to `sign_in` can never hand out a one-factor session for a protected account.
+returned by the new calls `PasswordService::sign_in` (since [ADR-011](./011-opaque-password-authentication.md) `OpaqueService::login_finish`, the only password sign-in), `EmailService::redeem_code`, and `EmailService::redeem_token`. The existing `login`, `verify_code`, and `verify_token` keep their signatures and, while MFA is off, their behavior. While it is on, they still answer a session for an account that needs no second step, and fail with `MFA_REQUIRED` or `MFA_ENROLLMENT_REQUIRED` (both `401`) instead of issuing a challenge, so an application that has not moved to `sign_in` can never hand out a one-factor session for a protected account.
 
-**HTTP shape.** `POST /auth/login` and `POST /auth/email/verify` answer `200` with a session as before, or `202 Accepted` with `{ "data": { "status": "mfa_required" | "mfa_enrollment_required", "challenge", "factors", "expiresAt" } }`. Only accounts with MFA, and only while `AUTH_MFA` is on, ever see `202`, so existing clients see no difference. `202` was chosen over an error with the token in `details`: a challenge token is a credential and belongs in a success body, and error bodies are logged by clients and proxies more readily.
+**HTTP shape.** `POST /auth/login` (since ADR-011 `POST /auth/opaque/login/finish`) and `POST /auth/email/verify` answer `200` with a session as before, or `202 Accepted` with `{ "data": { "status": "mfa_required" | "mfa_enrollment_required", "challenge", "factors", "expiresAt" } }`. Only accounts with MFA, and only while `AUTH_MFA` is on, ever see `202`, so existing clients see no difference. `202` was chosen over an error with the token in `details`: a challenge token is a credential and belongs in a success body, and error bodies are logged by clients and proxies more readily.
 
 ### Lockout
 

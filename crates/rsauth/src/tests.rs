@@ -8,16 +8,22 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use rsauth_core::testing::Fakes;
+use rsauth_core::testing::{FakeOpaque, Fakes};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::{AuthConfig, AuthUser, BuildError, ClientInfo, Registration, RsAuth};
+use crate::fixture::SETUP;
+use crate::{AuthConfig, AuthUser, BuildError, ClientInfo, RsAuth};
 
-const SETUP: &str = "a-long-enough-setup-token";
-const PASSWORD: &str = "correct horse battery";
+/// The defaults with the OPAQUE setup that password sign-in needs.
+fn defaults() -> AuthConfig {
+    AuthConfig::builder()
+        .opaque_setup(Fakes::SETUP)
+        .build()
+        .expect("valid config")
+}
 
 /// Log output captured by a test subscriber.
 #[derive(Clone, Default)]
@@ -83,17 +89,30 @@ async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
     )
 }
 
-fn register(setup_token: &str) -> Request<Body> {
-    let body = json!({
-        "username": "root",
-        "password": PASSWORD,
-        "displayName": "Root",
-        "setupToken": setup_token,
-    });
-    Request::post("/api/auth/register")
+fn post(path: &str, body: &Value) -> Request<Body> {
+    Request::post(path)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .expect("valid request")
+}
+
+/// Registers `root` over OPAQUE (two round trips, the fake protocol's messages) with
+/// `setup_token`; the status and body of the finish.
+async fn register(router: &Router, setup_token: &str) -> (StatusCode, Value) {
+    let encode = |bytes: Vec<u8>| crate::base64url::encode(&bytes);
+    let start = json!({
+        "username": "root",
+        "registrationRequest": encode(FakeOpaque::request()),
+    });
+    let (status, body) = send(router, post("/api/auth/opaque/register/start", &start)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let finish = json!({
+        "registration": body["data"]["registration"],
+        "displayName": "Root",
+        "setupToken": setup_token,
+        "registrationRecord": encode(FakeOpaque::upload(crate::fixture::PASSWORD)),
+    });
+    send(router, post("/api/auth/opaque/register/finish", &finish)).await
 }
 
 #[tokio::test]
@@ -109,7 +128,7 @@ async fn build_needs_storage() {
 #[tokio::test]
 async fn logs_a_generated_setup_token_that_registers_the_first_account() {
     let fakes = Fakes::new();
-    let (auth, logs) = build_logged(&fakes, AuthConfig::default()).await;
+    let (auth, logs) = build_logged(&fakes, defaults()).await;
     assert_eq!(
         logs.matches("rsauth.setup.token-issued").count(),
         1,
@@ -121,9 +140,9 @@ async fn logs_a_generated_setup_token_that_registers_the_first_account() {
     let router: Router = OpenApiRouter::<()>::new()
         .nest("/api", auth.router())
         .into();
-    let (status, _) = send(&router, register("not-the-token")).await;
+    let (status, _) = register(&router, "not-the-token").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, body) = send(&router, register("token-1")).await;
+    let (status, body) = register(&router, "token-1").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["user"]["role"], "administrator");
 }
@@ -132,6 +151,7 @@ async fn logs_a_generated_setup_token_that_registers_the_first_account() {
 async fn does_not_log_a_configured_setup_token() {
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .build()
         .expect("valid config");
     let (_, logs) = build_logged(&Fakes::new(), config).await;
@@ -144,19 +164,13 @@ async fn does_not_log_a_setup_token_once_an_account_exists() {
     let fakes = Fakes::new();
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .build()
         .expect("valid config");
     let (first, _) = build_logged(&fakes, config).await;
-    let registration =
-        Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid registration");
-    first
-        .password()
-        .expect("password sign-in")
-        .register(registration, Some(SETUP), &ClientInfo::default())
-        .await
-        .expect("registered");
+    crate::fixture::register(&first, "root", &ClientInfo::default()).await;
 
-    let (_, logs) = build_logged(&fakes, AuthConfig::default()).await;
+    let (_, logs) = build_logged(&fakes, defaults()).await;
     assert!(!logs.contains("rsauth.setup.token-issued"), "{logs}");
 }
 
@@ -169,6 +183,7 @@ async fn hands_out_a_router_and_guard_for_any_application_state() {
 
     let config = AuthConfig::builder()
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .rate_limit_per_minute(7)
         .build()
         .expect("valid config");
@@ -196,9 +211,15 @@ async fn hands_out_a_router_and_guard_for_any_application_state() {
         .nest("/api", auth.router().merge(widgets))
         .split_for_parts();
     let router = router.with_state(AppState { name: "widgets" });
-    assert!(document.paths.paths.contains_key("/api/auth/login"));
+    assert!(
+        document
+            .paths
+            .paths
+            .contains_key("/api/auth/opaque/login/start")
+    );
+    assert!(!document.paths.paths.contains_key("/api/auth/login"));
 
-    let (status, body) = send(&router, register(SETUP)).await;
+    let (status, body) = register(&router, SETUP).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let token = body["data"]["token"].as_str().expect("token");
     let request = Request::get("/api/widgets")
@@ -226,9 +247,16 @@ async fn hands_out_a_router_and_guard_for_any_application_state() {
 }
 
 #[tokio::test]
-async fn uses_the_default_configuration_without_one() {
+async fn the_default_configuration_needs_an_opaque_setup() {
+    let error = RsAuth::builder()
+        .ports(Fakes::new().ports())
+        .build()
+        .await
+        .expect_err("password sign-in without AUTH_OPAQUE_SETUP");
+    assert!(matches!(error, BuildError::Auth(_)), "{error:?}");
     let auth = RsAuth::builder()
         .ports(Fakes::new().ports())
+        .config(defaults())
         .build()
         .await
         .expect("built");

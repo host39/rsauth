@@ -1,7 +1,7 @@
 //! Value objects that validate on construction: `UserId`, `SessionId`, `Username`, `DisplayName`,
-//! `Password`, `Role`, `Email`, `SessionToken`, `TokenHash`, `ClientInfo`, `AuthMethod`, `Assurance`,
-//! `IpRange`, `Page`, `FactorKind`, and `RpId`, and the opaque values of the end-to-end encryption vault (`Kid`, `Wrap`,
-//! `Seal`, `SlotKind`, ...).
+//! `Password`, `Role`, `Email`, `SessionToken`, `TokenHash`, `ClientInfo`, `AuthMethod`,
+//! `Assurance`, `IpRange`, `Page`, `FactorKind`, and `RpId`, and the opaque values of the
+//! end-to-end encryption vault (`Kid`, `Wrap`, `Seal`, `SlotKind`, ...).
 //!
 //! Secrets (`Password`, `SessionToken`, `TokenHash`) redact themselves in `Debug` and are never
 //! logged.

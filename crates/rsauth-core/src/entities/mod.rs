@@ -1,4 +1,4 @@
-//! Entities: `User` (with its `Lockout` state), `PasswordCredential`, `Session`, the external
+//! Entities: `User` (with its `Lockout` state), `Session`, the OPAQUE records, the external
 //! `Identity` linked to an account, the `Challenge` of email sign-in, and the `Principal` a verified request carries, plus the
 //! repository inputs that create or change them.
 //!
@@ -6,7 +6,6 @@
 //! should not construct them; new fields may appear in any release.
 
 mod challenge;
-mod credential;
 mod identity;
 mod lockout;
 mod mfa;
@@ -21,7 +20,6 @@ pub use crate::entities::challenge::{
     Attempt, CODE_ALPHABET, CODE_CHARS, Challenge, ChallengeKey, Purpose, code, display_code,
     read_code,
 };
-pub use crate::entities::credential::{NewPassword, PasswordCredential};
 pub(crate) use crate::entities::identity::derive_username;
 pub use crate::entities::identity::{Identity, IdentityKey, Provider};
 pub use crate::entities::lockout::{Lockout, Reservation, Subject};

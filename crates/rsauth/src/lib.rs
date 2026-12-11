@@ -6,7 +6,7 @@
 //! into the core services, [`migrate`], and the types applications use, re-exported by name.
 //!
 //! The library is functions first: [`AuthService`] (`auth.service()`), the services of the enabled
-//! sign-in methods ([`PasswordService`] at `auth.password()`, [`MicrosoftService`] at
+//! sign-in methods ([`OpaqueService`] at `auth.opaque()` for passwords, [`MicrosoftService`] at
 //! `auth.microsoft()`, [`OidcService`] at `auth.oidc()`, [`EmailService`] at `auth.email()`),
 //! the sessions of password, OpenID Connect, and email sign-in ([`SessionService`] at
 //! `auth.sessions()`), and [`AdminService`]
@@ -24,7 +24,7 @@
 //! use std::collections::HashMap;
 //! use std::net::IpAddr;
 //!
-//! use rsauth::{AuthConfig, AuthError, ClientInfo, Principal, RsAuth, bearer, client_ip};
+//! use rsauth::{AuthConfig, AuthError, ClientInfo, Principal, RsAuth, SignIn, bearer, client_ip};
 //!
 //! /// Your framework's middleware: the caller of a request, from its `Authorization` header.
 //! async fn caller(auth: &RsAuth, authorization: Option<&str>) -> Result<Principal, AuthError> {
@@ -55,16 +55,26 @@
 //! let ip = client_ip(peer, Vec::<&str>::new(), auth.config().trusted_proxies());
 //! let client = ClientInfo::new(ip, "example-agent/1.0");
 //! auth.limiter().check(client.ip())?; // per-IP request limit of the public operations
-//! let password = auth.password().ok_or("password sign-in is off")?; // `AUTH_METHODS`
-//! let signed = password
-//!     .login("alice", "correct horse battery".to_owned(), &client)
-//!     .await?;
+//! // Passwords use OPAQUE: the client sends its credential request, then its finalization, and
+//! // the server never sees the password (`rsauth::opaque::Login` is a Rust client).
+//! # let (request, finalization) = (vec![0_u8], vec![0_u8]);
+//! let opaque = auth.opaque().ok_or("password sign-in is off")?; // `AUTH_METHODS`
+//! let step = opaque.login_start("alice", &request, &client).await?;
+//! // ... the client finishes its half with `step.response` ...
+//! let signed = match opaque
+//!     .login_finish(step.token.expose(), &finalization, &client)
+//!     .await?
+//! {
+//!     SignIn::Session(signed) => signed,
+//!     _ => return Err("a second step follows (`AUTH_MFA`)".into()),
+//! };
 //! let header = format!("Bearer {}", signed.token.expose()); // what the client sends back
 //!
 //! // Every later request: verify the token (`principal.require(Role::Manager)` checks a role),
 //! // and answer a failure with `answer(&error)`.
 //! let principal = caller(&auth, Some(&header)).await?;
-//! password.logout(&principal).await?;
+//! let sessions = auth.sessions().ok_or("no session sign-in")?;
+//! sessions.logout(&principal).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -73,6 +83,8 @@
 //!
 //! - `postgres` (default): Postgres storage and the schema check at startup; turns on `migrate`
 //!   and `crypto`.
+//! - `opaque` (default): OPAQUE, the only password protocol (ADR-011): the server on opaque-ke
+//!   and a Rust client of the same suite (`opaque`). Without it `password` cannot be enabled.
 //! - `axum` (opt-in): HTTP routes, guard layer, and extractors for axum applications; turns on
 //!   `contracts`.
 //! - `migrate`: only `migrate` and `schema_status`, for a crate that runs the migrate step
@@ -85,15 +97,13 @@
 //! - `oidc` (opt-in): OpenID Connect sign-in's ID token verifier (`oidc`), with the HTTPS client
 //!   for the provider's discovery document and signing keys. Whether it runs is decided at
 //!   startup (`AUTH_METHODS`).
-//! - `crypto`: the Argon2id hasher and random tokens in `ports`, for custom storage.
+//! - `crypto`: random tokens, the keyed hasher, the digest, and the two-factor cipher in `ports`,
+//!   for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
 //! - `ts`: `ts_rs::TS` derives on the contracts; turns on `contracts`.
 //! - `webauthn` (opt-in): the WebAuthn verifier of security keys and passkeys (`webauthn`), on
 //!   ring without OpenSSL and without IO. Whether security keys are a second factor is decided
 //!   at startup (`AUTH_MFA_WEBAUTHN`).
-//! - `opaque` (opt-in): OPAQUE password authentication (ADR-011): the server on opaque-ke and a
-//!   Rust client of the same suite (`opaque`). Whether OPAQUE runs is decided at startup
-//!   (`AUTH_PASSWORD_PROTOCOL`).
 //! - `vault` (opt-in): the client side of the end-to-end encryption vault (`vault`): data key,
 //!   slots, seal, proof, recovery keys, and record encryption, for Rust and WebAssembly clients
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
@@ -113,10 +123,10 @@ pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
     AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
     EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
-    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
-    OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
-    Purpose, RateLimiter, Registration, Role, Session, SessionId, SessionService, SessionToken,
-    SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig, OidcProvider, OidcService, Page, Password, Principal, Purpose, RateLimiter, Role,
+    Session, SessionId, SessionService, SessionToken, SetupStatus, SignedIn, User, UserChanges,
+    UserId, Username, bearer, client_ip,
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
@@ -133,13 +143,10 @@ pub use rsauth_core::{
 pub mod base64url {
     pub use rsauth_core::values::base64::{decode, encode};
 }
-/// OPAQUE password authentication (ADR-011): [`OpaqueService`] at `auth.opaque()` while
-/// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`, the protocol setting, what the round trips
-/// return, and the enrollments administrators hand out ([`AdminService::invite`],
-/// [`AdminService::enroll`]).
-pub use rsauth_core::{
-    Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueStep, PasswordProtocol,
-};
+/// Password sign-in over OPAQUE (ADR-011): [`OpaqueService`] at `auth.opaque()` while `password`
+/// is enabled, what the round trips return, and the enrollments administrators hand out
+/// ([`AdminService::invite`], [`AdminService::enroll`]).
+pub use rsauth_core::{Enrollment, Invitee, OpaqueChange, OpaqueService, OpaqueStep};
 /// Two-factor authentication (ADR-008): [`MfaService`] at `auth.mfa()` while `AUTH_MFA` is on,
 /// its configuration, the sign-in outcome with a second step, and what it returns.
 pub use rsauth_core::{
@@ -169,16 +176,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "contracts")]
 pub mod contracts {
     pub use rsauth_contracts::{
-        ChangePasswordRequest, CreateUserRequest, DetailsResponse, EmailConfirmRequest,
-        EmailSetupRequest, EmailStartRequest, EmailStartResponse, EmailVerifyRequest,
-        EnrollmentResponse, ErrorResponse, InviteUserRequest, ListResponse, ListUsersQuery,
-        LoginRequest, MicrosoftSetupRequest, OidcProviderResponse, OidcSessionRequest,
-        OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse, SignInMethod,
-        SignInResponse, UpdateProfileRequest, UpdateUserRequest, UserResponse, UserRole,
-    };
-    pub use rsauth_contracts::{
         ChangeVaultRequest, CreateVaultRequest, DisableVaultRequest, RotateVaultRequest, VaultKdf,
         VaultNextResponse, VaultResponse, VaultSlotKind, VaultSlotRequest, VaultSlotResponse,
+    };
+    pub use rsauth_contracts::{
+        DetailsResponse, EmailConfirmRequest, EmailSetupRequest, EmailStartRequest,
+        EmailStartResponse, EmailVerifyRequest, EnrollmentResponse, ErrorResponse,
+        InviteUserRequest, ListResponse, ListUsersQuery, MicrosoftSetupRequest,
+        OidcProviderResponse, OidcSessionRequest, OidcSetupRequest, SessionResponse,
+        SetupStatusResponse, SignInMethod, SignInResponse, UpdateProfileRequest, UpdateUserRequest,
+        UserResponse, UserRole,
     };
     pub use rsauth_contracts::{
         MfaChallengeResponse, MfaCodeRequest, MfaFactor, MfaStatus, MfaSummaryResponse,
@@ -190,7 +197,6 @@ pub mod contracts {
         OpaqueLoginFinishRequest, OpaqueLoginStartRequest, OpaqueLoginStartResponse,
         OpaquePasswordFinishRequest, OpaquePasswordStartRequest, OpaquePasswordStartResponse,
         OpaqueRegisterFinishRequest, OpaqueRegisterStartRequest, OpaqueRegisterStartResponse,
-        OpaqueUpgradeFinishRequest, OpaqueUpgradeStartRequest, PasswordProtocol,
     };
     pub use rsauth_contracts::{
         PUBLIC_KEY, PasskeyRenameRequest, PasskeyResponse, WebAuthnAssertionResponse,
@@ -217,10 +223,9 @@ pub mod ports {
     };
     pub use rsauth_core::{
         Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
-        IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
-        PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, ReplayRepository,
-        Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
-        UserRepository,
+        IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewUser, Ports, Provider,
+        RegisterPolicy, ReplayRepository, Reservation, SessionRepository, Subject, SystemClock,
+        TokenHash, TokenIssuer, UserPatch, UserRepository,
     };
     pub use rsauth_core::{
         CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,
@@ -234,17 +239,17 @@ pub mod ports {
         OpaqueState,
     };
     #[cfg(feature = "crypto")]
-    pub use rsauth_crypto::{Argon2Hasher, HmacHasher, MfaCipher, RandomTokens, ShaDigest};
+    pub use rsauth_crypto::{HmacHasher, MfaCipher, RandomTokens, ShaDigest};
 }
 
 /// In-memory fakes of every port, for tests without Postgres:
-/// `RsAuth::builder().ports(Fakes::new().ports())`. Never use them in production: the
-/// hasher keeps passwords almost in the clear and the tokens are predictable.
+/// `RsAuth::builder().ports(Fakes::new().ports())`. Never use them in production: the OPAQUE
+/// fake keeps passwords in the clear and the tokens are predictable.
 #[cfg(feature = "testing")]
 pub mod testing {
     pub use rsauth_core::testing::{
-        FAKE_ISSUER, FAKE_PRESENT, FAKE_TENANT, FakeClock, FakeHasher, FakeKeys, FakeMailer,
-        FakeOpaque, FakeTokens, FakeVerifier, Fakes, MemoryStore,
+        FAKE_ISSUER, FAKE_PRESENT, FAKE_TENANT, FakeClock, FakeKeys, FakeMailer, FakeOpaque,
+        FakeTokens, FakeVerifier, Fakes, MemoryStore,
     };
 }
 
@@ -271,7 +276,7 @@ pub mod webauthn {
     pub use rsauth_webauthn::WebAuthnVerifier;
 }
 
-/// OPAQUE (ADR-011): the server the builder sets while `AUTH_PASSWORD_PROTOCOL` includes OPAQUE,
+/// OPAQUE (ADR-011): the server the builder sets while password sign-in is on,
 /// [`generate_setup`](opaque::generate_setup) for `AUTH_OPAQUE_SETUP`, and a Rust client of the
 /// same suite ([`Registration`](opaque::Registration), [`Login`](opaque::Login)) for native
 /// clients, tools, and tests. Browsers use `@serenity-kit/opaque` with its defaults: see
@@ -297,6 +302,8 @@ pub mod vault {
     pub use rsauth_vault::OsRandom;
 }
 
+#[cfg(test)]
+mod fixture;
 #[cfg(all(test, feature = "opaque"))]
 mod opaque_flow;
 #[cfg(test)]

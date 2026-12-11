@@ -1,9 +1,6 @@
 //! `OpaqueServer`: the server side of OPAQUE (RFC 9807), and `OpaqueRepository`: the storage of
-//! OPAQUE records and of the server's states between round trips. Only `OpaqueService` (and
-//! the classic password operations that hand an account over to OPAQUE) use them, and only
-//! while `AUTH_PASSWORD_PROTOCOL` includes OPAQUE (ADR-011).
-
-use std::net::IpAddr;
+//! OPAQUE records and of the server's states between round trips. Only `OpaqueService` and the
+//! administrator's enrollments use them, and only while password sign-in is enabled (ADR-011).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -64,18 +61,20 @@ pub trait OpaqueServer: Send + Sync {
 /// trips (`auth.opaque_states`), and the enrollments administrators hand out
 /// (`auth.opaque_enrollments`).
 ///
-/// Every write that changes an account's credentials (here, and `UserRepository::set_password`)
-/// runs in one transaction that first locks the account's row, so concurrent changes queue and
-/// an account never ends up with both a classic password and an OPAQUE record.
+/// Every write that changes an account's credentials runs in one transaction that first locks
+/// the account's row, so concurrent changes queue.
 #[async_trait]
 pub trait OpaqueRepository: Send + Sync {
     /// The account and its OPAQUE record (if any), matched case-insensitively.
     async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>>;
 
-    /// Self-registration with an OPAQUE record and no classic password, under the same rules
-    /// as `UserRepository::register`: one transaction that takes the registration lock, counts
-    /// the active administrators, calls [`RegisterPolicy::decide`], and inserts the user and
-    /// the record.
+    /// Self-registration with an OPAQUE record, in one transaction: take a fixed advisory lock
+    /// (the one `UserRepository::update` takes), count the active administrators
+    /// ([`User::is_active_administrator`]), call [`RegisterPolicy::decide`] with that count, and
+    /// insert the user with the decided role (`user.role` is ignored) plus the record. Because
+    /// the decision is made inside the lock, two concurrent first registrations produce exactly
+    /// one administrator; the other fails with `SetupRequired` or `RegistrationClosed`, or
+    /// becomes a plain user. `UsernameTaken` when the username is in use.
     async fn sign_up(
         &self,
         user: NewUser,
@@ -83,18 +82,16 @@ pub trait OpaqueRepository: Send + Sync {
         policy: RegisterPolicy,
     ) -> AuthResult<User>;
 
-    /// Stores the account's record (or replaces it, keeping `created_at`) and deletes its
-    /// classic password credential and any pending enrollment, in one transaction, so the
-    /// account cannot sign in with the classic protocol again. `NotFound` when the account is
-    /// missing.
+    /// Stores the account's record (or replaces it, keeping `created_at`) and deletes any
+    /// pending enrollment, in one transaction. `NotFound` when the account is missing.
     async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()>;
 
     /// Creates an account an administrator invites: no credential, only `enrollment` (for
     /// `user.id`), in one transaction. `UsernameTaken` when the username is in use.
     async fn invite(&self, user: NewUser, enrollment: &OpaqueEnrollment) -> AuthResult<User>;
 
-    /// An administrator's reset to an enrollment: deletes the account's record and classic
-    /// password and stores `enrollment` in place of any earlier one, in one transaction.
+    /// An administrator's reset to an enrollment: deletes the account's record and stores
+    /// `enrollment` in place of any earlier one, in one transaction.
     /// `NotFound` when the account is missing.
     async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()>;
 
@@ -109,16 +106,6 @@ pub trait OpaqueRepository: Send + Sync {
     /// the record in place of any credential, in one transaction; `false` (nothing changed)
     /// when no such enrollment is left: used, expired, or replaced by a newer one.
     async fn enroll(&self, user: UserId, hash: &TokenHash, record: NewRecord) -> AuthResult<bool>;
-
-    /// Deletes and returns the account's open sign-in states that counted a failure against
-    /// the client IP key `ip` (unexpired at `at`): a classic sign-in that succeeded releases
-    /// the OPAQUE attempts it follows.
-    async fn release(
-        &self,
-        user: UserId,
-        ip: IpAddr,
-        at: DateTime<Utc>,
-    ) -> AuthResult<Vec<OpaqueState>>;
 
     /// Stores a state under its token hash.
     async fn start(&self, state: &OpaqueState) -> AuthResult<()>;

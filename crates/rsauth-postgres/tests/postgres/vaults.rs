@@ -94,9 +94,8 @@ fn vault(user: UserId, byte: u8) -> Vault {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn vaults_round_trip(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let vaults = SqlxVaultRepository::new(pool.clone());
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     assert_eq!(vaults.find(user.id).await.expect("read"), None);
     assert_eq!(vaults.status(user.id).await.expect("read"), None);
     let stored = vault(user.id, 1);
@@ -131,9 +130,8 @@ async fn vaults_round_trip(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn saves_are_guarded_by_the_epoch(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let vaults = SqlxVaultRepository::new(pool.clone());
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     let first = vault(user.id, 1);
     vaults.insert(&first).await.expect("inserted");
     let mut next = vault(user.id, 2).stamped(2, at(0), at(10));
@@ -164,9 +162,8 @@ async fn saves_are_guarded_by_the_epoch(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn one_of_two_concurrent_saves_wins(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
-    let vaults = Arc::new(SqlxVaultRepository::new(pool));
-    let user = create(&users, "alice", Role::User).await;
+    let vaults = Arc::new(SqlxVaultRepository::new(pool.clone()));
+    let user = create(&pool, "alice", Role::User).await;
     vaults.insert(&vault(user.id, 1)).await.expect("inserted");
     let mut tasks = JoinSet::new();
     for byte in 2..10u8 {
@@ -189,10 +186,9 @@ async fn one_of_two_concurrent_saves_wins(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn slot_ids_are_unique_per_vault_only(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
-    let vaults = SqlxVaultRepository::new(pool);
-    let alice = create(&users, "alice", Role::User).await;
-    let bob = create(&users, "bob", Role::User).await;
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let alice = create(&pool, "alice", Role::User).await;
+    let bob = create(&pool, "bob", Role::User).await;
     assert!(vaults.insert(&vault(alice.id, 1)).await.expect("alice"));
     assert!(
         vaults
@@ -206,8 +202,8 @@ async fn slot_ids_are_unique_per_vault_only(pool: PgPool) {
 #[ignore = "requires Postgres: run make test-db"]
 async fn deleting_the_account_deletes_its_vault(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
-    let vaults = SqlxVaultRepository::new(pool);
-    let user = create(&users, "alice", Role::User).await;
+    let vaults = SqlxVaultRepository::new(pool.clone());
+    let user = create(&pool, "alice", Role::User).await;
     vaults.insert(&vault(user.id, 1)).await.expect("inserted");
     assert!(users.delete(user.id).await.expect("deleted"));
     assert_eq!(vaults.find(user.id).await.expect("read"), None);
@@ -218,9 +214,8 @@ async fn deleting_the_account_deletes_its_vault(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn a_recreated_vault_is_not_changed_by_a_late_save(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let vaults = SqlxVaultRepository::new(pool.clone());
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     let old = vault(user.id, 1);
     vaults.insert(&old).await.expect("inserted");
     // A change reads the old vault, then the vault is disabled and created again.
@@ -250,7 +245,7 @@ async fn a_recreated_vault_is_not_changed_by_a_late_save(pool: PgPool) {
 async fn deleted_vaults_leave_their_epoch(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
     let vaults = SqlxVaultRepository::new(pool.clone());
-    let user = create(&users, "alice", Role::User).await;
+    let user = create(&pool, "alice", Role::User).await;
     assert_eq!(vaults.retired(user.id).await.expect("none"), 0);
     let first = vault(user.id, 1).stamped(7, at(0), at(1));
     vaults.insert(&first).await.expect("inserted");

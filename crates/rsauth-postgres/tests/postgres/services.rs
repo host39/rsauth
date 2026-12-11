@@ -1,33 +1,75 @@
-//! Core's services on the Postgres repositories (with the in-memory hasher, tokens, and clock
-//! from core's `testing` feature): the adapters must uphold the rules the services rely on.
+//! Core's services on the Postgres repositories (with the in-memory OPAQUE server, tokens, and
+//! clock from core's `testing` feature): the adapters must uphold the rules the services rely on.
 
 use std::sync::Arc;
 
 use chrono::TimeDelta;
-use rsauth_core::testing::Fakes;
+use rsauth_core::testing::{FakeOpaque, Fakes};
 use rsauth_core::{
-    AdminService, AuthConfig, AuthError, AuthService, ClientInfo, NewAccount, Ports, Registration,
-    Role, UserChanges,
+    AdminService, AuthConfig, AuthError, AuthResult, AuthService, ClientInfo, Invitee,
+    OpaqueServer, OpaqueService, Ports, Role, SignIn, SignedIn, UserChanges,
 };
-use rsauth_postgres::{SqlxSessionRepository, SqlxUserRepository};
+use rsauth_postgres::{SqlxOpaqueRepository, SqlxSessionRepository, SqlxUserRepository};
 use sqlx::PgPool;
 
 const SETUP_TOKEN: &str = "a-long-enough-setup-token";
 const PASSWORD: &str = "correct horse battery staple";
 
+/// The fake OPAQUE server under the one suite the schema accepts.
+struct Suited(Arc<FakeOpaque>);
+
+impl OpaqueServer for Suited {
+    fn suite(&self) -> &'static str {
+        "opaque-v1"
+    }
+
+    fn public_key(&self, setup: &[u8]) -> AuthResult<Vec<u8>> {
+        self.0.public_key(setup)
+    }
+
+    fn register(
+        &self,
+        setup: &[u8],
+        request: &[u8],
+        identifier: &[u8],
+    ) -> AuthResult<Option<Vec<u8>>> {
+        self.0.register(setup, request, identifier)
+    }
+
+    fn record(&self, upload: &[u8]) -> Option<Vec<u8>> {
+        self.0.record(upload)
+    }
+
+    fn start(
+        &self,
+        setup: &[u8],
+        record: Option<&[u8]>,
+        request: &[u8],
+        identifier: &[u8],
+    ) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
+        self.0.start(setup, record, request, identifier)
+    }
+
+    fn finish(&self, state: &[u8], finalization: &[u8]) -> bool {
+        self.0.finish(state, finalization)
+    }
+}
+
 fn ports(pool: &PgPool, fakes: &Fakes) -> Ports {
     Ports::new(
         Arc::new(SqlxUserRepository::new(pool.clone())),
         Arc::new(SqlxSessionRepository::new(pool.clone())),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )
+    .opaque_records(Arc::new(SqlxOpaqueRepository::new(pool.clone())))
+    .opaque(Arc::new(Suited(fakes.opaque.clone())))
 }
 
 async fn services(pool: &PgPool, fakes: &Fakes) -> (AuthService, AdminService) {
     let config = AuthConfig::builder()
         .setup_token(SETUP_TOKEN)
+        .opaque_setup(Fakes::SETUP)
         .lockout_threshold(3)
         .build()
         .expect("valid config");
@@ -46,6 +88,69 @@ fn client() -> ClientInfo {
     )
 }
 
+fn opaque(auth: &AuthService) -> &OpaqueService {
+    auth.opaque().expect("password sign-in")
+}
+
+/// Registers `username` with the setup token, in two round trips.
+async fn register(auth: &AuthService, username: &str) -> SignedIn {
+    let opaque = opaque(auth);
+    let step = opaque
+        .register_start(username, &FakeOpaque::request())
+        .await
+        .expect("started");
+    opaque
+        .register_finish(
+            step.token.expose(),
+            username,
+            Some(SETUP_TOKEN),
+            &FakeOpaque::upload(PASSWORD),
+            &client(),
+        )
+        .await
+        .expect("registered")
+}
+
+/// Signs in with `password`, in two round trips.
+async fn login(auth: &AuthService, username: &str, password: &str) -> AuthResult<SignedIn> {
+    let opaque = opaque(auth);
+    let step = opaque
+        .login_start(username, &FakeOpaque::request(), &client())
+        .await?;
+    let signed = opaque
+        .login_finish(
+            step.token.expose(),
+            &FakeOpaque::finalization(password),
+            &client(),
+        )
+        .await?;
+    match signed {
+        SignIn::Session(signed) => Ok(*signed),
+        _ => Err(AuthError::MfaRequired),
+    }
+}
+
+/// An account `actor` invites, which then enrolls [`PASSWORD`].
+async fn create(
+    auth: &AuthService,
+    admin: &AdminService,
+    actor: &rsauth_core::Principal,
+    username: &str,
+) -> rsauth_core::User {
+    let invitee = Invitee::new(username, username, Role::User).expect("valid invitee");
+    let enrollment = admin.invite(actor, invitee).await.expect("invited");
+    let opaque = opaque(auth);
+    let step = opaque
+        .enroll_start(enrollment.token.expose(), &FakeOpaque::request())
+        .await
+        .expect("started");
+    opaque
+        .enroll_finish(step.token.expose(), &FakeOpaque::upload(PASSWORD))
+        .await
+        .expect("enrolled");
+    enrollment.user
+}
+
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
@@ -53,44 +158,24 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
     let (auth, _) = services(&pool, &fakes).await;
     assert!(auth.setup_status().await.expect("status").needs_setup);
 
-    let registration = Registration::new("Alice", "Alice", PASSWORD.to_owned()).expect("valid");
-    let first = auth
-        .password()
-        .expect("password sign-in")
-        .register(registration, Some(SETUP_TOKEN), &client())
-        .await
-        .expect("registered");
+    let first = register(&auth, "Alice").await;
     assert_eq!(first.user.role, Role::Administrator);
     assert!(!auth.setup_status().await.expect("status").needs_setup);
 
-    let second = auth
-        .password()
-        .expect("password sign-in")
-        .login("alice", PASSWORD.to_owned(), &client())
-        .await
-        .expect("signed in");
+    let second = login(&auth, "alice", PASSWORD).await.expect("signed in");
     let principal = auth.verify(second.token.expose()).await.expect("verified");
     assert_eq!(
         (principal.user_id, principal.role),
         (first.user.id, Role::Administrator)
     );
-    assert_eq!(
-        auth.password()
-            .expect("password sign-in")
-            .sessions(&principal)
-            .await
-            .expect("listed")
-            .len(),
-        2
-    );
+    let sessions = auth.session_service().expect("session sign-in");
+    assert_eq!(sessions.list(&principal).await.expect("listed").len(), 2);
 
     // Used again after the touch interval: the session slides forward in the database.
     fakes.clock.advance(TimeDelta::hours(2));
     auth.verify(second.token.expose()).await.expect("verified");
-    let slid = auth
-        .password()
-        .expect("password sign-in")
-        .sessions(&principal)
+    let slid = sessions
+        .list(&principal)
         .await
         .expect("listed")
         .into_iter()
@@ -103,11 +188,7 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
     assert!(slid.expires_at > second.session.expires_at);
 
     assert_eq!(
-        auth.password()
-            .expect("password sign-in")
-            .revoke_others(&principal)
-            .await
-            .expect("revoked"),
+        sessions.revoke_others(&principal).await.expect("revoked"),
         1
     );
     let revoked = auth
@@ -115,11 +196,7 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
         .await
         .expect_err("revoked");
     assert!(matches!(revoked, AuthError::Unauthorized));
-    auth.password()
-        .expect("password sign-in")
-        .logout(&principal)
-        .await
-        .expect("signed out");
+    sessions.logout(&principal).await.expect("signed out");
     let signed_out = auth
         .verify(second.token.expose())
         .await
@@ -132,54 +209,35 @@ async fn sets_up_signs_in_verifies_and_slides_sessions(pool: PgPool) {
 async fn locks_accounts_in_the_database_until_unlocked(pool: PgPool) {
     let fakes = Fakes::new();
     let (auth, admin) = services(&pool, &fakes).await;
-    let registration = Registration::new("admin", "Admin", PASSWORD.to_owned()).expect("valid");
-    let signed_in = auth
-        .password()
-        .expect("password sign-in")
-        .register(registration, Some(SETUP_TOKEN), &client())
-        .await
-        .expect("registered");
+    let signed_in = register(&auth, "admin").await;
     let actor = auth
         .verify(signed_in.token.expose())
         .await
         .expect("verified");
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    let bob = admin.create(&actor, account).await.expect("created");
+    let bob = create(&auth, &admin, &actor, "bob").await;
 
     for _ in 0..2 {
-        let error = auth
-            .password()
-            .expect("password sign-in")
-            .login("bob", "wrong password".to_owned(), &client())
+        let error = login(&auth, "bob", "wrong password")
             .await
             .expect_err("wrong password");
         assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
     }
-    let locked = auth
-        .password()
-        .expect("password sign-in")
-        .login("bob", "wrong password".to_owned(), &client())
+    let locked = login(&auth, "bob", "wrong password")
         .await
         .expect_err("third failure locks");
     assert!(
         matches!(locked, AuthError::AccountLocked { .. }),
         "{locked:?}"
     );
-    let verifies = fakes.hasher.verifies();
-    let refused = auth
-        .password()
-        .expect("password sign-in")
-        .login("bob", PASSWORD.to_owned(), &client())
+    let starts = fakes.opaque.starts();
+    let refused = login(&auth, "bob", PASSWORD)
         .await
         .expect_err("locked even with the right password");
     assert!(matches!(refused, AuthError::AccountLocked { .. }));
-    assert_eq!(fakes.hasher.verifies(), verifies, "no hashing while locked");
+    assert_eq!(fakes.opaque.starts(), starts, "no exchange while locked");
 
     admin.unlock(&actor, bob.id).await.expect("unlocked");
-    let signed_in = auth
-        .password()
-        .expect("password sign-in")
-        .login("bob", PASSWORD.to_owned(), &client())
+    let signed_in = login(&auth, "bob", PASSWORD)
         .await
         .expect("signed in after the unlock");
 
@@ -209,30 +267,20 @@ async fn unknown_usernames_lock_like_accounts_across_instances(pool: PgPool) {
     // Two instances on one database, as in a deployment with several servers.
     let (first, admin) = services(&pool, &fakes).await;
     let (second, _) = services(&pool, &fakes).await;
-    let registration = Registration::new("admin", "Admin", PASSWORD.to_owned()).expect("valid");
-    let signed_in = first
-        .password()
-        .expect("password sign-in")
-        .register(registration, Some(SETUP_TOKEN), &client())
-        .await
-        .expect("registered");
+    let signed_in = register(&first, "admin").await;
     let actor = first
         .verify(signed_in.token.expose())
         .await
         .expect("verified");
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    admin.create(&actor, account).await.expect("created");
+    create(&first, &admin, &actor, "bob").await;
 
     // The threshold is three: alternate instances for every attempt.
     for attempt in 1..=4 {
         let service = if attempt % 2 == 1 { &first } else { &second };
-        let service = service.password().expect("password sign-in");
-        let real = service
-            .login("bob", "wrong password".to_owned(), &client())
+        let real = login(service, "bob", "wrong password")
             .await
             .expect_err("wrong password");
-        let missing = service
-            .login("nobody", "wrong password".to_owned(), &client())
+        let missing = login(service, "nobody", "wrong password")
             .await
             .expect_err("unknown");
         let expected = if attempt < 3 {

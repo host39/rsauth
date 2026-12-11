@@ -1,6 +1,6 @@
 //! DTOs for the `/auth/opaque/*` routes of OPAQUE password authentication (ADR-011):
-//! registration, sign-in, password changes, the move of a classic account, and the enrollment
-//! of an account an administrator invited or reset. Each operation is
+//! registration, sign-in, password changes, and the enrollment of an account an administrator
+//! invited or reset. Each operation is
 //! two round trips: a `start` that answers with a token and the server's message, and a
 //! `finish` that sends the token back with the client's next message.
 //!
@@ -16,7 +16,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use rsauth_core::values::base64;
 use rsauth_core::{AuthError, AuthResult, OpaqueChange, OpaqueStep};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 /// What `Debug` prints instead of a secret or a protocol message.
@@ -28,70 +28,6 @@ pub fn decode(field: &str, value: &str) -> AuthResult<Vec<u8>> {
     base64::decode(value)
         .filter(|bytes| !bytes.is_empty())
         .ok_or_else(|| AuthError::validation(field, "Must be base64url without padding."))
-}
-
-/// How passwords are proven on a server (`GET /auth/setup`, `AUTH_PASSWORD_PROTOCOL`). More may
-/// appear in a later release (a post-quantum OPAQUE), so clients should treat a value they do
-/// not know like a missing one.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "lowercase")]
-#[schema(as = rsauth::PasswordProtocol)]
-#[non_exhaustive]
-pub enum PasswordProtocol {
-    /// The password travels to the server, which keeps an Argon2id hash (`POST /auth/login`).
-    Classic,
-    /// OPAQUE only (`/auth/opaque/*`): the server never sees the password.
-    Opaque,
-    /// Both: OPAQUE accounts sign in with OPAQUE, the others with the classic protocol until
-    /// they move (`/auth/opaque/upgrade/*`).
-    Both,
-}
-
-impl PasswordProtocol {
-    /// Every protocol setting.
-    pub const ALL: [PasswordProtocol; 3] = [
-        PasswordProtocol::Classic,
-        PasswordProtocol::Opaque,
-        PasswordProtocol::Both,
-    ];
-
-    /// The wire value: `classic`, `opaque`, or `both`.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Classic => "classic",
-            Self::Opaque => "opaque",
-            Self::Both => "both",
-        }
-    }
-
-    /// The protocol setting with this wire value, if there is one.
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|protocol| protocol.as_str() == value)
-    }
-}
-
-impl From<rsauth_core::PasswordProtocol> for PasswordProtocol {
-    fn from(protocol: rsauth_core::PasswordProtocol) -> Self {
-        match protocol {
-            rsauth_core::PasswordProtocol::Opaque => Self::Opaque,
-            rsauth_core::PasswordProtocol::Both => Self::Both,
-            // Classic, and a protocol a newer core adds before this crate knows it: the classic
-            // routes are the ones every release has.
-            _ => Self::Classic,
-        }
-    }
-}
-
-/// Reads a protocol leniently: a value this release does not know (from a newer server) reads
-/// as missing.
-pub(crate) fn known_protocol<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<PasswordProtocol>, D::Error> {
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.as_deref().and_then(PasswordProtocol::parse))
 }
 
 /// `POST /auth/opaque/login/start`: the username and the client's credential request
@@ -198,7 +134,7 @@ impl fmt::Debug for OpaqueRegisterStartRequest {
     }
 }
 
-/// The answer to `POST /auth/opaque/register/start` and `POST /auth/opaque/upgrade/start`.
+/// The answer to `POST /auth/opaque/register/start`.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -352,53 +288,6 @@ impl fmt::Debug for OpaquePasswordFinishRequest {
     }
 }
 
-/// `POST /auth/opaque/upgrade/start`, while the server runs both protocols: the caller's classic
-/// password once more (a stolen session alone cannot replace it) and a registration request for
-/// the same or a new password.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::OpaqueUpgradeStartRequest)]
-pub struct OpaqueUpgradeStartRequest {
-    /// The current classic password. A wrong one fails as a validation error on `current` and
-    /// counts toward the account lockout.
-    pub current: String,
-    /// base64url.
-    pub registration_request: String,
-}
-
-impl fmt::Debug for OpaqueUpgradeStartRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpaqueUpgradeStartRequest")
-            .field("current", &REDACTED)
-            .field("registration_request", &REDACTED)
-            .finish()
-    }
-}
-
-/// `POST /auth/opaque/upgrade/finish`: the token of the start and the registration record.
-/// Replaces the classic password for good.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::OpaqueUpgradeFinishRequest)]
-pub struct OpaqueUpgradeFinishRequest {
-    pub registration: String,
-    /// base64url.
-    pub registration_record: String,
-}
-
-impl fmt::Debug for OpaqueUpgradeFinishRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpaqueUpgradeFinishRequest")
-            .field("registration", &REDACTED)
-            .field("registration_record", &REDACTED)
-            .finish()
-    }
-}
-
 /// `POST /auth/opaque/enroll/start`: the enrollment token an administrator handed out and the
 /// client's registration request (`client.startRegistration`: `registrationRequest`). The token
 /// is checked, not spent, so a client may start again until a finish succeeds.
@@ -511,18 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn protocols_read_leniently() {
-        for protocol in PasswordProtocol::ALL {
-            assert_eq!(PasswordProtocol::parse(protocol.as_str()), Some(protocol));
-        }
-        assert_eq!(PasswordProtocol::parse("opaque-pq"), None);
-        assert_eq!(
-            PasswordProtocol::from(rsauth_core::PasswordProtocol::Both),
-            PasswordProtocol::Both
-        );
-    }
-
-    #[test]
     fn requests_use_camel_case_and_debug_hides_secrets() {
         let request: OpaqueRegisterFinishRequest = serde_json::from_value(serde_json::json!({
             "registration": "secret-token",
@@ -535,15 +412,6 @@ mod tests {
         assert!(
             !debug.contains("secret-token") && !debug.contains("c2VjcmV0"),
             "{debug}"
-        );
-        let upgrade = OpaqueUpgradeStartRequest {
-            current: "secret-password".to_owned(),
-            registration_request: "AQID".to_owned(),
-        };
-        assert!(!format!("{upgrade:?}").contains("secret-password"));
-        assert_eq!(
-            serde_json::to_value(&upgrade).expect("serializes"),
-            serde_json::json!({ "current": "secret-password", "registrationRequest": "AQID" })
         );
         let enroll: OpaqueEnrollStartRequest = serde_json::from_value(serde_json::json!({
             "enrollment": "secret-enrollment",

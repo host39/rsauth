@@ -5,6 +5,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use rsauth_axum::{AuthUser, OptionalAuthUser, request_scope, router};
+use rsauth_core::testing::FakeOpaque;
 use rsauth_core::{AuthError, Role};
 use serde_json::json;
 use utoipa::OpenApi;
@@ -12,7 +13,7 @@ use utoipa::openapi::OpenApi as Document;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::support::{App, Capture, PASSWORD, get, post, send};
+use crate::support::{App, Capture, PASSWORD, encode, get, post, send};
 
 /// An application state the auth router knows nothing about.
 #[derive(Clone)]
@@ -94,13 +95,22 @@ fn application(app: &App) -> (Router, Document) {
 async fn merges_into_a_router_with_another_state() {
     let app = App::start().await;
     let (router, _) = application(&app);
+    let start = send(
+        &router,
+        post("/api/auth/opaque/register/start").json(json!({
+            "username": "root",
+            "registrationRequest": encode(&FakeOpaque::request()),
+        })),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
     let register = send(
         &router,
-        post("/api/auth/register").json(json!({
-            "username": "root",
-            "password": PASSWORD,
+        post("/api/auth/opaque/register/finish").json(json!({
+            "registration": start.body["data"]["registration"],
             "displayName": "Root",
             "setupToken": crate::support::SETUP,
+            "registrationRecord": encode(&FakeOpaque::upload(PASSWORD)),
         })),
     )
     .await;
@@ -259,16 +269,23 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
     let paths: Vec<&str> = document.paths.paths.keys().map(String::as_str).collect();
     for path in [
         "/api/auth/setup",
-        "/api/auth/register",
-        "/api/auth/login",
+        "/api/auth/opaque/register/start",
+        "/api/auth/opaque/register/finish",
+        "/api/auth/opaque/login/start",
+        "/api/auth/opaque/login/finish",
+        "/api/auth/opaque/password/start",
+        "/api/auth/opaque/password/finish",
+        "/api/auth/opaque/enroll/start",
+        "/api/auth/opaque/enroll/finish",
         "/api/auth/logout",
         "/api/auth/me",
-        "/api/auth/password",
         "/api/auth/sessions",
         "/api/auth/sessions/{id}",
         "/api/auth/sessions/revoke-others",
         "/api/admin/users",
         "/api/admin/users/{id}",
+        "/api/admin/users/invite",
+        "/api/admin/users/{id}/enroll",
         "/api/admin/users/{id}/unlock",
         "/api/widgets",
     ] {
@@ -278,8 +295,8 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
     let schemas = json["components"]["schemas"].as_object().expect("schemas");
     for name in [
         "rsauth.ErrorResponse",
-        "rsauth.LoginRequest",
-        "rsauth.RegisterRequest",
+        "rsauth.OpaqueLoginStartRequest",
+        "rsauth.OpaqueRegisterFinishRequest",
         "rsauth.UserResponse",
         "rsauth.UserRole",
         "rsauth.SessionResponse",
@@ -311,14 +328,14 @@ async fn the_document_holds_both_route_sets_with_namespaced_schemas() {
         .flat_map(|(_, item)| item.as_object().expect("path item").values())
         .map(|operation| operation["operationId"].as_str().expect("operation id"))
         .collect();
-    assert_eq!(operations.len(), 17);
+    assert_eq!(operations.len(), 23);
     let unique: std::collections::BTreeSet<&str> = operations.iter().copied().collect();
     assert_eq!(unique.len(), operations.len(), "{operations:?}");
     assert!(
         operations.iter().all(|id| id.starts_with("rsauth_")),
         "{operations:?}"
     );
-    let login = &json["paths"]["/api/auth/login"]["post"];
+    let login = &json["paths"]["/api/auth/opaque/login/start"]["post"];
     assert!(login.get("security").is_none());
     assert!(login["responses"]["429"]["headers"]["Retry-After"].is_object());
 

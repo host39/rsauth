@@ -45,8 +45,7 @@ impl fmt::Debug for OpaqueRecord {
     }
 }
 
-/// A record to store: a new account's, or one that replaces the account's record and its
-/// classic password.
+/// A record to store: a new account's, or one that replaces the account's record.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NewRecord {
     pub suite: String,
@@ -67,16 +66,14 @@ impl fmt::Debug for NewRecord {
     }
 }
 
-/// What a protocol run started for: a sign-in, a new account, a password change, the move of a
-/// classic password to OPAQUE, or the first password of an account an administrator invited or
-/// reset (an enrollment).
+/// What a protocol run started for: a sign-in, a new account, a password change, or the first
+/// password of an account an administrator invited or reset (an enrollment).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum OpaquePurpose {
     Login,
     Register,
     Change,
-    Upgrade,
     Enroll,
 }
 
@@ -86,7 +83,6 @@ impl OpaquePurpose {
             Self::Login => "login",
             Self::Register => "register",
             Self::Change => "change",
-            Self::Upgrade => "upgrade",
             Self::Enroll => "enroll",
         }
     }
@@ -106,7 +102,6 @@ impl FromStr for OpaquePurpose {
             "login" => Ok(Self::Login),
             "register" => Ok(Self::Register),
             "change" => Ok(Self::Change),
-            "upgrade" => Ok(Self::Upgrade),
             "enroll" => Ok(Self::Enroll),
             _ => Err(AuthError::internal(
                 "rsauth.opaque.purpose-unknown",

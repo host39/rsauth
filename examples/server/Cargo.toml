@@ -13,8 +13,8 @@ repository.workspace = true
 async-trait = { workspace = true }
 axum = { workspace = true }
 # `oidc` shows OpenID Connect sign-in; it runs only when `AUTH_METHODS` lists it. `webauthn`
-# lets `AUTH_MFA_WEBAUTHN` turn on security keys, and `opaque` lets `AUTH_PASSWORD_PROTOCOL` turn on
-# OPAQUE.
+# lets `AUTH_MFA_WEBAUTHN` turn on security keys, and `opaque` serves password sign-in (OPAQUE, which
+# needs `AUTH_OPAQUE_SETUP`).
 rsauth = { workspace = true, features = ["axum", "oidc", "opaque", "postgres", "webauthn"] }
 serde = { workspace = true }
 # The application owns the pool, so it picks the TLS backend (rustls with ring, like the template).

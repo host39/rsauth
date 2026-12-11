@@ -1,6 +1,6 @@
 //! In-memory fakes of every port (enabled by the `testing` feature) for unit tests in this
-//! workspace and in applications. Never use them in production: the hasher stores passwords
-//! almost in the clear and the tokens are predictable.
+//! workspace and in applications. Never use them in production: the OPAQUE fake keeps passwords
+//! in the clear and the tokens are predictable.
 //!
 //! ```
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,7 +8,10 @@
 //! use rsauth_core::{AuthConfig, AuthService};
 //!
 //! let fakes = Fakes::new();
-//! let config = AuthConfig::builder().setup_token("a-long-enough-setup-token").build()?;
+//! let config = AuthConfig::builder()
+//!     .setup_token("a-long-enough-setup-token")
+//!     .opaque_setup(Fakes::SETUP)
+//!     .build()?;
 //! let auth = AuthService::new(fakes.ports(), config).await?;
 //! # let _ = auth;
 //! # Ok(())
@@ -16,7 +19,6 @@
 //! ```
 
 mod clock;
-mod hasher;
 mod keys;
 mod mailer;
 mod opaque;
@@ -27,7 +29,6 @@ mod verifier;
 use std::sync::Arc;
 
 pub use crate::testing::clock::FakeClock;
-pub use crate::testing::hasher::FakeHasher;
 pub use crate::testing::keys::{FAKE_PRESENT, FakeKeys};
 pub use crate::testing::mailer::FakeMailer;
 pub use crate::testing::opaque::FakeOpaque;
@@ -41,7 +42,6 @@ use crate::ports::Ports;
 #[derive(Clone, Debug, Default)]
 pub struct Fakes {
     pub clock: Arc<FakeClock>,
-    pub hasher: Arc<FakeHasher>,
     pub store: Arc<MemoryStore>,
     pub tokens: Arc<FakeTokens>,
     pub verifier: Arc<FakeVerifier>,
@@ -51,11 +51,15 @@ pub struct Fakes {
     pub mailer: Arc<FakeMailer>,
     /// Checks security key responses (used only while security keys are a second factor).
     pub keys: Arc<FakeKeys>,
-    /// Plays the OPAQUE server (used only while the password protocol includes OPAQUE).
+    /// Plays the OPAQUE server (used only while password sign-in is enabled).
     pub opaque: Arc<FakeOpaque>,
 }
 
 impl Fakes {
+    /// A valid `AUTH_OPAQUE_SETUP` for tests with [`FakeOpaque`] (128 bytes, base64url), which
+    /// password sign-in requires. Any value works with the fake; never use it in production.
+    pub const SETUP: &'static str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -67,12 +71,11 @@ impl Fakes {
     /// proofs `tokens` hashes (used only while the vault is on), and second factors, whose
     /// cipher and MACs `tokens` fakes (used only while `AUTH_MFA` is on), and security keys,
     /// whose responses `keys` checks (used only while `AUTH_MFA_WEBAUTHN` is on), and OPAQUE records,
-    /// whose protocol `opaque` fakes (used only while the password protocol includes OPAQUE).
+    /// whose protocol `opaque` fakes (used only while password sign-in is enabled).
     pub fn ports(&self) -> Ports {
         Ports::new(
             self.store.clone(),
             self.store.clone(),
-            self.hasher.clone(),
             self.tokens.clone(),
             self.clock.clone(),
         )

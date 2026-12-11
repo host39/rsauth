@@ -9,7 +9,7 @@ use crate::entities::{NewUser, Principal, UserPatch};
 use crate::error::AuthError;
 use crate::ports::{Clock, IdentityRepository, UserRepository};
 use crate::services::AuthService;
-use crate::services::fixture::{SETUP, client, registration};
+use crate::services::fixture::SETUP;
 use crate::testing::{FAKE_TENANT, FakeVerifier, Fakes};
 use crate::values::{AuthMethod, DisplayName, Role, SessionId, UserId, Username};
 
@@ -25,6 +25,7 @@ async fn start(fakes: &Fakes, methods: &[AuthMethod], new_accounts: NewAccounts)
         .microsoft(microsoft)
         .registration_open(true)
         .setup_token(SETUP)
+        .opaque_setup(crate::testing::Fakes::SETUP)
         .build()
         .expect("valid");
     AuthService::new(fakes.ports(), config)
@@ -196,12 +197,13 @@ async fn password_setup_stays_open_while_only_pending_accounts_exist() {
     )
     .await;
     auth.identify("jwt.jane").await.expect("pending account");
-    let signed = auth
-        .password()
-        .expect("password")
-        .register(registration("root"), Some(SETUP), &client())
-        .await
-        .expect("first administrator");
+    let signed = crate::services::fixture::register(
+        auth.opaque().expect("password"),
+        "root",
+        crate::services::fixture::PASSWORD,
+    )
+    .await
+    .expect("first administrator");
     assert_eq!(signed.user.role, Role::Administrator);
     // Now setup is over for Microsoft sign-in too.
     let jane = auth.identify("jwt.jane").await.expect("verified");

@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
-    MicrosoftService, OidcService, OpaqueService, PasswordService, Ports, RateLimiter,
-    SessionService, VaultService,
+    MicrosoftService, OidcService, OpaqueService, Ports, RateLimiter, SessionService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -55,9 +54,9 @@ pub enum BuildError {
     #[error("Two-factor authentication is enabled but {missing}")]
     MfaUnavailable { missing: &'static str },
 
-    /// OPAQUE is on (`AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`) but custom ports have no
-    /// OPAQUE storage, or the rsauth `opaque` feature (the OPAQUE server) is off.
-    #[error("OPAQUE password authentication is enabled but {missing}")]
+    /// Password sign-in (always OPAQUE) is enabled but custom ports have no OPAQUE storage, or
+    /// the rsauth `opaque` feature (the OPAQUE server) is off.
+    #[error("Password sign-in (OPAQUE) is enabled but {missing}")]
     OpaqueUnavailable { missing: &'static str },
 
     /// The services could not start (for example the database is unreachable).
@@ -100,15 +99,8 @@ impl RsAuth {
         &self.auth
     }
 
-    /// Password sign-in (registration, sign-in, sessions, password changes), while `password`
-    /// is enabled.
-    pub fn password(&self) -> Option<&Arc<PasswordService>> {
-        self.auth.password()
-    }
-
-    /// OPAQUE password authentication (ADR-011: registration, sign-in, password changes, and
-    /// the move of classic accounts), while password sign-in is enabled and
-    /// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`.
+    /// Password sign-in over OPAQUE (ADR-011: registration, sign-in, password changes, and
+    /// enrollments), while `password` is enabled.
     pub fn opaque(&self) -> Option<&Arc<OpaqueService>> {
         self.auth.opaque()
     }
@@ -228,7 +220,7 @@ pub struct RsAuthBuilder {
 
 impl RsAuthBuilder {
     /// Postgres storage on `pool` (the application's pool, or one to a separate database), with
-    /// Argon2id password hashes, random session tokens, and the system clock. `build()` checks
+    /// random session tokens and the system clock. `build()` checks
     /// that the `auth` migrations are applied.
     #[cfg(feature = "postgres")]
     #[must_use]
@@ -247,7 +239,9 @@ impl RsAuthBuilder {
         self
     }
 
-    /// The settings, from `AuthConfig::parse(&env)` or `AuthConfig::builder()`.
+    /// The settings, from `AuthConfig::parse(&env)` or `AuthConfig::builder()`. Without them the
+    /// defaults apply, which enable password sign-in without the OPAQUE setup it needs, so
+    /// `build()` fails.
     #[must_use]
     pub fn config(mut self, config: AuthConfig) -> Self {
         self.config = Some(config);
@@ -395,7 +389,7 @@ impl RsAuthBuilder {
         };
         // OPAQUE uses the built-in server unless the ports bring their own.
         #[cfg(feature = "opaque")]
-        let ports = if config.password_protocol().opaque() && ports.opaque.is_none() {
+        let ports = if config.enabled(AuthMethod::Password) && ports.opaque.is_none() {
             ports.opaque(Arc::new(rsauth_opaque::Server::new()))
         } else {
             ports
@@ -495,7 +489,7 @@ impl RsAuthBuilder {
                 });
             }
         }
-        if config.password_protocol().opaque() {
+        if config.enabled(AuthMethod::Password) {
             if ports.opaque_records.is_none() {
                 return Err(BuildError::OpaqueUnavailable {
                     missing: "the ports have no OPAQUE storage (Ports::opaque_records)",
@@ -570,14 +564,12 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
 /// OpenID Connect sign-in is, email storage while email sign-in is, vault storage while the
 /// vault is on, two-factor storage while `AUTH_MFA` is on, security key storage while
-/// `AUTH_MFA_WEBAUTHN` is on too, and OPAQUE storage while `AUTH_PASSWORD_PROTOCOL` includes
-/// OPAQUE.
+/// `AUTH_MFA_WEBAUTHN` is on too, and OPAQUE storage while password sign-in is enabled.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
         Arc::new(rsauth_postgres::SqlxUserRepository::new(pool.clone())),
         Arc::new(rsauth_postgres::SqlxSessionRepository::new(pool.clone())),
-        Arc::new(rsauth_crypto::Argon2Hasher::new()),
         Arc::new(rsauth_crypto::RandomTokens),
         Arc::new(rsauth_core::SystemClock),
     );
@@ -609,7 +601,7 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     } else {
         ports
     };
-    let ports = if config.password_protocol().opaque() {
+    let ports = if config.enabled(AuthMethod::Password) {
         ports.opaque_records(Arc::new(rsauth_postgres::SqlxOpaqueRepository::new(
             pool.clone(),
         )))

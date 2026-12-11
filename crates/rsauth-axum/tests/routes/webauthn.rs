@@ -33,10 +33,6 @@ fn on() -> AuthConfigBuilder {
     keys_on(MfaConfig::builder(KEY))
 }
 
-fn login_body() -> Value {
-    json!({ "username": "root", "password": PASSWORD })
-}
-
 /// A fake security key: its credential id and public key.
 struct SoftKey {
     id: Vec<u8>,
@@ -127,7 +123,7 @@ async fn register(app: &App, token: &str, key: &SoftKey) -> Value {
 
 /// Signs in with the password and returns the second step's challenge.
 async fn first_step(app: &App) -> String {
-    let reply = app.send(post("/auth/login").json(login_body())).await;
+    let reply = app.sign_in("root", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
     reply.body["data"]["challenge"]
         .as_str()
@@ -499,7 +495,7 @@ async fn a_required_role_enrolls_a_key_through_the_challenge() {
     ))
     .await;
     app.root().await;
-    let reply = app.send(post("/auth/login").json(login_body())).await;
+    let reply = app.sign_in("root", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
     assert_eq!(reply.body["data"]["status"], "mfa_enrollment_required");
     let challenge = reply.body["data"]["challenge"]

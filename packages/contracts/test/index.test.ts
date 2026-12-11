@@ -8,7 +8,6 @@ import {
   AUTH_ERROR_CODES,
   authRoutes,
   changeVaultRequestSchema,
-  createUserRequestSchema,
   emailStartRequestSchema,
   emailVerifyRequestSchema,
   enrollmentBodySchema,
@@ -21,6 +20,7 @@ import {
   mfaCodeRequestSchema,
   mfaVerifyRequestSchema,
   microsoftSetupRequestSchema,
+  newPasswordSchema,
   oidcSessionRequestSchema,
   opaqueEnrollFinishRequestSchema,
   opaqueEnrollStartBodySchema,
@@ -30,13 +30,11 @@ import {
   opaqueLoginStartRequestSchema,
   opaquePasswordStartBodySchema,
   opaqueRegisterFinishRequestSchema,
+  opaqueRegisterStartRequestSchema,
   opaqueRegisterStartBodySchema,
-  opaqueUpgradeStartRequestSchema,
-  PASSWORD_PROTOCOLS,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
   recoveryCodesBodySchema,
-  registerRequestSchema,
   retryAfterSecs,
   sessionListBodySchema,
   setupStatusBodySchema,
@@ -104,19 +102,6 @@ describe("responses", () => {
       data: { needsSetup: true, registrationOpen: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
-    assert.equal(body.data.passwordProtocol, undefined);
-  });
-
-  test("setup status names the password protocol and skips an unknown one", () => {
-    const opaque = setupStatusBodySchema.parse({
-      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque" },
-    });
-    assert.equal(opaque.data.passwordProtocol, "opaque");
-    const newer = setupStatusBodySchema.parse({
-      data: { needsSetup: false, registrationOpen: true, passwordProtocol: "opaque-pq" },
-    });
-    assert.equal(newer.data.passwordProtocol, undefined);
-    assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
   });
 
   test("pending accounts, and an older server's users are approved", () => {
@@ -232,22 +217,22 @@ describe("errors", () => {
 });
 
 describe("requests", () => {
-  const registration = {
-    username: "  Alice_99 ",
-    password: "a long password",
+  const start = { username: "  Alice_99 ", registrationRequest: "AQID" };
+  const finish = {
+    registration: "token",
     displayName: " Alice ",
     setupToken: "example-setup-token-0123456789",
+    registrationRecord: "AQID",
   };
 
   test("registration trims like the server", () => {
-    const body = registerRequestSchema.parse(registration);
-    assert.equal(body.username, "Alice_99");
-    assert.equal(body.displayName, "Alice");
+    assert.equal(opaqueRegisterStartRequestSchema.parse(start).username, "Alice_99");
+    assert.equal(opaqueRegisterFinishRequestSchema.parse(finish).displayName, "Alice");
   });
 
   test("usernames follow the server rules and messages", () => {
     const parse = (username: string) =>
-      issue(registerRequestSchema.safeParse({ ...registration, username }));
+      issue(opaqueRegisterStartRequestSchema.safeParse({ ...start, username }));
     assert.equal(parse("ab"), "Username must be 3 to 32 characters long.");
     assert.equal(parse("a".repeat(33)), "Username must be 3 to 32 characters long.");
     assert.equal(parse("alice-99"), "Username may contain only letters, digits, and underscores.");
@@ -256,7 +241,7 @@ describe("requests", () => {
 
   test("display names count characters and refuse control characters", () => {
     const parse = (displayName: string) =>
-      issue(registerRequestSchema.safeParse({ ...registration, displayName }));
+      issue(opaqueRegisterFinishRequestSchema.safeParse({ ...finish, displayName }));
     assert.equal(parse("   "), "Display name is required.");
     assert.equal(parse("😀".repeat(80)), undefined);
     assert.equal(parse("😀".repeat(81)), "Display name must be at most 80 characters long.");
@@ -264,8 +249,7 @@ describe("requests", () => {
   });
 
   test("passwords are measured in UTF-8 bytes", () => {
-    const parse = (password: string) =>
-      issue(registerRequestSchema.safeParse({ ...registration, password }));
+    const parse = (password: string) => issue(newPasswordSchema.safeParse(password));
     assert.equal(parse("a".repeat(11)), "Password must be at least 12 characters long.");
     assert.equal(parse("😀😀😀"), undefined);
     assert.equal(parse("a".repeat(256)), undefined);
@@ -276,11 +260,10 @@ describe("requests", () => {
     const account = {
       username: "widget_maker",
       displayName: "Widget Maker",
-      temporaryPassword: "temporary password",
       role: "manager",
     };
-    assert.equal(createUserRequestSchema.safeParse(account).success, true);
-    assert.equal(createUserRequestSchema.safeParse({ ...account, role: "auditor" }).success, false);
+    assert.equal(inviteUserRequestSchema.safeParse(account).success, true);
+    assert.equal(inviteUserRequestSchema.safeParse({ ...account, role: "auditor" }).success, false);
     assert.deepEqual(updateUserRequestSchema.parse({ disabled: true }), { disabled: true });
   });
 });
@@ -632,8 +615,8 @@ test("security key responses parse", () => {
 
 test("OPAQUE routes and requests carry base64url messages", () => {
   assert.equal(authRoutes.opaqueLoginStart, "/auth/opaque/login/start");
-  assert.equal(authRoutes.opaqueUpgradeFinish, "/auth/opaque/upgrade/finish");
-  assert.ok(AUTH_ERROR_CODES.includes("PROTOCOL_DISABLED"));
+  assert.equal("login" in authRoutes, false, "no classic sign-in");
+  assert.equal("opaqueUpgradeFinish" in authRoutes, false, "no move from classic passwords");
   const start = opaqueLoginStartRequestSchema.safeParse({
     username: "alice",
     credentialRequest: "AQID",
@@ -655,10 +638,6 @@ test("OPAQUE routes and requests carry base64url messages", () => {
     registrationRecord: "AQID",
   });
   assert.equal(finish.setupToken, undefined);
-  assert.equal(
-    opaqueUpgradeStartRequestSchema.safeParse({ current: "", registrationRequest: "AQID" }).success,
-    false
-  );
 });
 
 test("OPAQUE responses parse", () => {
@@ -739,22 +718,3 @@ test("enrollments carry no password and parse", () => {
   );
 });
 
-test("a classic sign-in under both protocols may hint the move", () => {
-  const user = {
-    id: "0193a8a4-6f1e-7b7a-9c55-2d1f4e6b8a90",
-    username: "root",
-    displayName: "Root",
-    role: "administrator",
-    disabled: false,
-    createdAt: "2026-12-06T18:15:34Z",
-    updatedAt: "2026-12-06T18:15:34Z",
-  };
-  const hinted = signInBodySchema.parse({
-    data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user, passwordUpgrade: true },
-  });
-  assert.equal(hinted.data.passwordUpgrade, true);
-  const older = signInBodySchema.parse({
-    data: { token: "t", expiresAt: "2026-12-12T18:16:34Z", user },
-  });
-  assert.equal(older.data.passwordUpgrade, undefined);
-});

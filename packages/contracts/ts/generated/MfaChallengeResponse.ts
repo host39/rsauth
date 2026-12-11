@@ -3,8 +3,8 @@ import type { MfaFactor } from "./MfaFactor";
 import type { MfaStatus } from "./MfaStatus";
 
 /**
- * `202` answer of `POST /auth/login` and `POST /auth/email/verify` while the account needs a
- * second step. No session yet.
+ * `202` answer of `POST /auth/opaque/login/finish` and `POST /auth/email/verify` while the
+ * account needs a second step. No session yet.
  */
 export type MfaChallengeResponse = { status: MfaStatus, 
 /**
@@ -15,9 +15,4 @@ challenge: string,
  * The kinds the account can verify with (empty for enrollment). A kind this release does
  * not know is skipped when reading.
  */
-factors: Array<MfaFactor>, expiresAt: string, 
-/**
- * As in `SignInResponse`: `true` on a classic sign-in while the server runs both password
- * protocols. Absent otherwise.
- */
-passwordUpgrade?: boolean, };
+factors: Array<MfaFactor>, expiresAt: string, };

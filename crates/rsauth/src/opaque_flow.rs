@@ -1,6 +1,6 @@
 //! OPAQUE end to end without any HTTP framework (ADR-011): the facade's Rust client against the
 //! real server through `OpaqueService`, over core's in-memory storage. Registration, sign-in,
-//! a wrong password, a password change, and the move of a classic account under `both`.
+//! a wrong password, and a password change.
 
 use std::sync::Arc;
 
@@ -8,18 +8,17 @@ use rsauth_core::testing::Fakes;
 
 use crate::opaque::{ClientError, Login, Registration as Client, Server, generate_setup};
 use crate::{
-    AuthConfig, AuthError, BuildError, ClientInfo, OpaqueService, PasswordProtocol, Principal,
-    Registration, RsAuth, SignedIn,
+    AuthConfig, AuthError, AuthMethod, BuildError, ClientInfo, OpaqueService, Principal, RsAuth,
+    SignedIn,
 };
 
 const SETUP: &str = "a-long-enough-setup-token";
 const PASSWORD: &str = "correct horse battery";
 const NEW_PASSWORD: &str = "another long passphrase";
 
-async fn build(protocol: PasswordProtocol) -> RsAuth {
+async fn build() -> RsAuth {
     let config = AuthConfig::builder()
         .setup_token(SETUP)
-        .password_protocol(protocol)
         .opaque_setup(generate_setup())
         .build()
         .expect("valid config");
@@ -98,7 +97,7 @@ async fn principal(auth: &RsAuth, signed: &SignedIn) -> Principal {
 
 #[tokio::test]
 async fn registers_signs_in_and_changes_the_password_with_the_real_protocol() {
-    let auth = build(PasswordProtocol::Opaque).await;
+    let auth = build().await;
     let opaque = auth.opaque().expect("OPAQUE on");
     let root = register(opaque, "root", PASSWORD).await;
     assert!(root.user.role == crate::Role::Administrator);
@@ -144,58 +143,11 @@ async fn registers_signs_in_and_changes_the_password_with_the_real_protocol() {
     login(opaque, "root", NEW_PASSWORD)
         .await
         .expect("the new password");
-
-    // The classic operations refuse while only OPAQUE is on.
-    let password = auth.password().expect("password sign-in");
-    let error = password
-        .login("root", NEW_PASSWORD.to_owned(), &client())
-        .await
-        .expect_err("classic is off");
-    assert!(matches!(error, AuthError::ProtocolDisabled { .. }));
-    assert_eq!(error.code(), "PROTOCOL_DISABLED");
-}
-
-#[tokio::test]
-async fn a_classic_account_moves_to_opaque_under_both() {
-    let auth = build(PasswordProtocol::Both).await;
-    let password = auth.password().expect("password sign-in");
-    let opaque = auth.opaque().expect("OPAQUE on");
-    let registration = Registration::new("root", "Root", PASSWORD.to_owned()).expect("valid");
-    password
-        .register(registration, Some(SETUP), &client())
-        .await
-        .expect("classic account");
-    let signed = password
-        .login("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("classic sign-in");
-    let caller = principal(&auth, &signed).await;
-    let (registration, request) = Client::start(PASSWORD).expect("starts");
-    let step = opaque
-        .upgrade_start(&caller, PASSWORD.to_owned(), &request, &client())
-        .await
-        .expect("the classic password again");
-    let registered = registration
-        .finish(PASSWORD, &step.response)
-        .expect("finishes");
-    opaque
-        .upgrade_finish(&caller, step.token.expose(), &registered.upload)
-        .await
-        .expect("moved");
-    login(opaque, "root", PASSWORD)
-        .await
-        .expect("OPAQUE sign-in");
-    let error = password
-        .login("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect_err("no classic password left");
-    assert!(matches!(error, AuthError::InvalidCredentials));
 }
 
 #[tokio::test]
 async fn the_builder_needs_storage_and_a_server_for_opaque() {
     let config = AuthConfig::builder()
-        .password_protocol(PasswordProtocol::Opaque)
         .opaque_setup(generate_setup())
         .build()
         .expect("valid config");
@@ -221,9 +173,24 @@ async fn the_builder_needs_storage_and_a_server_for_opaque() {
         auth.opaque().expect("OPAQUE on").suite(),
         crate::opaque::SUITE
     );
-    // Classic (the default) builds no OPAQUE service.
+    // Password sign-in needs an OPAQUE setup, and without the method there is no OPAQUE
+    // service at all.
+    assert!(AuthConfig::builder().build().is_err());
+    let others = AuthConfig::builder()
+        .methods(vec![AuthMethod::Microsoft])
+        .microsoft(
+            crate::MicrosoftConfig::builder(
+                rsauth_core::testing::FAKE_TENANT,
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            )
+            .build()
+            .expect("valid"),
+        )
+        .build()
+        .expect("valid config");
     let auth = RsAuth::builder()
         .ports(Fakes::new().ports())
+        .config(others)
         .build()
         .await
         .expect("built");

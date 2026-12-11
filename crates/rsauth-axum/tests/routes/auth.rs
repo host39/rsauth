@@ -1,22 +1,10 @@
-//! `/auth/*`: setup, registration, sign-in, profile, password, and sessions.
+//! `/auth/*`: setup, registration and sign-in over OPAQUE, profile, password, and sessions.
 
 use axum::http::StatusCode;
 use rsauth_core::AuthConfig;
 use serde_json::json;
 
 use crate::support::{App, PASSWORD, SETUP, WRONG, delete, get, patch, post};
-
-fn registration(username: &str, setup_token: Option<&str>) -> serde_json::Value {
-    let mut body = json!({
-        "username": username,
-        "password": PASSWORD,
-        "displayName": format!("{username} name"),
-    });
-    if let Some(token) = setup_token {
-        body["setupToken"] = json!(token);
-    }
-    body
-}
 
 #[tokio::test]
 async fn setup_status_reports_the_first_run() {
@@ -29,7 +17,6 @@ async fn setup_status_reports_the_first_run() {
             "needsSetup": true,
             "registrationOpen": false,
             "methods": ["password"],
-            "passwordProtocol": "classic",
         } })
     );
     app.root().await;
@@ -40,24 +27,18 @@ async fn setup_status_reports_the_first_run() {
 #[tokio::test]
 async fn the_first_registration_needs_the_setup_token_and_becomes_administrator() {
     let app = App::start().await;
-    let missing = app
-        .send(post("/auth/register").json(registration("root", None)))
-        .await;
+    let missing = app.register("root", None).await;
     missing.assert_error(StatusCode::FORBIDDEN, "SETUP_REQUIRED");
-    let wrong = app
-        .send(post("/auth/register").json(registration("root", Some("not-the-setup-token"))))
-        .await;
+    let wrong = app.register("root", Some("not-the-setup-token")).await;
     wrong.assert_error(StatusCode::FORBIDDEN, "SETUP_REQUIRED");
 
-    let reply = app
-        .send(post("/auth/register").json(registration("Root", Some(SETUP))))
-        .await;
+    let reply = app.register("Root", Some(SETUP)).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     let data = &reply.body["data"];
     assert!(!data["token"].as_str().expect("token").is_empty());
     assert!(data["expiresAt"].is_string());
     assert_eq!(data["user"]["username"], "Root");
-    assert_eq!(data["user"]["displayName"], "Root name");
+    assert_eq!(data["user"]["displayName"], "Root");
     assert_eq!(data["user"]["role"], "administrator");
     assert_eq!(data["user"]["disabled"], false);
 
@@ -70,52 +51,40 @@ async fn the_first_registration_needs_the_setup_token_and_becomes_administrator(
 async fn later_registrations_follow_registration_open() {
     let closed = App::start().await;
     closed.root().await;
-    let reply = closed
-        .send(post("/auth/register").json(registration("alice", None)))
-        .await;
+    let reply = closed.register("alice", None).await;
     reply.assert_error(StatusCode::FORBIDDEN, "REGISTRATION_CLOSED");
 
     let open = App::with(AuthConfig::builder().registration_open(true)).await;
     open.root().await;
-    let reply = open
-        .send(post("/auth/register").json(registration("alice", None)))
-        .await;
+    let reply = open.register("alice", None).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     assert_eq!(reply.body["data"]["user"]["role"], "user");
-    let taken = open
-        .send(post("/auth/register").json(registration("ALICE", None)))
-        .await;
+    let taken = open.register("ALICE", None).await;
     taken.assert_error(StatusCode::CONFLICT, "USERNAME_TAKEN");
 }
 
 #[tokio::test]
 async fn registration_reports_the_invalid_field() {
     let app = App::start().await;
-    let reply = app
-        .send(post("/auth/register").json(registration("a!", Some(SETUP))))
-        .await;
+    let reply = app.register("a!", Some(SETUP)).await;
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     assert_eq!(reply.body["field"], "username");
-    let mut short = registration("alice", Some(SETUP));
-    short["password"] = json!("short");
-    let reply = app.send(post("/auth/register").json(short)).await;
-    assert_eq!(reply.body["field"], "password");
 }
 
 #[tokio::test]
 async fn malformed_bodies_answer_with_the_error_envelope() {
     let app = App::start().await;
     let reply = app
-        .send(post("/auth/login").raw("application/json", "{ not json"))
+        .send(post("/auth/opaque/login/start").raw("application/json", "{ not json"))
         .await;
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     assert_eq!(reply.body["field"], "body");
     let reply = app
-        .send(post("/auth/login").json(json!({ "username": "root" })))
+        .send(post("/auth/opaque/login/start").json(json!({ "username": "root" })))
         .await;
     reply.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     let reply = app
-        .send(post("/auth/login").raw("text/plain", "username=root"))
+        .send(post("/auth/opaque/login/start").raw("text/plain", "username=root"))
         .await;
     reply.assert_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE");
 }
@@ -124,21 +93,15 @@ async fn malformed_bodies_answer_with_the_error_envelope() {
 async fn login_signs_in_and_refuses_wrong_or_unknown_credentials_alike() {
     let app = App::start().await;
     app.root().await;
-    let reply = app
-        .send(post("/auth/login").json(json!({ "username": "ROOT", "password": PASSWORD })))
-        .await;
+    let reply = app.sign_in("ROOT", PASSWORD).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.body["data"]["user"]["username"], "root");
 
-    let wrong = app
-        .send(post("/auth/login").json(json!({ "username": "root", "password": WRONG })))
-        .await;
+    let wrong = app.sign_in("root", WRONG).await;
     wrong.assert_error(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS");
     assert_eq!(wrong.body["error"], "Invalid username or password.");
     assert_eq!(wrong.headers["www-authenticate"], "Bearer");
-    let unknown = app
-        .send(post("/auth/login").json(json!({ "username": "nobody", "password": WRONG })))
-        .await;
+    let unknown = app.sign_in("nobody", WRONG).await;
     assert_eq!(unknown.status, wrong.status);
     assert_eq!(unknown.body, wrong.body);
 }
@@ -265,32 +228,11 @@ async fn password_change_checks_the_current_password_and_revokes_other_sessions(
     let current = app.root().await;
     let other = app.login("root").await;
 
-    let wrong = app
-        .send(
-            post("/auth/password")
-                .token(&current)
-                .json(json!({ "current": WRONG, "new": "a brand new password" })),
-        )
-        .await;
+    let wrong = app.change(&current, WRONG, "a brand new password").await;
     wrong.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
     assert_eq!(wrong.body["field"], "current");
-    let weak = app
-        .send(
-            post("/auth/password")
-                .token(&current)
-                .json(json!({ "current": PASSWORD, "new": "short" })),
-        )
-        .await;
-    weak.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
-    assert_eq!(weak.body["field"], "new");
 
-    let reply = app
-        .send(
-            post("/auth/password")
-                .token(&current)
-                .json(json!({ "current": PASSWORD, "new": "a brand new password" })),
-        )
-        .await;
+    let reply = app.change(&current, PASSWORD, "a brand new password").await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     assert_eq!(
         app.send(get("/auth/me").token(&current)).await.status,
@@ -299,15 +241,8 @@ async fn password_change_checks_the_current_password_and_revokes_other_sessions(
     app.send(get("/auth/me").token(&other))
         .await
         .assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
-    let old = app
-        .send(post("/auth/login").json(json!({ "username": "root", "password": PASSWORD })))
-        .await;
+    let old = app.sign_in("root", PASSWORD).await;
     old.assert_error(StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS");
-    let new = app
-        .send(post("/auth/login").json(json!({
-            "username": "root",
-            "password": "a brand new password",
-        })))
-        .await;
+    let new = app.sign_in("root", "a brand new password").await;
     assert_eq!(new.status, StatusCode::OK);
 }

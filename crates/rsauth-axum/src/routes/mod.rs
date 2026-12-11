@@ -19,7 +19,6 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
-mod password;
 mod sessions;
 mod vault;
 mod webauthn;
@@ -27,7 +26,7 @@ mod webauthn;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use rsauth_core::{PasswordProtocol, Role};
+use rsauth_core::Role;
 use utoipa::openapi::OpenApi;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
@@ -52,17 +51,13 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Every method, signed-in users: `PATCH /auth/me`; pending accounts too: `GET /auth/me`.
 /// - Every method, administrators: `GET /admin/users`, `GET`, `PATCH`, and `DELETE
 ///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
-/// - Password sign-in: `POST /auth/register` and `POST /auth/login` (public, rate limited),
-///   `POST /auth/password`, and for administrators `POST /admin/users` (temporary password) and
-///   `POST /admin/users/{id}/unlock`. While `AUTH_PASSWORD_PROTOCOL` is `opaque`, the classic
-///   ones (and a new password in `PATCH /admin/users/{id}`) answer `403` (`PROTOCOL_DISABLED`).
-/// - OPAQUE, while `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`: `POST /auth/opaque/login/start`,
+/// - Password sign-in, always over OPAQUE: `POST /auth/opaque/login/start`,
 ///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`,
 ///   `POST /auth/opaque/register/finish`, `POST /auth/opaque/enroll/start`, and
 ///   `POST /auth/opaque/enroll/finish` (public, rate limited), `POST /auth/opaque/password/start`
-///   and `POST /auth/opaque/password/finish` (signed in), for administrators
-///   `POST /admin/users/invite` and `POST /admin/users/{id}/enroll`, and while it is `both`,
-///   `POST /auth/opaque/upgrade/start` and `POST /auth/opaque/upgrade/finish` (signed in).
+///   and `POST /auth/opaque/password/finish` (signed in), and for administrators
+///   `POST /admin/users/invite`, `POST /admin/users/{id}/enroll`, and
+///   `POST /admin/users/{id}/unlock`.
 /// - Password, OpenID Connect, or email sign-in (the methods that issue sessions): `POST /auth/logout`
 ///   (pending accounts too), `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, and
 ///   `POST /auth/sessions/revoke-others`.
@@ -92,7 +87,7 @@ pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let password = state.auth().password().is_some();
+    let password = state.auth().opaque().is_some();
     let sessions = state.auth().session_service().is_some();
     let limited = || middleware::from_fn_with_state(state.clone(), limit);
 
@@ -105,18 +100,13 @@ where
         .routes(routes!(admin::approve));
     let router = setups(&state);
     if password {
-        public = public
-            .routes(routes!(password::register))
-            .routes(routes!(password::login));
+        let (opaque_public, opaque_signed_in) = opaque_routes();
+        public = public.merge(opaque_public);
+        signed_in = signed_in.merge(opaque_signed_in);
         admin = admin
-            .routes(routes!(admin::create))
+            .routes(routes!(admin::invite))
+            .routes(routes!(admin::enroll))
             .routes(routes!(admin::unlock));
-        if state.auth().opaque().is_some() {
-            admin = admin
-                .routes(routes!(admin::invite))
-                .routes(routes!(admin::enroll));
-        }
-        signed_in = signed_in.routes(routes!(password::change_password));
     }
     if sessions {
         pending = pending.routes(routes!(sessions::logout));
@@ -157,11 +147,6 @@ fn optional_routes(
     if auth.oidc().is_some() {
         public = public.routes(routes!(oidc::session));
     }
-    if auth.opaque().is_some() {
-        let (opaque_public, opaque_signed_in) = opaque_routes(auth.config().password_protocol());
-        public = public.merge(opaque_public);
-        signed_in = signed_in.merge(opaque_signed_in);
-    }
     if auth.vault().is_some() {
         signed_in = signed_in.merge(vault_routes());
     }
@@ -192,11 +177,9 @@ fn optional_routes(
     (public, signed_in, enrollment)
 }
 
-/// The routes of OPAQUE: the public sign-in and registration, and the signed-in password change
-/// (and, while both protocols run, the move of a classic account).
-fn opaque_routes(
-    protocol: PasswordProtocol,
-) -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
+/// The routes of password sign-in over OPAQUE: the public sign-in, registration, and enrollment,
+/// and the signed-in password change.
+fn opaque_routes() -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
     let public = OpenApiRouter::default()
         .routes(routes!(opaque::login_start))
         .routes(routes!(opaque::login_finish))
@@ -204,14 +187,9 @@ fn opaque_routes(
         .routes(routes!(opaque::register_finish))
         .routes(routes!(opaque::enroll_start))
         .routes(routes!(opaque::enroll_finish));
-    let mut signed_in = OpenApiRouter::default()
+    let signed_in = OpenApiRouter::default()
         .routes(routes!(opaque::password_start))
         .routes(routes!(opaque::password_finish));
-    if protocol.classic() {
-        signed_in = signed_in
-            .routes(routes!(opaque::upgrade_start))
-            .routes(routes!(opaque::upgrade_finish));
-    }
     (public, signed_in)
 }
 
@@ -308,8 +286,8 @@ fn document(openapi: &mut OpenApi) {
                 HttpBuilder::new()
                     .scheme(HttpAuthScheme::Bearer)
                     .description(Some(
-                        "Session token from `POST /auth/login`, `POST /auth/register`, \
-                         `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/finish`, \
+                        "Session token from `POST /auth/opaque/login/finish`, \
+                         `POST /auth/opaque/register/finish`, \
                          `POST /auth/oidc/session`, or `POST /auth/email/verify`, or a \
                          Microsoft Entra ID access token, depending on the enabled sign-in \
                          methods.",

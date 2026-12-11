@@ -264,9 +264,8 @@ async fn plus_addressed_variants_share_the_limit(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn limits_address_changes_per_account(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let emails = SqlxEmailRepository::new(pool.clone());
-    let alice = create(&users, "alice", Role::User).await;
+    let alice = create(&pool, "alice", Role::User).await;
     let change = |address: &str, seed: u8| Challenge {
         purpose: Purpose::Change,
         user_id: Some(alice.id),
@@ -361,9 +360,8 @@ async fn concurrent_redemptions_succeed_once(pool: PgPool) {
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
 #[ignore = "requires Postgres: run make test-db"]
 async fn finds_accounts_by_verified_email_only(pool: PgPool) {
-    let users = SqlxUserRepository::new(pool.clone());
     let emails = SqlxEmailRepository::new(pool.clone());
-    let alice = create(&users, "alice", Role::User).await;
+    let alice = create(&pool, "alice", Role::User).await;
     sqlx::query("UPDATE auth.users SET email = $2 WHERE id = $1")
         .bind(alice.id.as_uuid())
         .bind(JANE)
@@ -382,7 +380,7 @@ async fn finds_accounts_by_verified_email_only(pool: PgPool) {
         .expect("read");
     assert_eq!(found.map(|user| user.id), Some(alice.id));
     // Another account cannot verify the same address, in any letter case.
-    let bob = create(&users, "bob", Role::User).await;
+    let bob = create(&pool, "bob", Role::User).await;
     let error = emails
         .verify(bob.id, &email(JANE), at(2))
         .await
@@ -448,7 +446,7 @@ async fn enrolls_one_account_per_address(pool: PgPool) {
 async fn change_challenges_belong_to_their_account(pool: PgPool) {
     let users = SqlxUserRepository::new(pool.clone());
     let emails = SqlxEmailRepository::new(pool.clone());
-    let alice = create(&users, "alice", Role::User).await;
+    let alice = create(&pool, "alice", Role::User).await;
     let change = Challenge {
         purpose: Purpose::Change,
         user_id: Some(alice.id),
@@ -502,7 +500,6 @@ async fn signs_in_and_sets_up_by_email_end_to_end(pool: PgPool) {
     let ports = Ports::new(
         Arc::new(SqlxUserRepository::new(pool.clone())),
         Arc::new(SqlxSessionRepository::new(pool.clone())),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )

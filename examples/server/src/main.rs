@@ -185,8 +185,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
-    use rsauth::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
-    use rsauth::{AuthMethod, MicrosoftConfig, OidcConfig};
+    use rsauth::testing::{FAKE_ISSUER, FAKE_TENANT, FakeOpaque, FakeVerifier, Fakes};
+    use rsauth::{AuthMethod, MicrosoftConfig, OidcConfig, base64url};
     use serde_json::{Value, json};
 
     const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
@@ -197,6 +197,7 @@ mod tests {
     async fn example() -> Router {
         let config = AuthConfig::builder()
             .setup_token(SETUP)
+            .opaque_setup(Fakes::SETUP)
             .build()
             .expect("valid config");
         let auth = RsAuth::builder()
@@ -206,6 +207,14 @@ mod tests {
             .await
             .expect("built");
         app(&auth)
+    }
+
+    /// A JSON `POST` to `path`.
+    fn post(path: &str, body: &Value) -> Request<Body> {
+        Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("valid request")
     }
 
     async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -242,18 +251,25 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["code"], "UNAUTHORIZED");
 
-        let register = Request::post("/api/auth/register")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "username": "root",
-                    "password": "correct horse battery",
-                    "displayName": "Root",
-                    "setupToken": SETUP,
-                })
-                .to_string(),
-            ))
-            .expect("valid request");
+        // OPAQUE registration with the fakes' messages; a real client runs the protocol.
+        let start = post(
+            "/api/auth/opaque/register/start",
+            &json!({
+                "username": "root",
+                "registrationRequest": base64url::encode(&FakeOpaque::request()),
+            }),
+        );
+        let (status, body) = send(&router, start).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let register = post(
+            "/api/auth/opaque/register/finish",
+            &json!({
+                "registration": body["data"]["registration"],
+                "displayName": "Root",
+                "setupToken": SETUP,
+                "registrationRecord": base64url::encode(&FakeOpaque::upload("correct horse battery")),
+            }),
+        );
         let (status, body) = send(&router, register).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let token = body["data"]["token"].as_str().expect("token");
@@ -306,7 +322,7 @@ mod tests {
         let (status, body) = send(&router, call("/api/widgets")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "ACCOUNT_PENDING");
-        let (status, _) = send(&router, call("/api/auth/login")).await;
+        let (status, _) = send(&router, call("/api/auth/opaque/login/start")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "password sign-in is off");
     }
 
@@ -419,7 +435,11 @@ mod tests {
         let (status, body) = send(&example().await, request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["info"]["title"], "example-server");
-        for path in ["/api/auth/login", "/api/admin/users", "/api/widgets"] {
+        for path in [
+            "/api/auth/opaque/login/start",
+            "/api/admin/users",
+            "/api/widgets",
+        ] {
             assert!(body["paths"][path].is_object(), "{path} missing");
         }
         assert!(body["components"]["securitySchemes"]["bearerAuth"].is_object());

@@ -1,5 +1,5 @@
 //! `AuthService`: what every sign-in method shares. It holds the services of the enabled methods
-//! ([`PasswordService`], [`MicrosoftService`], [`OidcService`], [`EmailService`]) and nothing of the others, plus
+//! ([`OpaqueService`] for passwords, [`MicrosoftService`], [`OidcService`], [`EmailService`]) and nothing of the others, plus
 //! the [`SessionService`] while a method that issues sessions is enabled. It sends each bearer
 //! token to the one place that issues tokens of its shape, and serves what does not depend on the
 //! method: setup status, the caller's account, approval of pending accounts, and account reads
@@ -8,28 +8,26 @@
 use std::sync::Arc;
 
 use crate::config::AuthConfig;
-use crate::entities::{Principal, Session, User, UserPatch};
+use crate::entities::{Principal, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
 use crate::services::email::EmailService;
 use crate::services::guard::LoginGuard;
-use crate::services::inputs::{OidcProvider, Registration, SetupStatus, SignedIn};
+use crate::services::inputs::{OidcProvider, SetupStatus};
 use crate::services::mfa::MfaService;
 use crate::services::microsoft::MicrosoftService;
 use crate::services::oidc::OidcService;
 use crate::services::opaque::OpaqueService;
-use crate::services::password::PasswordService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
 use crate::services::vault::VaultService;
-use crate::values::{AuthMethod, ClientInfo, DisplayName, Password, SessionId, UserId};
+use crate::values::{AuthMethod, DisplayName, UserId};
 
 pub struct AuthService {
     users: Arc<dyn UserRepository>,
     clock: Arc<dyn Clock>,
     config: AuthConfig,
     sessions: Option<Arc<SessionService>>,
-    password: Option<Arc<PasswordService>>,
     opaque: Option<Arc<OpaqueService>>,
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
@@ -40,7 +38,8 @@ pub struct AuthService {
 
 impl AuthService {
     /// Starts the services of the enabled sign-in methods ([`AuthConfig::methods`]) and only
-    /// those: password sign-in computes its dummy hash here, Microsoft sign-in needs
+    /// those: password sign-in (OPAQUE) needs [`Ports::opaque_records`], [`Ports::opaque`], and
+    /// `AUTH_OPAQUE_SETUP`, Microsoft sign-in needs
     /// [`Ports::microsoft`] and [`Ports::identities`], and OpenID Connect sign-in [`Ports::oidc`],
     /// [`Ports::identities`], and [`Ports::replays`], and email sign-in [`Ports::emails`],
     /// [`Ports::mailer`], and [`Ports::keyed`]. The vault (`AUTH_VAULT`) needs [`Ports::vaults`] and
@@ -95,45 +94,29 @@ impl AuthService {
         } else {
             None
         };
-        let (password, opaque) = match &sessions {
+        let opaque = match &sessions {
             Some(sessions) if config.enabled(AuthMethod::Password) => {
-                // One guard: the lockout and the per-IP failures count both protocols.
                 let guard = Arc::new(LoginGuard::new(
                     ports.users.clone(),
                     ports.clock.clone(),
                     &config,
                 ));
-                let opaque = if config.password_protocol().opaque() {
-                    Some(Arc::new(OpaqueService::new(
-                        ports.clone(),
-                        config.clone(),
-                        guard.clone(),
-                        setup.clone(),
-                        sessions.clone(),
-                        mfa.clone(),
-                    )?))
-                } else {
-                    None
-                };
-                let service = PasswordService::new(
+                Some(Arc::new(OpaqueService::new(
                     ports.clone(),
                     config.clone(),
                     guard,
                     setup,
                     sessions.clone(),
                     mfa.clone(),
-                )
-                .await?;
-                (Some(Arc::new(service)), opaque)
+                )?))
             }
-            _ => (None, None),
+            _ => None,
         };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
             config,
             sessions,
-            password,
             opaque,
             microsoft,
             oidc,
@@ -147,13 +130,8 @@ impl AuthService {
         &self.config
     }
 
-    /// Password sign-in and its sessions, while `password` is enabled.
-    pub fn password(&self) -> Option<&Arc<PasswordService>> {
-        self.password.as_ref()
-    }
-
-    /// Password sign-in with OPAQUE (ADR-011), while `password` is enabled and
-    /// `AUTH_PASSWORD_PROTOCOL` is `opaque` or `both`.
+    /// Password sign-in with OPAQUE (ADR-011: registration, sign-in, password changes, and
+    /// enrollments), while `password` is enabled.
     pub fn opaque(&self) -> Option<&Arc<OpaqueService>> {
         self.opaque.as_ref()
     }
@@ -195,12 +173,8 @@ impl AuthService {
     pub async fn setup_status(&self) -> AuthResult<SetupStatus> {
         Ok(SetupStatus {
             needs_setup: self.users.administrators().await? == 0,
-            registration_open: self.password.is_some() && self.config.registration_open(),
+            registration_open: self.opaque.is_some() && self.config.registration_open(),
             methods: self.config.methods().to_vec(),
-            password_protocol: self
-                .password
-                .is_some()
-                .then(|| self.config.password_protocol()),
             oidc: self.config.oidc().map(|oidc| OidcProvider {
                 name: oidc.name().to_owned(),
                 issuer: oidc.issuer().to_owned(),
@@ -305,14 +279,13 @@ impl AuthService {
     /// longer count, expired email challenges, the records of exchanged OpenID Connect ID tokens
     /// that no longer count, and (while `AUTH_MFA` is on) expired second-step challenges, stale
     /// unconfirmed authenticators, and second-step failures that never locked and no longer
-    /// count, and (while the password protocol includes OPAQUE) expired OPAQUE states; returns
+    /// count, and (while password sign-in is on) expired OPAQUE states and enrollments; returns
     /// how many rows in all. Applications call it periodically (hourly is
     /// plenty).
     pub async fn purge(&self) -> AuthResult<u64> {
-        let purged = match (&self.password, &self.sessions) {
-            (Some(password), _) => password.purge().await?,
-            (None, Some(sessions)) => sessions.purge().await?,
-            (None, None) => 0,
+        let purged = match &self.sessions {
+            Some(sessions) => sessions.purge().await?,
+            None => 0,
         };
         let challenges = match &self.email {
             Some(email) => email.purge().await?,
@@ -331,76 +304,6 @@ impl AuthService {
             None => 0,
         };
         Ok(purged + challenges + exchanges + second + states)
-    }
-
-    fn password_method(&self) -> AuthResult<&PasswordService> {
-        self.password.as_deref().ok_or(AuthError::MethodDisabled {
-            method: AuthMethod::Password.as_str(),
-        })
-    }
-
-    /// See [`PasswordService::register`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn register(
-        &self,
-        input: Registration,
-        setup_token: Option<&str>,
-        client: &ClientInfo,
-    ) -> AuthResult<SignedIn> {
-        self.password_method()?
-            .register(input, setup_token, client)
-            .await
-    }
-
-    /// See [`PasswordService::login`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn login(
-        &self,
-        username: &str,
-        password: String,
-        client: &ClientInfo,
-    ) -> AuthResult<SignedIn> {
-        self.password_method()?
-            .login(username, password, client)
-            .await
-    }
-
-    /// See [`PasswordService::logout`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn logout(&self, principal: &Principal) -> AuthResult<()> {
-        self.password_method()?.logout(principal).await
-    }
-
-    /// See [`PasswordService::change_password`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn change_password(
-        &self,
-        principal: &Principal,
-        current: String,
-        new: Password,
-        client: &ClientInfo,
-    ) -> AuthResult<()> {
-        self.password_method()?
-            .change_password(principal, current, new, client)
-            .await
-    }
-
-    /// See [`PasswordService::sessions`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn sessions(&self, principal: &Principal) -> AuthResult<Vec<Session>> {
-        self.password_method()?.sessions(principal).await
-    }
-
-    /// See [`PasswordService::revoke`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn revoke(&self, principal: &Principal, id: SessionId) -> AuthResult<()> {
-        self.password_method()?.revoke(principal, id).await
-    }
-
-    /// See [`PasswordService::revoke_others`].
-    #[deprecated(note = "use `AuthService::password()` (`RsAuth::password()`)")]
-    pub async fn revoke_others(&self, principal: &Principal) -> AuthResult<u64> {
-        self.password_method()?.revoke_others(principal).await
     }
 }
 

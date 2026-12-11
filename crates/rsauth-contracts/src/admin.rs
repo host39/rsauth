@@ -1,5 +1,5 @@
-//! DTOs for the `/admin/users` routes: list, create, update, and (under OPAQUE) invitations and
-//! resets to an enrollment. Every route needs the `administrator` role.
+//! DTOs for the `/admin/users` routes: list, update, invitations, and resets to an enrollment.
+//! Every route needs the `administrator` role.
 
 use std::fmt;
 
@@ -9,7 +9,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::user::{UserResponse, UserRole};
 
-/// What `Debug` prints instead of a password.
+/// What `Debug` prints instead of a secret.
 const REDACTED: &str = "***";
 
 /// Query of `GET /admin/users`: accounts ordered by username, one page at a time.
@@ -26,35 +26,7 @@ pub struct ListUsersQuery {
     pub limit: Option<u32>,
 }
 
-/// `POST /admin/users`: an account with a temporary password.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase")]
-#[schema(as = rsauth::CreateUserRequest)]
-pub struct CreateUserRequest {
-    /// 3 to 32 letters, digits, or underscores.
-    pub username: String,
-    /// 1 to 80 characters.
-    pub display_name: String,
-    /// 12 to 256 bytes. Share it with the person, who should change it after signing in.
-    pub temporary_password: String,
-    pub role: UserRole,
-}
-
-impl fmt::Debug for CreateUserRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CreateUserRequest")
-            .field("username", &self.username)
-            .field("display_name", &self.display_name)
-            .field("temporary_password", &REDACTED)
-            .field("role", &self.role)
-            .finish()
-    }
-}
-
-/// `POST /admin/users/invite`, while the server runs OPAQUE (`AUTH_PASSWORD_PROTOCOL` is
-/// `opaque` or `both`): an account without a password, which the person sets with the
+/// `POST /admin/users/invite`: an account without a password, which the person sets with the
 /// enrollment in the answer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -97,8 +69,9 @@ impl fmt::Debug for EnrollmentResponse {
 }
 
 /// `PATCH /admin/users/{id}`: every field is optional and only the given ones change. Any change
-/// signs the account out everywhere; a new password also clears a lockout.
-#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+/// signs the account out everywhere. A new password is an enrollment
+/// (`POST /admin/users/{id}/enroll`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export, optional_fields))]
 #[serde(rename_all = "camelCase")]
 #[schema(as = rsauth::UpdateUserRequest)]
@@ -110,21 +83,6 @@ pub struct UpdateUserRequest {
     pub role: Option<UserRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
-    /// A new password (12 to 256 bytes); also unlocks the account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-}
-
-impl fmt::Debug for UpdateUserRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UpdateUserRequest")
-            .field("display_name", &self.display_name)
-            .field("role", &self.role)
-            .field("disabled", &self.disabled)
-            .field("password", &self.password.as_ref().map(|_| REDACTED))
-            .finish()
-    }
 }
 
 #[cfg(test)]
@@ -139,24 +97,10 @@ mod tests {
         assert_eq!(request.role, Some(UserRole::Manager));
         assert_eq!(request.disabled, Some(true));
         assert_eq!(request.display_name, None);
-        assert_eq!(request.password, None);
         assert_eq!(
             serde_json::to_value(UpdateUserRequest::default()).expect("serializes"),
             serde_json::json!({})
         );
-    }
-
-    #[test]
-    fn create_reads_camel_case() {
-        let request: CreateUserRequest = serde_json::from_value(serde_json::json!({
-            "username": "bob",
-            "displayName": "Bob",
-            "temporaryPassword": "a temporary password",
-            "role": "user",
-        }))
-        .expect("valid body");
-        assert_eq!(request.temporary_password, "a temporary password");
-        assert_eq!(request.role, UserRole::User);
     }
 
     #[test]
@@ -190,21 +134,5 @@ mod tests {
         assert_eq!(json["enrollment"], "secret-enrollment");
         assert_eq!(json["expiresAt"], "1970-01-01T00:00:00Z");
         assert!(!format!("{response:?}").contains("secret"));
-    }
-
-    #[test]
-    fn debug_hides_passwords() {
-        let create = CreateUserRequest {
-            username: "bob".to_owned(),
-            display_name: "Bob".to_owned(),
-            temporary_password: "secret-password".to_owned(),
-            role: UserRole::User,
-        };
-        let update = UpdateUserRequest {
-            password: Some("secret-password".to_owned()),
-            ..UpdateUserRequest::default()
-        };
-        let printed = format!("{create:?} {update:?}");
-        assert!(!printed.contains("secret"), "{printed}");
     }
 }

@@ -119,7 +119,7 @@ impl UserPatch {
     }
 }
 
-/// What `PasswordService::register` decided before the repository lock: whether open
+/// What `OpaqueService::register_finish` decided before the repository lock: whether open
 /// registration is on and whether the caller presented the right setup token. The repository
 /// counts the active administrators again inside its lock and calls [`RegisterPolicy::decide`],
 /// so two concurrent first registrations produce exactly one administrator.

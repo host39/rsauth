@@ -1,7 +1,7 @@
 //! The second step racing a change to the account: a password change, a reset, or a disabled
 //! account that lands after the second step checked the sign-in but before its session is
 //! stored. The change revokes the account's sessions before the new one exists, so the second
-//! step must withdraw it itself, as `PasswordService::confirm` does for one-step sign-in.
+//! step must withdraw it itself, as `OpaqueService::login_finish` does for one-step sign-in.
 
 use std::sync::{Arc, Mutex};
 
@@ -9,13 +9,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::{AuthConfig, MfaConfig, WebAuthnConfig};
-use crate::entities::{Session, User, UserPatch};
+use crate::entities::{NewRecord, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
-use crate::ports::{Clock, MfaRepository, Ports, SessionRepository, UserRepository};
+use crate::ports::{
+    Clock, MfaRepository, OpaqueRepository, Ports, SessionRepository, UserRepository,
+};
 use crate::services::fixture::{Harness, PASSWORD, SETUP, client};
 use crate::services::mfa::MfaService;
 use crate::services::{AdminService, AuthService, SignIn};
-use crate::testing::{FakeClock, FakeKeys, Fakes, MemoryStore};
+use crate::testing::{FakeClock, FakeKeys, FakeOpaque, Fakes, MemoryStore};
 use crate::totp;
 use crate::values::{Role, SessionId, TokenHash, UserId};
 
@@ -53,14 +55,16 @@ impl Racing {
         let now = self.clock.now();
         match change {
             Change::Password => {
-                UserRepository::set_password(
-                    self.store.as_ref(),
-                    user,
-                    "replaced-hash".to_owned(),
-                    now,
-                )
-                .await
-                .expect("replaced");
+                let record = NewRecord {
+                    suite: FakeOpaque::SUITE.to_owned(),
+                    server_key: "replaced".to_owned(),
+                    identifier: b"replaced".to_vec(),
+                    record: FakeOpaque::upload("a replaced password"),
+                    at: now,
+                };
+                OpaqueRepository::save(self.store.as_ref(), user, record)
+                    .await
+                    .expect("replaced");
             }
             Change::Disable => {
                 let patch = UserPatch {
@@ -138,6 +142,7 @@ async fn setup(keys: bool) -> (Harness, Arc<MfaService>, Arc<Racing>) {
     let config = AuthConfig::builder()
         .mfa(settings.build().expect("valid settings"))
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .build()
         .expect("valid config");
     let fakes = Fakes::new();
@@ -152,12 +157,12 @@ async fn setup(keys: bool) -> (Harness, Arc<MfaService>, Arc<Racing>) {
     };
     let admin = AdminService::new(ports.clone(), &config);
     let auth = AuthService::new(ports, config).await.expect("starts");
-    let password = auth.password().expect("password sign-in").clone();
+    let opaque = auth.opaque().expect("password sign-in").clone();
     let mfa = auth.mfa().expect("two-factor on").clone();
     let harness = Harness {
         fakes,
         auth,
-        password,
+        opaque,
         admin,
     };
     (harness, mfa, racing)
@@ -165,8 +170,7 @@ async fn setup(keys: bool) -> (Harness, Arc<MfaService>, Arc<Racing>) {
 
 async fn sign_in(harness: &Harness, username: &str) -> SignIn {
     harness
-        .password
-        .sign_in(username, PASSWORD.to_owned(), &client())
+        .sign_in(username, PASSWORD)
         .await
         .expect("correct password")
 }

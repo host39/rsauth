@@ -1,4 +1,5 @@
-//! `/admin/users`: account administration, administrators only.
+//! `/admin/users`: account administration, administrators only; new passwords come only
+//! through enrollments.
 
 use axum::http::StatusCode;
 use serde_json::json;
@@ -10,16 +11,22 @@ async fn administrators_create_list_get_update_unlock_and_delete_accounts() {
     let app = App::start().await;
     let root = app.root().await;
     let created = app
-        .send(post("/admin/users").token(&root).json(json!({
+        .send(post("/admin/users/invite").token(&root).json(json!({
             "username": "Alice",
             "displayName": "Alice A.",
-            "temporaryPassword": PASSWORD,
             "role": "manager",
         })))
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-    assert_eq!(created.body["data"]["role"], "manager");
-    let id = created.body["data"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(created.body["data"]["user"]["role"], "manager");
+    let id = created.body["data"]["user"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let enrolled = app
+        .enroll(&created.body["data"]["enrollment"], PASSWORD)
+        .await;
+    assert_eq!(enrolled.status, StatusCode::NO_CONTENT, "{}", enrolled.body);
     app.create(&root, "bob", "user").await;
 
     let page = app
@@ -59,7 +66,7 @@ async fn administrators_create_list_get_update_unlock_and_delete_accounts() {
     app.send(get("/auth/me").token(&alice))
         .await
         .assert_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
-    app.send(post("/auth/login").json(json!({ "username": "alice", "password": PASSWORD })))
+    app.sign_in("alice", PASSWORD)
         .await
         .assert_error(StatusCode::FORBIDDEN, "FORBIDDEN");
 
@@ -81,34 +88,25 @@ async fn administrators_create_list_get_update_unlock_and_delete_accounts() {
 }
 
 #[tokio::test]
-async fn a_password_reset_lets_the_user_sign_in_with_it() {
+async fn a_new_enrollment_lets_the_user_set_a_password() {
     let app = App::start().await;
     let root = app.root().await;
     let id = app.create(&root, "alice", "user").await;
     let reply = app
-        .send(
-            patch(&format!("/admin/users/{id}"))
-                .token(&root)
-                .json(json!({ "password": "a reset password" })),
-        )
+        .send(post(&format!("/admin/users/{id}/enroll")).token(&root))
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    let login = app
-        .send(post("/auth/login").json(json!({
-            "username": "alice",
-            "password": "a reset password",
-        })))
+    assert_eq!(reply.body["data"]["user"]["username"], "alice");
+    let enrolled = app
+        .enroll(&reply.body["data"]["enrollment"], "a reset password")
         .await;
-    assert_eq!(login.status, StatusCode::OK);
-    let weak = app
-        .send(
-            patch(&format!("/admin/users/{id}"))
-                .token(&root)
-                .json(json!({ "password": "short" })),
-        )
+    assert_eq!(enrolled.status, StatusCode::NO_CONTENT, "{}", enrolled.body);
+    let login = app.sign_in("alice", "a reset password").await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.body);
+    let unknown = app
+        .send(post("/admin/users/00000000-0000-0000-0000-000000000000/enroll").token(&root))
         .await;
-    weak.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
-    assert_eq!(weak.body["field"], "password");
+    unknown.assert_error(StatusCode::NOT_FOUND, "ENTITY_NOT_FOUND");
 }
 
 #[tokio::test]
@@ -119,18 +117,18 @@ async fn non_administrators_get_403_on_every_admin_route() {
     let manager = app.login("manny").await;
     let calls = [
         get("/admin/users"),
-        post("/admin/users").json(json!({
+        post("/admin/users/invite").json(json!({
             "username": "eve",
             "displayName": "Eve",
-            "temporaryPassword": PASSWORD,
             "role": "administrator",
         })),
+        post(&format!("/admin/users/{id}/enroll")),
         get(&format!("/admin/users/{id}")),
         patch(&format!("/admin/users/{id}")).json(json!({ "role": "administrator" })),
         post(&format!("/admin/users/{id}/unlock")),
         delete(&format!("/admin/users/{id}")),
         // The role check comes before the body is read.
-        post("/admin/users").raw("application/json", "{ not json"),
+        post("/admin/users/invite").raw("application/json", "{ not json"),
     ];
     for call in calls {
         let reply = app.send(call.token(&manager)).await;
@@ -162,33 +160,21 @@ async fn the_last_administrator_stays() {
 }
 
 #[tokio::test]
-async fn create_validates_and_refuses_taken_usernames() {
+async fn invite_validates_and_refuses_taken_usernames() {
     let app = App::start().await;
     let root = app.root().await;
     let taken = app
-        .send(post("/admin/users").token(&root).json(json!({
+        .send(post("/admin/users/invite").token(&root).json(json!({
             "username": "ROOT",
             "displayName": "Another root",
-            "temporaryPassword": PASSWORD,
             "role": "user",
         })))
         .await;
     taken.assert_error(StatusCode::CONFLICT, "USERNAME_TAKEN");
-    let weak = app
-        .send(post("/admin/users").token(&root).json(json!({
-            "username": "alice",
-            "displayName": "Alice",
-            "temporaryPassword": "short",
-            "role": "user",
-        })))
-        .await;
-    weak.assert_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR");
-    assert_eq!(weak.body["field"], "temporaryPassword");
     let role = app
-        .send(post("/admin/users").token(&root).json(json!({
+        .send(post("/admin/users/invite").token(&root).json(json!({
             "username": "alice",
             "displayName": "Alice",
-            "temporaryPassword": PASSWORD,
             "role": "owner",
         })))
         .await;

@@ -1,8 +1,8 @@
 //! `OpaqueService` rules (ADR-011), with the transparent `FakeOpaque` as the protocol: sign-in in
 //! two round trips, unknown usernames answered like real ones, failures counted from the start
 //! (abandoned starts too) and locked at the threshold, single-use states that expire, the second
-//! factor after a proven password, registration, password changes, the move from classic, and
-//! the protocols that seal one another off.
+//! factor after a proven password, registration, password changes, enrollments, and the sealed
+//! ports while password sign-in is off.
 
 use std::sync::Arc;
 
@@ -10,14 +10,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
-use crate::config::{AuthConfig, AuthConfigBuilder, MfaConfig, PasswordProtocol};
+use crate::config::{AuthConfig, AuthConfigBuilder, EmailConfig, MfaConfig};
 use crate::entities::{Lockout, OpaqueEnrollment};
-use crate::ports::{Clock, OpaqueRepository, TokenIssuer, UserRepository};
-use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, client_at, registration};
-use crate::services::{AdminService, AuthService, Invitee, MfaService, NewAccount, UserChanges};
+use crate::ports::{Clock, OpaqueRepository, TokenIssuer};
+use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, client_at};
+use crate::services::{AdminService, AuthService, Invitee, MfaService, UserChanges};
 use crate::testing::{FakeOpaque, Fakes};
 use crate::totp;
-use crate::values::{Assurance, Password, TokenHash};
+use crate::values::{Assurance, TokenHash};
 
 const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -25,14 +25,12 @@ fn setup() -> String {
     base64::encode(&[5; 128])
 }
 
-fn config(protocol: PasswordProtocol) -> AuthConfigBuilder {
-    AuthConfig::builder()
-        .password_protocol(protocol)
-        .opaque_setup(setup())
+fn config() -> AuthConfigBuilder {
+    AuthConfig::builder().opaque_setup(setup())
 }
 
-async fn harness(protocol: PasswordProtocol) -> (Harness, Arc<OpaqueService>) {
-    with(config(protocol)).await
+async fn harness() -> (Harness, Arc<OpaqueService>) {
+    with(config()).await
 }
 
 async fn with(config: AuthConfigBuilder) -> (Harness, Arc<OpaqueService>) {
@@ -88,7 +86,7 @@ fn session(outcome: SignIn) -> SignedIn {
 
 async fn lockout(harness: &Harness, username: &str) -> Lockout {
     let username = Username::new(username).expect("valid");
-    let (user, _) = UserRepository::find(harness.fakes.store.as_ref(), &username)
+    let (user, _) = OpaqueRepository::find(harness.fakes.store.as_ref(), &username)
         .await
         .expect("reads")
         .expect("exists");
@@ -98,12 +96,11 @@ async fn lockout(harness: &Harness, username: &str) -> Lockout {
 // Registration and sign-in.
 
 #[tokio::test]
-async fn registers_and_signs_in_without_a_classic_password() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
+async fn registers_and_signs_in() {
+    let (harness, opaque) = harness().await;
     let signed = register(&opaque, "root", PASSWORD).await;
     assert_eq!(signed.user.role, Role::Administrator);
     assert_eq!(signed.session.methods, [AuthMethod::Password]);
-    assert!(harness.fakes.store.credential(signed.user.id).is_none());
     let (_, record) = OpaqueRepository::find(
         harness.fakes.store.as_ref(),
         &Username::new("ROOT").expect("valid"),
@@ -126,13 +123,11 @@ async fn registers_and_signs_in_without_a_classic_password() {
         harness.fakes.store.all_opaque_states().is_empty(),
         "states are used once"
     );
-    let status = harness.auth.setup_status().await.expect("status");
-    assert_eq!(status.password_protocol, Some(PasswordProtocol::Opaque));
 }
 
 #[tokio::test]
-async fn registration_follows_the_classic_rules() {
-    let (_, opaque) = harness(PasswordProtocol::Opaque).await;
+async fn registration_follows_the_setup_rules() {
+    let (_, opaque) = harness().await;
     let step = opaque
         .register_start("root", &FakeOpaque::request())
         .await
@@ -173,7 +168,7 @@ async fn registration_follows_the_classic_rules() {
 
 #[tokio::test]
 async fn a_taken_username_shows_at_the_finish() {
-    let (_, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (_, opaque) = with(config().registration_open(true)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .register_start("ROOT", &FakeOpaque::request())
@@ -194,7 +189,7 @@ async fn a_taken_username_shows_at_the_finish() {
 
 #[tokio::test]
 async fn malformed_messages_are_validation_errors() {
-    let (_, opaque) = harness(PasswordProtocol::Opaque).await;
+    let (_, opaque) = harness().await;
     let field = |error: AuthError| match error {
         AuthError::Validation { field, .. } => field,
         other => panic!("expected a validation error, got {other:?}"),
@@ -230,7 +225,7 @@ async fn malformed_messages_are_validation_errors() {
 
 #[tokio::test]
 async fn unknown_usernames_get_the_same_answer_and_fail_the_same_way() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
+    let (harness, opaque) = harness().await;
     register(&opaque, "root", PASSWORD).await;
     let known = opaque
         .login_start("root", &FakeOpaque::request(), &client())
@@ -270,19 +265,24 @@ async fn unknown_usernames_get_the_same_answer_and_fail_the_same_way() {
 
 #[tokio::test]
 async fn accounts_without_a_record_answer_like_unknown_usernames() {
-    let (harness, opaque) = harness(PasswordProtocol::Both).await;
-    // A classic account, not moved to OPAQUE yet.
-    harness.root().await;
-    let error = login(&opaque, "root", PASSWORD)
+    let (harness, opaque) = harness().await;
+    // An invited account that has not enrolled yet.
+    let root = harness.root().await;
+    harness
+        .admin
+        .invite(&root, invitee("user"))
+        .await
+        .expect("invited");
+    let error = login(&opaque, "user", PASSWORD)
         .await
         .expect_err("no record");
     assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-    assert_eq!(lockout(&harness, "root").await.failed_count, 1);
+    assert_eq!(lockout(&harness, "user").await.failed_count, 1);
 }
 
 #[tokio::test]
 async fn every_start_counts_and_a_proven_password_gives_it_back() {
-    let config = config(PasswordProtocol::Opaque).lockout_threshold(3);
+    let config = config().lockout_threshold(3);
     let (harness, opaque) = with(config).await;
     register(&opaque, "root", PASSWORD).await;
     // Abandoned starts: the client could check its guesses against the answers alone.
@@ -303,7 +303,7 @@ async fn every_start_counts_and_a_proven_password_gives_it_back() {
 
 #[tokio::test]
 async fn the_start_that_fills_the_window_locks_until_it_proves_the_password() {
-    let config = config(PasswordProtocol::Opaque).lockout_threshold(2);
+    let config = config().lockout_threshold(2);
     let (harness, opaque) = with(config).await;
     register(&opaque, "root", PASSWORD).await;
     let error = login(&opaque, "root", WRONG).await.expect_err("wrong");
@@ -335,7 +335,7 @@ async fn the_start_that_fills_the_window_locks_until_it_proves_the_password() {
 
 #[tokio::test]
 async fn wrong_passwords_lock_with_the_doubling_durations() {
-    let config = config(PasswordProtocol::Opaque).lockout_threshold(2);
+    let config = config().lockout_threshold(2);
     let (harness, opaque) = with(config).await;
     register(&opaque, "root", PASSWORD).await;
     login(&opaque, "root", WRONG).await.expect_err("wrong");
@@ -366,7 +366,7 @@ async fn wrong_passwords_lock_with_the_doubling_durations() {
 
 #[tokio::test]
 async fn unknown_usernames_lock_like_accounts() {
-    let config = config(PasswordProtocol::Opaque).lockout_threshold(2);
+    let config = config().lockout_threshold(2);
     let (_, opaque) = with(config).await;
     login(&opaque, "ghost", WRONG).await.expect_err("unknown");
     let error = login(&opaque, "Ghost", WRONG).await.expect_err("locks");
@@ -386,7 +386,7 @@ async fn unknown_usernames_lock_like_accounts() {
 
 #[tokio::test]
 async fn starts_count_against_the_client_ip() {
-    let config = config(PasswordProtocol::Opaque).ip_failure_limit(2);
+    let config = config().ip_failure_limit(2);
     let (_, opaque) = with(config).await;
     register(&opaque, "root", PASSWORD).await;
     let attacker = client_at("203.0.113.9");
@@ -414,7 +414,7 @@ async fn starts_count_against_the_client_ip() {
 
 #[tokio::test]
 async fn states_work_once_and_expire() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) = with(config().registration_open(true)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .login_start("root", &FakeOpaque::request(), &client())
@@ -459,7 +459,7 @@ async fn states_work_once_and_expire() {
 
 #[tokio::test]
 async fn a_record_replaced_during_the_sign_in_withdraws_its_session() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
+    let (harness, opaque) = harness().await;
     let signed = register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .login_start("root", &FakeOpaque::request(), &client())
@@ -484,7 +484,7 @@ async fn a_record_replaced_during_the_sign_in_withdraws_its_session() {
 
 #[tokio::test]
 async fn disabled_accounts_fail_only_after_the_password() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) = with(config().registration_open(true)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -529,7 +529,7 @@ fn code(harness: &Harness, secret: &[u8]) -> String {
 #[tokio::test]
 async fn a_second_factor_follows_a_proven_password() {
     let mfa = MfaConfig::builder(MFA_KEY).build().expect("valid");
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).mfa(mfa)).await;
+    let (harness, opaque) = with(config().mfa(mfa)).await;
     let mfa: Arc<MfaService> = harness.auth.mfa().expect("on").clone();
     let signed = register(&opaque, "root", PASSWORD).await;
     let principal = harness.principal(&signed).await;
@@ -546,7 +546,7 @@ async fn a_second_factor_follows_a_proven_password() {
     let signed = mfa
         .verify(step.challenge.expose(), &code(&harness, &secret), &client())
         .await
-        .expect("second step passes for an account without a classic password");
+        .expect("second step passes");
     assert_eq!(
         signed.session.methods,
         [AuthMethod::Password, AuthMethod::Totp]
@@ -584,7 +584,7 @@ async fn change(
 
 #[tokio::test]
 async fn changes_the_password_after_proving_the_current_one() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
+    let (harness, opaque) = harness().await;
     let first = register(&opaque, "root", PASSWORD).await;
     let other = session(login(&opaque, "root", PASSWORD).await.expect("signs in"));
     let principal = harness.principal(&first).await;
@@ -614,7 +614,7 @@ async fn changes_the_password_after_proving_the_current_one() {
 
 #[tokio::test]
 async fn a_change_state_belongs_to_its_caller() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) = with(config().registration_open(true)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let root = harness.principal(&root).await;
@@ -644,157 +644,10 @@ async fn a_change_state_belongs_to_its_caller() {
     );
 }
 
-// Moving from classic to OPAQUE.
-
-#[tokio::test]
-async fn a_classic_account_moves_to_opaque_and_cannot_go_back() {
-    let (harness, opaque) = harness(PasswordProtocol::Both).await;
-    let signed = harness
-        .register("root")
-        .await
-        .expect("classic registration");
-    let principal = harness.principal(&signed).await;
-    let error = opaque
-        .upgrade_start(
-            &principal,
-            WRONG.to_owned(),
-            &FakeOpaque::request(),
-            &client(),
-        )
-        .await
-        .expect_err("wrong classic password");
-    assert!(
-        matches!(&error, AuthError::Validation { field, .. } if field == "current"),
-        "{error:?}"
-    );
-    let step = opaque
-        .upgrade_start(
-            &principal,
-            PASSWORD.to_owned(),
-            &FakeOpaque::request(),
-            &client(),
-        )
-        .await
-        .expect("starts");
-    opaque
-        .upgrade_finish(
-            &principal,
-            step.token.expose(),
-            &FakeOpaque::upload(PASSWORD),
-        )
-        .await
-        .expect("moved");
-    assert!(harness.fakes.store.credential(signed.user.id).is_none());
-    assert!(harness.verifies(&signed).await, "the session stays");
-    session(
-        login(&opaque, "root", PASSWORD)
-            .await
-            .expect("OPAQUE sign-in"),
-    );
-    let error = harness
-        .login("root", PASSWORD)
-        .await
-        .expect_err("no downgrade");
-    assert!(matches!(error, AuthError::InvalidCredentials), "{error:?}");
-    let error = opaque
-        .upgrade_start(
-            &principal,
-            PASSWORD.to_owned(),
-            &FakeOpaque::request(),
-            &client(),
-        )
-        .await
-        .expect_err("nothing left to move");
-    assert!(matches!(error, AuthError::Validation { .. }), "{error:?}");
-}
-
-#[tokio::test]
-async fn an_administrator_reset_under_both_replaces_the_record() {
-    let (harness, opaque) = with(config(PasswordProtocol::Both).registration_open(true)).await;
-    let root = harness.root().await;
-    let user = register(&opaque, "user", PASSWORD).await;
-    let password = Password::new("a temporary password".to_owned()).expect("valid");
-    harness
-        .admin
-        .update(&root, user.user.id, UserChanges::new().password(password))
-        .await
-        .expect("reset");
-    login(&opaque, "user", PASSWORD)
-        .await
-        .expect_err("record removed");
-    harness
-        .login("user", "a temporary password")
-        .await
-        .expect("classic temporary password");
-}
-
-#[tokio::test]
-async fn the_move_revokes_other_sessions_and_challenges() {
-    let mfa = MfaConfig::builder(MFA_KEY).build().expect("valid");
-    let (harness, opaque) = with(config(PasswordProtocol::Both).mfa(mfa)).await;
-    let mfa: Arc<MfaService> = harness.auth.mfa().expect("on").clone();
-    let first = harness
-        .register("root")
-        .await
-        .expect("classic registration");
-    let principal = harness.principal(&first).await;
-    let setup = mfa.begin(&principal).await.expect("begins");
-    let secret = decode32(&setup.secret);
-    mfa.confirm(&principal, &code(&harness, &secret), &client())
-        .await
-        .expect("confirms");
-    // A second device signs in, and a third sign-in waits at its second step.
-    harness.fakes.clock.advance(TimeDelta::seconds(30));
-    let outcome = harness
-        .password
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("proven");
-    let SignIn::MfaRequired(step) = outcome else {
-        panic!("expected a second step, got {outcome:?}");
-    };
-    let other = mfa
-        .verify(step.challenge.expose(), &code(&harness, &secret), &client())
-        .await
-        .expect("second device");
-    let outcome = harness
-        .password
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("proven");
-    assert!(matches!(outcome, SignIn::MfaRequired(_)));
-    assert!(!harness.fakes.store.all_mfa_challenges().is_empty());
-    // Right after enrollment the first session is a recent aal2 one.
-    let principal = harness.principal(&first).await;
-    let step = opaque
-        .upgrade_start(
-            &principal,
-            PASSWORD.to_owned(),
-            &FakeOpaque::request(),
-            &client(),
-        )
-        .await
-        .expect("starts");
-    opaque
-        .upgrade_finish(
-            &principal,
-            step.token.expose(),
-            &FakeOpaque::upload(PASSWORD),
-        )
-        .await
-        .expect("moved");
-    assert!(harness.verifies(&first).await, "the current session stays");
-    assert!(!harness.verifies(&other).await, "the others are revoked");
-    assert!(
-        harness.fakes.store.all_mfa_challenges().is_empty(),
-        "open challenges are revoked"
-    );
-}
-
 #[tokio::test]
 async fn a_record_replaced_before_the_second_step_gets_no_challenge() {
     let mfa = MfaConfig::builder(MFA_KEY).build().expect("valid");
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).mfa(mfa)).await;
+    let (harness, opaque) = with(config().mfa(mfa)).await;
     let mfa: Arc<MfaService> = harness.auth.mfa().expect("on").clone();
     let signed = register(&opaque, "root", PASSWORD).await;
     let principal = harness.principal(&signed).await;
@@ -828,50 +681,8 @@ async fn a_record_replaced_before_the_second_step_gets_no_challenge() {
 }
 
 #[tokio::test]
-async fn a_classic_sign_in_releases_the_opaque_starts_it_follows() {
-    let (harness, opaque) = with(config(PasswordProtocol::Both).ip_failure_limit(2)).await;
-    assert!(harness.password.upgradable());
-    harness
-        .register("root")
-        .await
-        .expect("classic registration");
-    let device = client_at("203.0.113.9");
-    // The client tries OPAQUE first: the classic account answers like an unknown one.
-    let step = opaque
-        .login_start("root", &FakeOpaque::request(), &device)
-        .await
-        .expect("answered");
-    assert!(!step.response.is_empty());
-    assert_eq!(lockout(&harness, "root").await.failed_count, 1);
-    harness
-        .login_from("root", PASSWORD, &device)
-        .await
-        .expect("classic fallback");
-    assert!(
-        harness.fakes.store.all_opaque_states().is_empty(),
-        "the open start is released"
-    );
-    assert!(lockout(&harness, "root").await.is_clear());
-    // The start's IP failure was given back: the whole limit is left.
-    for _ in 0..2 {
-        opaque
-            .login_start("ghost", &FakeOpaque::request(), &device)
-            .await
-            .expect("within the limit");
-    }
-    let error = opaque
-        .login_start("ghost", &FakeOpaque::request(), &device)
-        .await
-        .expect_err("limit");
-    assert!(matches!(error, AuthError::RateLimited { .. }), "{error:?}");
-    assert!(!Harness::start().await.password.upgradable());
-    let (only, _) = with(config(PasswordProtocol::Opaque)).await;
-    assert!(!only.password.upgradable());
-}
-
-#[tokio::test]
 async fn a_proven_password_gives_back_the_slot_of_its_start() {
-    let config = config(PasswordProtocol::Opaque).ip_failure_limit(1);
+    let config = config().ip_failure_limit(1);
     let (_, opaque) = with(config).await;
     register(&opaque, "root", PASSWORD).await;
     let home = client_at("203.0.113.9");
@@ -899,13 +710,20 @@ async fn a_proven_password_gives_back_the_slot_of_its_start() {
 
 #[tokio::test]
 async fn changing_without_a_record_fails_before_anything_counts() {
-    let config = config(PasswordProtocol::Both).ip_failure_limit(1);
+    let config = config().ip_failure_limit(1);
     let (harness, opaque) = with(config).await;
-    let signed = harness
-        .register("root")
-        .await
-        .expect("classic registration");
+    let signed = register(&opaque, "root", PASSWORD).await;
     let principal = harness.principal(&signed).await;
+    // The record goes (as by an administrator's reset) while the session stays.
+    let enrollment = OpaqueEnrollment {
+        user_id: signed.user.id,
+        token_hash: TokenHash::new([3; 32]),
+        created_at: harness.fakes.clock.now(),
+        expires_at: harness.fakes.clock.now() + TimeDelta::hours(1),
+    };
+    OpaqueRepository::reset(harness.fakes.store.as_ref(), &enrollment)
+        .await
+        .expect("reset");
     let error = opaque
         .change_start(
             &principal,
@@ -928,59 +746,6 @@ async fn changing_without_a_record_fails_before_anything_counts() {
         .expect("the IP limit is untouched");
 }
 
-#[tokio::test]
-async fn a_classic_password_set_deletes_the_opaque_record() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
-    let signed = register(&opaque, "root", PASSWORD).await;
-    assert!(harness.fakes.store.record(signed.user.id).is_some());
-    // The server switches to the classic protocol, and an administrator resets the password.
-    let classic = Harness::on(harness.fakes.clone(), AuthConfig::builder()).await;
-    let root = classic.principal(&signed).await;
-    let temporary = Password::new("a temporary password".to_owned()).expect("valid");
-    classic
-        .admin
-        .update(
-            &root,
-            signed.user.id,
-            UserChanges::new().password(temporary),
-        )
-        .await
-        .expect("reset");
-    assert!(harness.fakes.store.record(signed.user.id).is_none());
-    // Back on OPAQUE, the old OPAQUE password does not come back.
-    let back = Harness::on(harness.fakes.clone(), config(PasswordProtocol::Both)).await;
-    let opaque = back.auth.opaque().expect("OPAQUE on").clone();
-    login(&opaque, "root", PASSWORD)
-        .await
-        .expect_err("the record is gone");
-    // The same for a classic password change of the account.
-    let (both, opaque) = with(config(PasswordProtocol::Both).registration_open(true)).await;
-    let signed = both.register("root").await.expect("classic registration");
-    let principal = both.principal(&signed).await;
-    OpaqueRepository::save(
-        both.fakes.store.as_ref(),
-        signed.user.id,
-        NewRecord {
-            suite: FakeOpaque::SUITE.to_owned(),
-            server_key: opaque.server_key().to_owned(),
-            identifier: b"stale".to_vec(),
-            record: FakeOpaque::upload(PASSWORD),
-            at: both.fakes.clock.now(),
-        },
-    )
-    .await
-    .expect("stored");
-    UserRepository::set_password(
-        both.fakes.store.as_ref(),
-        principal.user_id,
-        "hash".to_owned(),
-        both.fakes.clock.now(),
-    )
-    .await
-    .expect("set");
-    assert!(both.fakes.store.record(signed.user.id).is_none());
-}
-
 // Enrollments.
 
 async fn enroll(opaque: &OpaqueService, token: &str, password: &str) -> AuthResult<()> {
@@ -996,7 +761,7 @@ fn invitee(name: &str) -> Invitee {
 
 #[tokio::test]
 async fn an_invited_account_enrolls_and_then_signs_in() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
+    let (harness, opaque) = harness().await;
     let root = register(&opaque, "root", PASSWORD).await;
     let actor = harness.principal(&root).await;
     let invited = harness
@@ -1010,7 +775,6 @@ async fn an_invited_account_enrolls_and_then_signs_in() {
         harness.fakes.clock.now() + TimeDelta::hours(72)
     );
     assert!(harness.fakes.store.record(invited.user.id).is_none());
-    assert!(harness.fakes.store.credential(invited.user.id).is_none());
     let stored = harness.fakes.store.all_enrollments();
     assert_eq!(stored.len(), 1);
     assert_eq!(
@@ -1054,7 +818,7 @@ async fn an_invited_account_enrolls_and_then_signs_in() {
 
 #[tokio::test]
 async fn a_reset_to_an_enrollment_replaces_every_credential() {
-    let (harness, opaque) = with(config(PasswordProtocol::Opaque).registration_open(true)).await;
+    let (harness, opaque) = with(config().registration_open(true)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -1111,14 +875,11 @@ async fn a_reset_to_an_enrollment_replaces_every_credential() {
 }
 
 #[tokio::test]
-async fn a_reset_under_both_removes_the_classic_password() {
+async fn an_enrollment_reset_needs_a_fresh_step_up() {
     let mfa = MfaConfig::builder(MFA_KEY).build().expect("valid");
-    let (harness, opaque) = with(config(PasswordProtocol::Both).mfa(mfa)).await;
+    let (harness, opaque) = with(config().mfa(mfa)).await;
     let mfa: Arc<MfaService> = harness.auth.mfa().expect("on").clone();
-    let first = harness
-        .register("root")
-        .await
-        .expect("classic registration");
+    let first = register(&opaque, "root", PASSWORD).await;
     let actor = harness.principal(&first).await;
     let setup = mfa.begin(&actor).await.expect("begins");
     let secret = decode32(&setup.secret);
@@ -1129,18 +890,13 @@ async fn a_reset_under_both_removes_the_classic_password() {
         .create(&harness.principal(&first).await, "user", Role::User)
         .await;
     let actor = harness.principal(&first).await;
-    let outcome = harness
-        .password
-        .sign_in("user", PASSWORD.to_owned(), &client())
-        .await
-        .expect("proven");
+    let outcome = login(&opaque, "user", PASSWORD).await.expect("proven");
     assert!(matches!(outcome, SignIn::Session(_)));
     let reset = harness.admin.enroll(&actor, user.id).await.expect("reset");
-    assert!(harness.fakes.store.credential(user.id).is_none());
-    harness
-        .login("user", PASSWORD)
+    assert!(harness.fakes.store.record(user.id).is_none());
+    login(&opaque, "user", PASSWORD)
         .await
-        .expect_err("no classic password left");
+        .expect_err("the old password is gone");
     enroll(&opaque, reset.token.expose(), "a brand new password")
         .await
         .expect("enrolled");
@@ -1168,7 +924,7 @@ async fn a_reset_under_both_removes_the_classic_password() {
 
 #[tokio::test]
 async fn enrollments_expire_and_are_purged() {
-    let config = config(PasswordProtocol::Opaque).opaque_enrollment(TimeDelta::hours(1));
+    let config = config().opaque_enrollment(TimeDelta::hours(1));
     let (harness, opaque) = with(config).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -1218,92 +974,10 @@ async fn enrollments_expire_and_are_purged() {
     );
 }
 
-// Protocols.
-
-#[tokio::test]
-async fn opaque_only_refuses_the_classic_operations() {
-    let (harness, opaque) = harness(PasswordProtocol::Opaque).await;
-    // No dummy hash: the classic protocol never runs.
-    assert_eq!(harness.fakes.hasher.hashes(), 0);
-    let error = harness
-        .register("root")
-        .await
-        .expect_err("classic registration");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { protocol: "opaque" }),
-        "{error:?}"
-    );
-    let error = harness
-        .login("root", PASSWORD)
-        .await
-        .expect_err("classic sign-in");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { .. }),
-        "{error:?}"
-    );
-    let signed = register(&opaque, "root", PASSWORD).await;
-    let principal = harness.principal(&signed).await;
-    let error = harness
-        .password
-        .change_password(
-            &principal,
-            PASSWORD.to_owned(),
-            Password::new("x".repeat(12)).expect("valid"),
-            &client(),
-        )
-        .await
-        .expect_err("classic change");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { .. }),
-        "{error:?}"
-    );
-    let error = opaque
-        .upgrade_start(
-            &principal,
-            PASSWORD.to_owned(),
-            &FakeOpaque::request(),
-            &client(),
-        )
-        .await
-        .expect_err("the server would see the password");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { .. }),
-        "{error:?}"
-    );
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    let error = harness
-        .admin
-        .create(&principal, account)
-        .await
-        .expect_err("no temporary password");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { protocol: "opaque" }),
-        "{error:?}"
-    );
-    let reset = UserChanges::new().password(Password::new(WRONG.to_owned()).expect("valid"));
-    let error = harness
-        .admin
-        .update(&principal, signed.user.id, reset)
-        .await
-        .expect_err("no temporary password");
-    assert!(
-        matches!(error, AuthError::ProtocolDisabled { protocol: "opaque" }),
-        "{error:?}"
-    );
-    // Unlock stays: the lockout covers OPAQUE sign-in.
-    harness
-        .admin
-        .unlock(&principal, signed.user.id)
-        .await
-        .expect("unlocks");
-    let _ = registration("unused");
-}
-
 #[tokio::test]
 async fn the_ports_need_a_readable_setup() {
     let fakes = Fakes::new();
     let config = AuthConfig::builder()
-        .password_protocol(PasswordProtocol::Opaque)
         .opaque_setup(setup())
         .build()
         .expect("valid");
@@ -1324,16 +998,16 @@ struct Sealed;
 
 impl OpaqueServer for Sealed {
     fn suite(&self) -> &'static str {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
     fn public_key(&self, _: &[u8]) -> AuthResult<Vec<u8>> {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
     fn register(&self, _: &[u8], _: &[u8], _: &[u8]) -> AuthResult<Option<Vec<u8>>> {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
     fn record(&self, _: &[u8]) -> Option<Vec<u8>> {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
     fn start(
         &self,
@@ -1342,50 +1016,42 @@ impl OpaqueServer for Sealed {
         _: &[u8],
         _: &[u8],
     ) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
     fn finish(&self, _: &[u8], _: &[u8]) -> bool {
-        panic!("the OPAQUE server was called while the protocol is classic")
+        panic!("the OPAQUE server was called while password sign-in is off")
     }
 }
 
 #[async_trait]
 impl OpaqueRepository for Sealed {
     async fn find(&self, _: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn sign_up(&self, _: NewUser, _: NewRecord, _: RegisterPolicy) -> AuthResult<User> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn save(&self, _: UserId, _: NewRecord) -> AuthResult<()> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn invite(&self, _: NewUser, _: &OpaqueEnrollment) -> AuthResult<User> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn reset(&self, _: &OpaqueEnrollment) -> AuthResult<()> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn enrollment(
         &self,
         _: &TokenHash,
         _: DateTime<Utc>,
     ) -> AuthResult<Option<(User, OpaqueEnrollment)>> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn enroll(&self, _: UserId, _: &TokenHash, _: NewRecord) -> AuthResult<bool> {
-        panic!("OPAQUE storage was called while the protocol is classic")
-    }
-    async fn release(
-        &self,
-        _: UserId,
-        _: std::net::IpAddr,
-        _: DateTime<Utc>,
-    ) -> AuthResult<Vec<OpaqueState>> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn start(&self, _: &OpaqueState) -> AuthResult<()> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn take(
         &self,
@@ -1393,57 +1059,48 @@ impl OpaqueRepository for Sealed {
         _: OpaquePurpose,
         _: DateTime<Utc>,
     ) -> AuthResult<Option<OpaqueState>> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn purge(&self, _: DateTime<Utc>) -> AuthResult<u64> {
-        panic!("OPAQUE storage was called while the protocol is classic")
+        panic!("OPAQUE storage was called while password sign-in is off")
     }
 }
 
 #[tokio::test]
-async fn the_classic_protocol_seals_the_opaque_ports() {
+async fn disabled_password_sign_in_seals_the_opaque_ports() {
     let fakes = Fakes::new();
     let ports = fakes
         .ports()
         .opaque(Arc::new(Sealed))
         .opaque_records(Arc::new(Sealed));
+    let email = EmailConfig::builder(
+        "https://app.example/auth/email",
+        "q7Zt3vLx9Rk2Wm8Pn4Hd6Fj1Bc5Gs0Ya",
+    )
+    .build()
+    .expect("valid");
     let config = AuthConfig::builder()
+        .methods(vec![crate::values::AuthMethod::Email])
+        .email(email)
         .setup_token(SETUP)
-        .mfa(MfaConfig::builder(MFA_KEY).build().expect("valid"))
-        // A setup given anyway is not used while the protocol is classic.
+        // A setup given anyway is not used while password sign-in is off.
         .opaque_setup(setup())
         .build()
         .expect("valid");
     let admin = AdminService::new(ports.clone(), &config);
     let auth = AuthService::new(ports, config).await.expect("starts");
     assert!(auth.opaque().is_none());
-    let password = auth.password().expect("password sign-in");
-    let signed = password
-        .register(registration("root"), Some(SETUP), &client())
-        .await
-        .expect("registers");
-    let outcome = password
-        .sign_in("root", PASSWORD.to_owned(), &client())
-        .await
-        .expect("signs in");
-    assert!(matches!(outcome, SignIn::Session(_)));
-    let principal = auth.verify(signed.token.expose()).await.expect("verifies");
-    admin
-        .update(
-            &principal,
-            signed.user.id,
-            UserChanges::new()
-                .password(Password::new("a temporary password".to_owned()).expect("valid")),
-        )
-        .await
-        .expect("resets without OPAQUE storage");
-    let principal = auth.verify(signed.token.expose()).await;
-    assert!(principal.is_err(), "the reset revoked the session");
-    let signed = password
-        .login("root", "a temporary password".to_owned(), &client())
-        .await
-        .expect("signs in");
-    let principal = auth.verify(signed.token.expose()).await.expect("verifies");
+    let principal = Principal {
+        user_id: UserId::generate(),
+        username: Username::new("root").expect("valid"),
+        role: Role::Administrator,
+        session_id: None,
+        method: crate::values::AuthMethod::Email,
+        assurance: Assurance::Aal1,
+        pending: false,
+        signed_in_at: Some(fakes.clock.now()),
+        stepped_up_at: None,
+    };
     let invited = admin
         .invite(
             &principal,
@@ -1453,25 +1110,16 @@ async fn the_classic_protocol_seals_the_opaque_ports() {
     assert!(
         matches!(
             invited,
-            Err(AuthError::ProtocolDisabled {
-                protocol: "classic"
-            })
+            Err(AuthError::MethodDisabled { method: "password" })
         ),
         "{invited:?}"
     );
-    let reset = admin.enroll(&principal, signed.user.id).await;
+    let reset = admin.enroll(&principal, principal.user_id).await;
     assert!(
-        matches!(
-            reset,
-            Err(AuthError::ProtocolDisabled {
-                protocol: "classic"
-            })
-        ),
+        matches!(reset, Err(AuthError::MethodDisabled { method: "password" })),
         "{reset:?}"
     );
-    assert!(!password.upgradable());
     auth.purge().await.expect("purges");
     let status = auth.setup_status().await.expect("status");
-    assert_eq!(status.password_protocol, Some(PasswordProtocol::Classic));
-    let _ = fakes.clock.now();
+    assert!(!status.registration_open);
 }

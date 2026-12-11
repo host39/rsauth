@@ -9,17 +9,18 @@ use chrono::{DateTime, Utc};
 
 use crate::config::{AuthConfig, EmailAccounts, EmailConfig, MicrosoftConfig, OidcConfig};
 use crate::entities::{
-    Challenge, ChallengeKey, Identity, IdentityKey, NewUser, Principal, Session, User,
+    Challenge, ChallengeKey, Identity, IdentityKey, NewRecord, NewUser, OpaqueEnrollment,
+    OpaquePurpose, OpaqueRecord, OpaqueState, Principal, RegisterPolicy, Session, User,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
     EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail, Mailer,
-    PasswordHasher, Ports, ReplayRepository, SessionRepository,
+    OpaqueRepository, OpaqueServer, Ports, ReplayRepository, SessionRepository,
 };
-use crate::services::fixture::{PASSWORD, SETUP, client, registration};
-use crate::services::{AdminService, AuthService, NewAccount, SignedIn, UserChanges};
+use crate::services::fixture::{PASSWORD, SETUP, client, register};
+use crate::services::{AdminService, AuthService, Invitee, SignedIn, UserChanges};
 use crate::testing::{FAKE_ISSUER, FAKE_TENANT, FakeVerifier, Fakes};
-use crate::values::{AuthMethod, Email, Password, Role, SessionId, TokenHash, UserId, Username};
+use crate::values::{AuthMethod, Email, Role, SessionId, TokenHash, UserId, Username};
 
 const CLIENT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const TEST_SECRET: &str = "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa";
@@ -36,13 +37,101 @@ impl Sealed {
     }
 }
 
-#[async_trait]
-impl PasswordHasher for Sealed {
-    async fn hash(&self, _password: &Password) -> AuthResult<String> {
+impl OpaqueServer for Sealed {
+    fn suite(&self) -> &'static str {
         self.touched()
     }
 
-    async fn verify(&self, _password: &Password, _hash: &str) -> AuthResult<bool> {
+    fn public_key(&self, _setup: &[u8]) -> AuthResult<Vec<u8>> {
+        self.touched()
+    }
+
+    fn register(
+        &self,
+        _setup: &[u8],
+        _request: &[u8],
+        _identifier: &[u8],
+    ) -> AuthResult<Option<Vec<u8>>> {
+        self.touched()
+    }
+
+    fn record(&self, _upload: &[u8]) -> Option<Vec<u8>> {
+        self.touched()
+    }
+
+    fn start(
+        &self,
+        _setup: &[u8],
+        _record: Option<&[u8]>,
+        _request: &[u8],
+        _identifier: &[u8],
+    ) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
+        self.touched()
+    }
+
+    fn finish(&self, _state: &[u8], _finalization: &[u8]) -> bool {
+        self.touched()
+    }
+}
+
+#[async_trait]
+impl OpaqueRepository for Sealed {
+    async fn find(&self, _username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
+        self.touched()
+    }
+
+    async fn sign_up(
+        &self,
+        _user: NewUser,
+        _record: NewRecord,
+        _policy: RegisterPolicy,
+    ) -> AuthResult<User> {
+        self.touched()
+    }
+
+    async fn save(&self, _user: UserId, _record: NewRecord) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn invite(&self, _user: NewUser, _enrollment: &OpaqueEnrollment) -> AuthResult<User> {
+        self.touched()
+    }
+
+    async fn reset(&self, _enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn enrollment(
+        &self,
+        _hash: &TokenHash,
+        _at: DateTime<Utc>,
+    ) -> AuthResult<Option<(User, OpaqueEnrollment)>> {
+        self.touched()
+    }
+
+    async fn enroll(
+        &self,
+        _user: UserId,
+        _hash: &TokenHash,
+        _record: NewRecord,
+    ) -> AuthResult<bool> {
+        self.touched()
+    }
+
+    async fn start(&self, _state: &OpaqueState) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn take(
+        &self,
+        _hash: &TokenHash,
+        _purpose: OpaquePurpose,
+        _at: DateTime<Utc>,
+    ) -> AuthResult<Option<OpaqueState>> {
+        self.touched()
+    }
+
+    async fn purge(&self, _before: DateTime<Utc>) -> AuthResult<u64> {
         self.touched()
     }
 }
@@ -227,18 +316,20 @@ fn config(methods: &[AuthMethod]) -> AuthConfig {
         .oidc(oidc())
         .email(email())
         .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
         .build()
         .expect("valid config")
 }
 
-/// Fakes for Microsoft sign-in; the password and session ports (hasher, sessions) and the
+/// Fakes for Microsoft sign-in; the password and session ports (OPAQUE, sessions) and the
 /// OpenID Connect verifier are sealed.
 fn microsoft_only(fakes: &Fakes) -> Ports {
     Ports {
-        hasher: Arc::new(Sealed("password hasher")),
         sessions: Arc::new(Sealed("session")),
         ..fakes.ports()
     }
+    .opaque(Arc::new(Sealed("OPAQUE server")))
+    .opaque_records(Arc::new(Sealed("OPAQUE storage")))
     .oidc(Arc::new(Sealed("OpenID Connect verifier")))
     .replays(Arc::new(Sealed("ID token record")))
     .emails(Arc::new(Sealed("email storage")))
@@ -259,29 +350,29 @@ fn password_only(fakes: &Fakes) -> Ports {
         .keyed(Arc::new(Sealed("email hash")))
 }
 
-/// Fakes for OpenID Connect sign-in; the password hasher and the Microsoft verifier are sealed.
+/// Fakes for OpenID Connect sign-in; the OPAQUE ports and the Microsoft verifier are sealed.
 fn oidc_only(fakes: &Fakes) -> Ports {
-    Ports {
-        hasher: Arc::new(Sealed("password hasher")),
-        ..fakes.ports()
-    }
-    .microsoft(Arc::new(Sealed("Microsoft verifier")))
-    .emails(Arc::new(Sealed("email storage")))
-    .mailer(Arc::new(Sealed("mailer")))
-    .keyed(Arc::new(Sealed("email hash")))
+    fakes
+        .ports()
+        .opaque(Arc::new(Sealed("OPAQUE server")))
+        .opaque_records(Arc::new(Sealed("OPAQUE storage")))
+        .microsoft(Arc::new(Sealed("Microsoft verifier")))
+        .emails(Arc::new(Sealed("email storage")))
+        .mailer(Arc::new(Sealed("mailer")))
+        .keyed(Arc::new(Sealed("email hash")))
 }
 
-/// Fakes for email sign-in; the password hasher, both verifiers, and the identity storage are
+/// Fakes for email sign-in; the OPAQUE ports, both verifiers, and the identity storage are
 /// sealed.
 fn email_only(fakes: &Fakes) -> Ports {
-    Ports {
-        hasher: Arc::new(Sealed("password hasher")),
-        ..fakes.ports()
-    }
-    .microsoft(Arc::new(Sealed("Microsoft verifier")))
-    .oidc(Arc::new(Sealed("OpenID Connect verifier")))
-    .identities(Arc::new(Sealed("identity")))
-    .replays(Arc::new(Sealed("ID token record")))
+    fakes
+        .ports()
+        .opaque(Arc::new(Sealed("OPAQUE server")))
+        .opaque_records(Arc::new(Sealed("OPAQUE storage")))
+        .microsoft(Arc::new(Sealed("Microsoft verifier")))
+        .oidc(Arc::new(Sealed("OpenID Connect verifier")))
+        .identities(Arc::new(Sealed("identity")))
+        .replays(Arc::new(Sealed("ID token record")))
 }
 
 /// Signs in by email through `auth` with the mail the fake mailer kept.
@@ -317,20 +408,20 @@ async fn builds_only_the_enabled_methods() {
     )
     .await
     .expect("starts");
-    assert!(both.password().is_some() && both.microsoft().is_some());
+    assert!(both.opaque().is_some() && both.microsoft().is_some());
     let password = AuthService::new(password_only(&fakes), config(&[AuthMethod::Password]))
         .await
         .expect("starts");
-    assert!(password.password().is_some() && password.microsoft().is_none());
+    assert!(password.opaque().is_some() && password.microsoft().is_none());
     let microsoft = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
         .await
         .expect("starts without hashing anything");
-    assert!(microsoft.password().is_none() && microsoft.microsoft().is_some());
+    assert!(microsoft.opaque().is_none() && microsoft.microsoft().is_some());
     assert!(microsoft.oidc().is_none() && microsoft.session_service().is_none());
     let oidc = AuthService::new(oidc_only(&fakes), config(&[AuthMethod::Oidc]))
         .await
         .expect("starts without hashing anything");
-    assert!(oidc.password().is_none() && oidc.microsoft().is_none());
+    assert!(oidc.opaque().is_none() && oidc.microsoft().is_none());
     assert!(oidc.oidc().is_some() && oidc.session_service().is_some());
     assert!(password.oidc().is_none() && password.session_service().is_some());
 }
@@ -341,7 +432,6 @@ async fn oidc_sign_in_needs_its_ports() {
     let ports = Ports::new(
         fakes.store.clone(),
         fakes.store.clone(),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )
@@ -389,9 +479,9 @@ async fn with_oidc_only_password_and_microsoft_code_never_runs() {
         .expect("first administrator");
     let actor = auth.verify(signed.token.expose()).await.expect("approved");
     assert_eq!(actor.role, Role::Administrator);
-    // The password operations of administration fail before hashing.
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    let error = admin.create(&actor, account).await.expect_err("disabled");
+    // The password operations of administration fail before any OPAQUE code runs.
+    let invitee = Invitee::new("bob", "Bob", Role::User).expect("valid");
+    let error = admin.invite(&actor, invitee).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
     let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
@@ -407,7 +497,7 @@ async fn with_oidc_only_password_and_microsoft_code_never_runs() {
         .expect("renamed");
     assert!(auth.verify(signed.token.expose()).await.is_err(), "revoked");
     auth.purge().await.expect("purged");
-    assert_eq!(fakes.hasher.hashes(), 0);
+    assert_eq!(fakes.opaque.starts(), 0);
 }
 
 #[tokio::test]
@@ -416,7 +506,6 @@ async fn email_sign_in_needs_its_ports() {
     let ports = Ports::new(
         fakes.store.clone(),
         fakes.store.clone(),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     )
@@ -439,7 +528,7 @@ async fn with_email_only_other_methods_never_run() {
         .await
         .expect("starts without hashing anything");
     assert!(auth.email().is_some() && auth.session_service().is_some());
-    assert!(auth.password().is_none() && auth.microsoft().is_none() && auth.oidc().is_none());
+    assert!(auth.opaque().is_none() && auth.microsoft().is_none() && auth.oidc().is_none());
     let admin = AdminService::new(email_only(&fakes), &config);
     for token in ["jwt.alice", "a.b.c"] {
         let error = auth.verify(token).await.expect_err("refused");
@@ -456,13 +545,13 @@ async fn with_email_only_other_methods_never_run() {
         .expect("first administrator");
     let actor = auth.verify(signed.token.expose()).await.expect("approved");
     assert_eq!(actor.role, Role::Administrator);
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    let error = admin.create(&actor, account).await.expect_err("disabled");
+    let invitee = Invitee::new("bob", "Bob", Role::User).expect("valid");
+    let error = admin.invite(&actor, invitee).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
     let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
     auth.purge().await.expect("purged");
-    assert_eq!(fakes.hasher.hashes(), 0);
+    assert_eq!(fakes.opaque.starts(), 0);
 }
 
 #[tokio::test]
@@ -504,10 +593,7 @@ async fn sessions_of_a_disabled_method_stop_verifying() {
     )
     .await
     .expect("starts");
-    let password = both
-        .password()
-        .expect("password")
-        .register(registration("root"), Some(SETUP), &client())
+    let password = register(both.opaque().expect("password"), "root", PASSWORD)
         .await
         .expect("registered");
     let openid = both
@@ -550,7 +636,6 @@ async fn microsoft_sign_in_needs_its_ports() {
     let ports = Ports::new(
         fakes.store.clone(),
         fakes.store.clone(),
-        fakes.hasher.clone(),
         fakes.tokens.clone(),
         fakes.clock.clone(),
     );
@@ -575,10 +660,7 @@ async fn with_password_only_web_tokens_are_refused_unread() {
         assert!(matches!(error, AuthError::Unauthorized), "{error:?}");
     }
     // Session tokens still work.
-    let signed = auth
-        .password()
-        .expect("password")
-        .register(registration("root"), Some(SETUP), &client())
+    let signed = register(auth.opaque().expect("password"), "root", PASSWORD)
         .await
         .expect("registered");
     let principal = auth.verify(signed.token.expose()).await.expect("verified");
@@ -603,7 +685,7 @@ async fn with_microsoft_only_password_code_never_runs() {
     let principal = auth.identify("jwt.alice").await.expect("verified");
     assert_eq!(principal.method, AuthMethod::Microsoft);
     assert_eq!(principal.session_id, None);
-    // The password operations of administration fail before hashing.
+    // The password operations of administration fail before any OPAQUE code runs.
     let root = auth
         .microsoft()
         .expect("microsoft")
@@ -616,15 +698,11 @@ async fn with_microsoft_only_password_code_never_runs() {
         Role::Administrator,
         AuthMethod::Microsoft,
     );
-    let account = NewAccount::new("bob", "Bob", PASSWORD.to_owned(), Role::User).expect("valid");
-    let error = admin.create(&actor, account).await.expect_err("disabled");
+    let invitee = Invitee::new("bob", "Bob", Role::User).expect("valid");
+    let error = admin.invite(&actor, invitee).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
-    let reset = Password::new("a brand new password".to_owned()).expect("valid");
-    let error = admin
-        .update(&actor, root.id, UserChanges::new().password(reset))
-        .await
-        .expect_err("disabled");
-    assert!(matches!(&error, AuthError::Validation { field, .. } if field == "password"));
+    let error = admin.enroll(&actor, root.id).await.expect_err("disabled");
+    assert_eq!(error.code(), "METHOD_DISABLED");
     let error = admin.unlock(&actor, root.id).await.expect_err("disabled");
     assert_eq!(error.code(), "METHOD_DISABLED");
     // Changes that belong to no method still work.
@@ -639,29 +717,7 @@ async fn with_microsoft_only_password_code_never_runs() {
         .expect("renamed");
     assert_eq!(renamed.display_name.as_str(), "Root");
     assert_eq!(auth.purge().await.expect("nothing to purge"), 0);
-    assert_eq!(fakes.hasher.hashes(), 0);
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn deprecated_password_calls_fail_while_password_is_off() {
-    let fakes = Fakes::new();
-    let auth = AuthService::new(microsoft_only(&fakes), config(&[AuthMethod::Microsoft]))
-        .await
-        .expect("starts");
-    let error = auth
-        .login("alice", PASSWORD.to_owned(), &client())
-        .await
-        .expect_err("disabled");
-    assert!(matches!(
-        error,
-        AuthError::MethodDisabled { method: "password" }
-    ));
-    let error = auth
-        .register(registration("root"), Some(SETUP), &client())
-        .await
-        .expect_err("disabled");
-    assert_eq!(error.code(), "METHOD_DISABLED");
+    assert_eq!(fakes.opaque.starts(), 0);
 }
 
 #[tokio::test]
@@ -674,10 +730,7 @@ async fn each_token_kind_reaches_its_own_method_when_both_are_on() {
     )
     .await
     .expect("starts");
-    let signed = auth
-        .password()
-        .expect("password")
-        .register(registration("root"), Some(SETUP), &client())
+    let signed = register(auth.opaque().expect("password"), "root", PASSWORD)
         .await
         .expect("registered");
     assert_eq!(

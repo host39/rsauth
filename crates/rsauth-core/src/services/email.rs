@@ -180,7 +180,7 @@ impl EmailService {
     }
 
     /// Redeems a sign-in code as [`EmailService::verify_code`], but answers a second step as a
-    /// value (see `PasswordService::sign_in`).
+    /// value (see `OpaqueService::login_finish`).
     pub async fn redeem_code(
         &self,
         email: &str,
@@ -229,7 +229,7 @@ impl EmailService {
     }
 
     /// Redeems a link token as [`EmailService::verify_token`], but answers a second step as a
-    /// value (see `PasswordService::sign_in`).
+    /// value (see `OpaqueService::login_finish`).
     pub async fn redeem_token(&self, token: &str, client: &ClientInfo) -> AuthResult<SignIn> {
         self.token(token, client, true).await
     }
