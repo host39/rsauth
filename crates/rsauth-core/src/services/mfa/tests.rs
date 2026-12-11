@@ -976,6 +976,9 @@ impl MfaRepository for Sealed {
     async fn purge(&self, _: DateTime<Utc>, _: DateTime<Utc>) -> AuthResult<u64> {
         panic!("{SEALED}")
     }
+    async fn reset(&self, _: UserId) -> AuthResult<u64> {
+        panic!("{SEALED}")
+    }
 }
 
 impl MfaCrypto for Sealed {

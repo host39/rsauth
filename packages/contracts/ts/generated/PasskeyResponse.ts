@@ -20,4 +20,8 @@ backupState: boolean,
 /**
  * Whether the credential is discoverable (a passkey), when the browser said.
  */
-discoverable?: boolean, createdAt: string, lastUsedAt?: string, };
+discoverable?: boolean, 
+/**
+ * Whether the key signs in on its own (a sign-in passkey, ADR-015).
+ */
+signIn: boolean, createdAt: string, lastUsedAt?: string, };

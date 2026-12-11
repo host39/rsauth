@@ -2,14 +2,15 @@
 //! accounts, an account holds at most the limit, enrollment through a challenge consumes it or
 //! stores nothing, the last primary factor stays when asked, recovery codes live while any
 //! primary factor does, a use advances the counter once, ceremonies are taken once, and deleting
-//! an account takes its keys.
+//! an account takes its keys. Passkey sign-in finds a key by its credential id, takes its
+//! usernameless ceremonies once, and an administrator's reset clears every factor.
 
 use std::sync::Arc;
 
 use rsauth_core::{
     Added, AuthMethod, Ceremony, CeremonyPurpose, MfaChallenge, MfaPurpose, MfaRepository, Passkey,
-    PasskeyId, PasskeyRepository, Removal, Role, TokenHash, TotpFactor, User, UserId,
-    UserRepository,
+    PasskeyChallenge, PasskeyId, PasskeyRepository, Removal, Role, TokenHash, TotpFactor, User,
+    UserId, UserRepository,
 };
 use rsauth_postgres::{SqlxMfaRepository, SqlxPasskeyRepository, SqlxUserRepository};
 use sqlx::PgPool;
@@ -35,6 +36,7 @@ fn key(user: UserId, seed: u8) -> Passkey {
         backup_state: false,
         discoverable: Some(true),
         user_handle: user.as_uuid().as_bytes().to_vec(),
+        sign_in: seed % 2 == 1,
         created_at: at(i64::from(seed)),
         last_used_at: None,
     }
@@ -362,4 +364,87 @@ async fn ceremonies_are_taken_once_by_their_binding(pool: PgPool) {
     assert!(orphan.is_err());
     let users = SqlxUserRepository::new(pool.clone());
     assert!(users.delete(alice.id).await.expect("deleted"));
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn passkey_sign_in_finds_keys_and_takes_ceremonies_once(pool: PgPool) {
+    let keys = Arc::new(SqlxPasskeyRepository::new(pool.clone()));
+    let alice = account(&pool, "alice").await;
+    keys.add(&key(alice.id, 1), 10, None).await.expect("adds");
+    keys.add(&key(alice.id, 2), 10, None).await.expect("adds");
+    let found = keys.find(&[1; 32]).await.expect("finds").expect("stored");
+    assert_eq!(found.user_id, alice.id);
+    assert!(found.sign_in);
+    let second = keys.find(&[2; 32]).await.expect("finds").expect("stored");
+    assert!(!second.sign_in);
+    assert!(keys.find(&[3; 32]).await.expect("finds").is_none());
+
+    let challenge = |seed: u8, expires: i64| PasskeyChallenge {
+        token_hash: hash(seed),
+        challenge: vec![seed; 32],
+        created_at: at(0),
+        expires_at: at(expires),
+    };
+    keys.issue(&challenge(1, 5)).await.expect("issued");
+    keys.issue(&challenge(2, 5)).await.expect("issued");
+    keys.issue(&challenge(3, 1)).await.expect("issued");
+    // Two parallel redemptions: one wins.
+    let mut tasks = JoinSet::new();
+    for _ in 0..2 {
+        let keys = keys.clone();
+        tasks.spawn(async move { keys.redeem(&hash(1), at(2)).await.expect("redeems") });
+    }
+    let mut won = 0;
+    while let Some(result) = tasks.join_next().await {
+        if let Some(taken) = result.expect("joins") {
+            assert_eq!(taken.challenge, vec![1; 32]);
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+    // Expired: taken but not open.
+    assert!(
+        keys.redeem(&hash(3), at(2))
+            .await
+            .expect("redeems")
+            .is_none()
+    );
+    assert_eq!(keys.purge(at(10)).await.expect("purges"), 1);
+    assert!(
+        keys.redeem(&hash(2), at(2))
+            .await
+            .expect("redeems")
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]
+#[ignore = "requires Postgres: run make test-db"]
+async fn a_reset_clears_every_factor_of_the_account(pool: PgPool) {
+    let keys = SqlxPasskeyRepository::new(pool.clone());
+    let mfa = SqlxMfaRepository::new(pool.clone());
+    let alice = account(&pool, "alice").await;
+    let bob = account(&pool, "bob").await;
+    keys.add(&key(alice.id, 1), 10, None).await.expect("adds");
+    keys.add(&key(alice.id, 2), 10, None).await.expect("adds");
+    keys.add(&key(bob.id, 3), 10, None).await.expect("adds");
+    mfa.replace_codes(alice.id, &[hash(7)], at(0))
+        .await
+        .expect("codes");
+    keys.start(&ceremony(alice.id, CeremonyPurpose::StepUp, b"session", 4))
+        .await
+        .expect("starts");
+    assert_eq!(mfa.reset(alice.id).await.expect("resets"), 2);
+    let factors = mfa.factors(alice.id).await.expect("factors");
+    assert!(!factors.any());
+    assert_eq!(factors.recovery_codes, 0);
+    assert!(
+        keys.take(alice.id, CeremonyPurpose::StepUp, b"session", at(1))
+            .await
+            .expect("takes")
+            .is_none()
+    );
+    assert_eq!(keys.list(bob.id).await.expect("lists").len(), 1);
+    assert_eq!(mfa.reset(alice.id).await.expect("resets"), 0);
 }

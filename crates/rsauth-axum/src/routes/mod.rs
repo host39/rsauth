@@ -19,6 +19,7 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
+mod passkey;
 mod recovery;
 mod sessions;
 mod signup;
@@ -89,6 +90,10 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 ///   (signed in, or public with an enrollment challenge; rate limited), and
 ///   `POST /auth/mfa/step-up/webauthn/begin`, `POST /auth/mfa/step-up/webauthn/finish`,
 ///   `GET /auth/mfa/webauthn`, and `PATCH` and `DELETE /auth/mfa/webauthn/{id}` (signed in).
+/// - Passkey sign-in, while `passkey` is enabled: `POST /auth/passkey/begin` and
+///   `POST /auth/passkey/finish` (public, rate limited).
+/// - The administrator reset of second factors, while `AUTH_MFA_ADMIN_RESET` is on:
+///   `DELETE /admin/users/{id}/mfa`.
 ///
 /// Error bodies echo the `X-Request-Id` request header as `requestId`.
 pub fn router<S>(state: AuthState) -> OpenApiRouter<S>
@@ -107,6 +112,13 @@ where
         .routes(routes!(admin::get, admin::update, admin::delete))
         .routes(routes!(admin::approve))
         .routes(routes!(admin::reject));
+    if state
+        .auth()
+        .mfa()
+        .is_some_and(|mfa| mfa.config().admin_reset())
+    {
+        admin = admin.routes(routes!(admin::reset_mfa));
+    }
     let router = setups(&state);
     if password {
         let (opaque_public, opaque_signed_in) = opaque_routes();
@@ -180,6 +192,11 @@ fn optional_routes(
         let (start, account) = email_routes();
         public = public.merge(start);
         signed_in = signed_in.merge(account);
+    }
+    if auth.passkey().is_some() {
+        public = public
+            .routes(routes!(passkey::begin))
+            .routes(routes!(passkey::finish));
     }
     if auth.recovery().is_some() {
         public = public

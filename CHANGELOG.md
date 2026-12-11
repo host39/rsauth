@@ -122,6 +122,11 @@ Self-signup with administrator approval by email for every sign-in method: pendi
 - `Purpose::Recover` and `ChallengeKey::Recover` (the `recover` challenge, bound to the account).
 - Storage: `auth.email_challenges.purpose` allows `recover` (migration `20261214120000_allow_recovery_challenges`).
 - Logs: `rsauth.password.recovered`, `rsauth.recovery.token-rejected`, `rsauth.recovery.code-rejected`, `rsauth.recovery.address-changed`, `rsauth.recovery.not-mailed`, `rsauth.mail.sent`, `rsauth.mail.checked`, `rsauth.mail.log-only`, `rsauth.mail.logged` (development only, without the code or link), and the errors `rsauth.mail.send.failed` (with the masked recipient), `rsauth.mail.check.failed`, and `rsauth.mail.build.failed`; codes, tokens, links, and the SMTP URL are never logged.
+- Passkey sign-in ([ADR-015](./docs/adr/015-passkey-sign-in.md), #11): the method `passkey` in `AUTH_METHODS` (needs `AUTH_MFA` and `AUTH_MFA_WEBAUTHN`) signs in with a discoverable passkey that verifies the user, without a username (`mediation: "conditional"`), for a session with `methods` `{passkey}` at `aal2`. `PasskeyService` (`RsAuth::passkey()`, `AuthService::passkey()`) with `begin(client)` and `finish(token, assertion, client)`, built only while the method is on; routes `POST /auth/passkey/begin` and `POST /auth/passkey/finish` (public, rate limited). Sign-in passkeys register through the security key routes with `passkey: true`. Failures count per client IP and, for a known passkey, toward the second-step lockout.
+- `AUTH_MFA_ADMIN_RESET` (default `false`): `MfaService::reset(actor, id)` and `DELETE /admin/users/{id}/mfa` let an administrator with step-up clear another account's second factors and revoke its sessions, logged as `rsauth.mfa.admin-reset`.
+- Error `PasskeyRejected` (`401 PASSKEY_REJECTED`); `SignInMethod::Passkey` (`passkey`); `PasskeyResponse.signIn`; `passkey` on `WebAuthnRegisterBeginRequest` and `WebAuthnRegisterRequest`; contracts `PasskeyBeginResponse` and `PasskeyFinishRequest`; `@rsauth/contracts` adds `passkeyBeginResponseSchema`, `passkeyBeginBodySchema`, `passkeyFinishRequestSchema`, `authRoutes.passkeyBegin`, `authRoutes.passkeyFinish`, and `authRoutes.resetUserMfa`.
+- Storage: `auth.passkeys.sign_in` and the table `auth.passkey_challenges` (migration `20261217120000_add_passkey_sign_in`). `PasskeyRepository` gained `find`, `issue`, `redeem`, and `purge`; `MfaRepository` gained `reset`.
+- Logs: `rsauth.passkey.rejected`, `rsauth.mfa.admin-reset`.
 
 ### Changed
 
@@ -165,6 +170,9 @@ Self-signup with administrator approval by email for every sign-in method: pendi
 - Email sign-in's limits, delivery slots, keyed hashes, and failure counts also serve password recovery: `EmailRepository::issue` counts the challenges of an account per hour for a change and for a recovery.
 - `SetupStatusResponse` gained the required field `passwordRecovery`.
 - `make boundaries` and `scripts/check-defaults.sh` also keep lettre and `rsauth-smtp` out of the other crates and the facade's default features; the library's outbound connections are now the HTTPS fetches of `rsauth-microsoft` and `rsauth-oidc` and, under the opt-in `smtp` feature, the SMTP connection of `rsauth-smtp`.
+- **Breaking:** `MfaService::register_options(principal, passkey)` and `register(principal, attestation, label, passkey)` take a `passkey` flag; pass `false` for a second-factor key. `CreationOptions::RESIDENT_KEY` is replaced by the field `resident_key` and `CreationOptions::resident()`.
+- New security keys get a 32-byte user handle derived with HMAC-SHA256 from `AUTH_MFA_KEY` and the account id instead of the account id's bytes; stored keys keep theirs.
+- A session signed in with a passkey counts as covered by two-factor authentication (`MfaConfig::covers`).
 
 ### Removed
 
@@ -190,6 +198,7 @@ Self-signup with administrator approval by email for every sign-in method: pendi
 
 ### Upgrade Notes
 
+- Passkey sign-in: run migrations (`rsauth::migrate`); the new migration `20261217120000_add_passkey_sign_in` adds `auth.passkeys.sign_in` (default `false`) and the table `auth.passkey_challenges`. It is expand only and runs whether or not the method is on. Custom `PasskeyRepository` implementations add `find`, `issue`, `redeem`, and `purge`, and custom `MfaRepository` implementations add `reset`. Existing keys stay second factors: to sign in with one, remove it and register it again with `passkey: true`. Rust callers of `register_options` and `register` add `false` (or `true` for a sign-in passkey). Web clients handle `PASSKEY_REJECTED` and the `passkey` value in `methods` of `GET /auth/setup`.
 - Schema for self-signup: run migrations (`rsauth::migrate`); the new migration `20261215120000_create_signup_requests` adds the table `auth.signup_requests`. It is expand only and runs whether or not signup is on; earlier builds ignore it. Custom `Ports` that turn signup on implement `SignupRepository`; `RsAuthBuilder::mailer` is now also needed while `AUTH_SIGNUP_LINK_URL` is set.
 - Registration setting: replace `AUTH_REGISTRATION_OPEN=true` with `AUTH_REGISTRATION=open` (an unknown `AUTH_REGISTRATION_OPEN` is ignored, so a server that keeps it has registration off). Clients read `registration` from `GET /auth/setup` instead of `registrationOpen`. Custom `OpaqueRepository::sign_up` implementations insert the account pending when `RegisterPolicy::decide` says so.
 - Vault client API: `rsauth::vault::DataKey::seal` and `Keys::encrypt` return `Result<(nonce, ciphertext), VaultError>`; add `?`. `@rsauth/vault` `encrypt` is unchanged.

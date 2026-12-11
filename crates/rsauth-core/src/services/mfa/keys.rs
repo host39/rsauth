@@ -1,7 +1,9 @@
 //! Security keys and passkeys as a second factor (ADR-009): the ceremonies of `MfaService`
 //! (options for the browser, registration, the checks of an assertion inside the lockout) and
 //! the changes of the keys. Every call here needs `AUTH_MFA_WEBAUTHN`; while it is off they fail
-//! with `MethodDisabled` before touching a port.
+//! with `MethodDisabled` before touching a port. Registration also registers sign-in passkeys
+//! while `passkey` is in `AUTH_METHODS` (ADR-015), and the assertion check serves passkey
+//! sign-in under the same lockout.
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -14,6 +16,7 @@ use crate::entities::{
     RequestOptions, User, Verified,
 };
 use crate::error::{AuthError, AuthResult};
+use crate::services::guard::Slot;
 use crate::services::inputs::{MfaProof, SignedIn};
 use crate::services::mfa::{Binding, Check, Keys, MfaService, reject};
 use crate::values::{AuthMethod, ClientInfo, FactorKind, Label, PasskeyId, UserId};
@@ -23,8 +26,12 @@ const CEREMONY: TimeDelta = TimeDelta::minutes(5);
 /// The label of a key registered without one.
 const DEFAULT_LABEL: &str = "Security key";
 /// Second-factor ceremonies prefer user verification but do not require it: the password was
-/// the first factor. The flag is recorded in the log.
+/// the first factor. The flag is recorded in the log. Sign-in passkeys require it (ADR-015).
 const USER_VERIFICATION: bool = false;
+/// The label of a sign-in passkey registered without one.
+const PASSKEY_LABEL: &str = "Passkey";
+/// What the user handle of an account is derived from (HMAC-SHA256 under `AUTH_MFA_KEY`).
+const HANDLE_LABEL: &[u8] = b"rsauth.passkey.handle";
 
 impl MfaService {
     /// The security key ports, or `MethodDisabled` while security keys are off.
@@ -81,32 +88,50 @@ impl MfaService {
         .await
     }
 
+    /// Whether keys can be registered as sign-in passkeys (`passkey` in `AUTH_METHODS`).
+    pub fn passkeys_sign_in(&self) -> bool {
+        self.keys.is_some() && self.passkey
+    }
+
     /// Starts registering a security key for the caller: the options for
     /// `navigator.credentials.create`. Needs what [`MfaService::begin`] needs (a step-up while
     /// the account has a primary factor, otherwise a recent sign-in). `Validation` on
-    /// `credential` when the account holds 10 keys.
-    pub async fn register_options(&self, principal: &Principal) -> AuthResult<CreationOptions> {
+    /// `credential` when the account holds 10 keys. With `passkey`, the key is a sign-in passkey
+    /// (ADR-015): the options require a discoverable credential and user verification;
+    /// `MethodDisabled` while `passkey` is not in `AUTH_METHODS`.
+    pub async fn register_options(
+        &self,
+        principal: &Principal,
+        passkey: bool,
+    ) -> AuthResult<CreationOptions> {
         let keys = self.keys()?;
+        self.sign_in_allowed(passkey)?;
         let session = self.own(principal)?;
         let user = self.admit(principal).await?;
-        self.creation(keys, &user, Binding::Session(session)).await
+        self.creation(keys, &user, Binding::Session(session), passkey)
+            .await
     }
 
     /// Finishes registering a security key for the caller with the browser's response to
     /// [`MfaService::register_options`]. The key becomes a factor, the caller's other sessions
     /// and open challenges are revoked, and the current session becomes `aal2`. `label` is
-    /// trimmed (default "Security key"). `InvalidCode` when the ceremony is spent or expired or
-    /// the response does not verify; `FactorExists` when the credential is registered already.
+    /// trimmed (default "Security key", or "Passkey"). `InvalidCode` when the ceremony is spent
+    /// or expired or the response does not verify; `FactorExists` when the credential is
+    /// registered already. With `passkey`, the key is a sign-in passkey (ADR-015): the response
+    /// must show user verification and must not report a credential that is not discoverable
+    /// (`InvalidCode` otherwise); `MethodDisabled` while `passkey` is not in `AUTH_METHODS`.
     pub async fn register(
         &self,
         principal: &Principal,
         response: &Attestation,
         label: Option<&str>,
+        passkey: bool,
     ) -> AuthResult<Passkey> {
         let keys = self.keys()?;
+        self.sign_in_allowed(passkey)?;
         let session = self.own(principal)?;
         let user = self.admit(principal).await?;
-        let label = label_text(label)?;
+        let label = label_text(label, passkey)?;
         let binding = Binding::Session(session);
         let Some(ceremony) = keys
             .repo
@@ -120,7 +145,7 @@ impl MfaService {
         else {
             return Err(AuthError::InvalidCode);
         };
-        let key = self.attest(keys, &user, &ceremony, response, label)?;
+        let key = self.attest(keys, &user, &ceremony, response, label, passkey)?;
         match keys.repo.add(&key, MAX_PASSKEYS, None).await? {
             Added::Added => {}
             other => return Err(refusal(other)),
@@ -132,6 +157,7 @@ impl MfaService {
         tracing::info!(
             user_id = %user.id,
             factor = %FactorKind::WebAuthn,
+            sign_in = key.sign_in,
             revoked,
             "rsauth.mfa.enrolled"
         );
@@ -157,7 +183,8 @@ impl MfaService {
             .get(challenge.user_id)
             .await?
             .ok_or(AuthError::InvalidCode)?;
-        self.creation(keys, &user, Binding::Challenge(&hash)).await
+        self.creation(keys, &user, Binding::Challenge(&hash), false)
+            .await
     }
 
     /// Finishes an enrollment challenge with a security key: the browser's response to
@@ -181,7 +208,7 @@ impl MfaService {
             return Err(reject(slot, client));
         };
         let user = self.vet(&challenge).await?;
-        let label = label_text(label)?;
+        let label = label_text(label, false)?;
         let binding = Binding::Challenge(&hash);
         let Some(ceremony) = keys
             .repo
@@ -195,7 +222,7 @@ impl MfaService {
         else {
             return Err(reject(slot, client));
         };
-        let Ok(key) = self.attest(keys, &user, &ceremony, response, label) else {
+        let Ok(key) = self.attest(keys, &user, &ceremony, response, label, false) else {
             return Err(reject(slot, client));
         };
         match keys.repo.add(&key, MAX_PASSKEYS, Some(&hash)).await? {
@@ -235,7 +262,7 @@ impl MfaService {
         let keys = self.keys()?;
         self.own(principal)?;
         self.step.check(principal).await?;
-        let label = label_text(Some(label))?;
+        let label = label_text(Some(label), false)?;
         if keys.repo.rename(principal.user_id, id, &label).await? {
             Ok(())
         } else {
@@ -313,32 +340,60 @@ impl MfaService {
             key: Box::new(key),
             challenge: ceremony.challenge,
             assertion,
+            sign_in: false,
         }))
+    }
+
+    /// Checks the assertion of a passkey sign-in (ADR-015) under the account's second-step
+    /// lockout, as a second factor is: `key` is the sign-in passkey the assertion names and
+    /// `challenge` the one of the ceremony it answers. Requires user verification and the user
+    /// handle. `InvalidCode` for an assertion that does not pass, `MfaLocked` while the account
+    /// is locked or at the limit; a failure keeps the client's slot.
+    pub(crate) async fn sign_in_key(
+        &self,
+        key: Passkey,
+        challenge: Vec<u8>,
+        assertion: &Assertion,
+        slot: Slot<'_>,
+        client: &ClientInfo,
+    ) -> AuthResult<()> {
+        self.keys()?;
+        let user = key.user_id;
+        let check = Check::Key {
+            key: Box::new(key),
+            challenge,
+            assertion,
+            sign_in: true,
+        };
+        self.guarded(user, check, None, slot, client).await?;
+        Ok(())
     }
 
     /// Checks an assertion of `key` against the ceremony's challenge, then the rules the core
     /// keeps: the user handle, the backup eligibility, and the signature counter (refused when
     /// the stored counter is nonzero and the new one is not higher, a drop to 0 included: a sign
-    /// of a cloned authenticator). Records the use atomically, never lowering the stored
-    /// counter; `false` for anything refused.
+    /// of a cloned authenticator). With `sign_in` (passkey sign-in), user verification and the
+    /// user handle are required. Records the use atomically, never lowering the stored counter;
+    /// `false` for anything refused.
     pub(crate) async fn assert_key(
         &self,
         key: &Passkey,
         challenge: &[u8],
         assertion: &Assertion,
+        sign_in: bool,
     ) -> AuthResult<bool> {
         let keys = self.keys()?;
         let expected = Expectation::new(
             challenge,
             keys.config.rp_id(),
             keys.config.origins(),
-            USER_VERIFICATION,
+            sign_in || USER_VERIFICATION,
         );
         let verified = match keys
             .verifier
             .authenticate(&expected, assertion, &key.public_key)
         {
-            Ok(verified) if admits(key, assertion, &verified) => verified,
+            Ok(verified) if admits(key, assertion, &verified, sign_in) => verified,
             Ok(_) => return Ok(false),
             Err(reason) => {
                 tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = %reason, "rsauth.mfa.webauthn.rejected");
@@ -388,12 +443,14 @@ impl MfaService {
         })
     }
 
-    /// Opens a registration ceremony for `user` and returns its options.
+    /// Opens a registration ceremony for `user` and returns its options; with `passkey`, for a
+    /// sign-in passkey (a discoverable credential and user verification required).
     async fn creation(
         &self,
         keys: &Keys,
         user: &User,
         binding: Binding<'_>,
+        passkey: bool,
     ) -> AuthResult<CreationOptions> {
         let held = keys.repo.list(user.id).await?;
         if held.len() >= MAX_PASSKEYS {
@@ -405,14 +462,36 @@ impl MfaService {
             challenge: ceremony.challenge,
             rp_id: keys.config.rp_id().to_owned(),
             rp_name: keys.config.rp_name().to_owned(),
-            user_handle: user_handle(user.id),
+            user_handle: self.handle(user.id),
             user_name: user.username.as_str().to_owned(),
             display_name: user.display_name.as_str().to_owned(),
             algorithms: ALGORITHMS.to_vec(),
             exclude: held.iter().map(KeyDescriptor::from).collect(),
-            user_verification: USER_VERIFICATION,
+            user_verification: passkey || USER_VERIFICATION,
+            resident_key: passkey,
             timeout_ms: timeout_ms(),
         })
+    }
+
+    /// `MethodDisabled` (`passkey`) for a sign-in passkey while passkey sign-in is off.
+    fn sign_in_allowed(&self, passkey: bool) -> AuthResult<()> {
+        if passkey && !self.passkey {
+            return Err(AuthError::MethodDisabled { method: "passkey" });
+        }
+        Ok(())
+    }
+
+    /// The WebAuthn user handle of an account (ADR-015): HMAC-SHA256 of its id under a key
+    /// derived from `AUTH_MFA_KEY`. Stable across the account's keys, unlinkable to the account
+    /// without the server key, free of personal data, and in need of no storage. Keys registered
+    /// before carry the account id's 16 bytes; each key keeps the handle it was created with.
+    fn handle(&self, user: UserId) -> Vec<u8> {
+        let key = self
+            .crypto
+            .hmac_sha256(self.config.key().bytes(), HANDLE_LABEL);
+        self.crypto
+            .hmac_sha256(&key, user.as_uuid().as_bytes())
+            .to_vec()
     }
 
     /// A new ceremony with a random 32-byte challenge.
@@ -429,7 +508,10 @@ impl MfaService {
     }
 
     /// Verifies a registration response against its ceremony and builds the key to store.
-    /// `InvalidCode` when it does not verify (the reason is logged).
+    /// `InvalidCode` when it does not verify (the reason is logged). With `passkey`, user
+    /// verification is required and a credential the browser reports as not discoverable
+    /// (`credProps.rk` false) is refused: the options required a resident key, so a browser that
+    /// does not report it made one or failed.
     fn attest(
         &self,
         keys: &Keys,
@@ -437,12 +519,17 @@ impl MfaService {
         ceremony: &Ceremony,
         response: &Attestation,
         label: String,
+        passkey: bool,
     ) -> AuthResult<Passkey> {
+        if passkey && response.discoverable == Some(false) {
+            tracing::warn!(user_id = %user.id, reason = "not-discoverable", "rsauth.mfa.webauthn.rejected");
+            return Err(AuthError::InvalidCode);
+        }
         let expected = Expectation::new(
             &ceremony.challenge,
             keys.config.rp_id(),
             keys.config.origins(),
-            USER_VERIFICATION,
+            passkey || USER_VERIFICATION,
         );
         let credential = keys
             .verifier
@@ -468,7 +555,8 @@ impl MfaService {
             backup_eligible: credential.backup_eligible,
             backup_state: credential.backup_state,
             discoverable: response.discoverable,
-            user_handle: user_handle(user.id),
+            user_handle: self.handle(user.id),
+            sign_in: passkey,
             created_at: self.clock.now(),
             last_used_at: None,
         })
@@ -476,15 +564,15 @@ impl MfaService {
 }
 
 /// The rules the core keeps on a verified assertion of `key`: the user handle (when the
-/// authenticator returned one), the backup eligibility (which never changes), and the signature
-/// counter (WebAuthn Level 3, section 7.2, step 21: once the stored counter is nonzero, the new
-/// one must be higher, so a drop to 0 is refused too, a sign of a cloned authenticator; a key
-/// that never counts stays at 0 and passes).
-fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified) -> bool {
-    let handle_ok = assertion
-        .user_handle
-        .as_ref()
-        .is_none_or(|handle| *handle == key.user_handle);
+/// authenticator returned one; always for passkey sign-in, `sign_in`), the backup eligibility
+/// (which never changes), and the signature counter (WebAuthn Level 3, section 7.2, step 21:
+/// once the stored counter is nonzero, the new one must be higher, so a drop to 0 is refused
+/// too, a sign of a cloned authenticator; a key that never counts stays at 0 and passes).
+fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified, sign_in: bool) -> bool {
+    let handle_ok = match &assertion.user_handle {
+        Some(handle) => *handle == key.user_handle,
+        None => !sign_in,
+    };
     if !handle_ok || verified.backup_eligible != key.backup_eligible {
         tracing::warn!(user_id = %key.user_id, passkey_id = %key.id, reason = "credential", "rsauth.mfa.webauthn.rejected");
         return false;
@@ -502,22 +590,20 @@ fn admits(key: &Passkey, assertion: &Assertion, verified: &Verified) -> bool {
     true
 }
 
-/// The WebAuthn user handle of an account: the 16 bytes of its id. Opaque to the authenticator,
-/// stable across the account's keys (passkey sign-in finds the account by it), and free of
-/// personal data.
-fn user_handle(user: UserId) -> Vec<u8> {
-    user.as_uuid().as_bytes().to_vec()
-}
-
 fn timeout_ms() -> u32 {
     u32::try_from(CEREMONY.num_milliseconds()).unwrap_or(u32::MAX)
 }
 
-/// A key's label: trimmed, the default when empty or missing, at most 64 characters without
-/// control characters (`Validation` on `label`).
-fn label_text(label: Option<&str>) -> AuthResult<String> {
+/// A key's label: trimmed, the default when empty or missing ("Passkey" for a sign-in
+/// passkey), at most 64 characters without control characters (`Validation` on `label`).
+fn label_text(label: Option<&str>, passkey: bool) -> AuthResult<String> {
     let text = label.map(str::trim).filter(|text| !text.is_empty());
-    let label = Label::parse(text.unwrap_or(DEFAULT_LABEL), "label")?;
+    let default = if passkey {
+        PASSKEY_LABEL
+    } else {
+        DEFAULT_LABEL
+    };
+    let label = Label::parse(text.unwrap_or(default), "label")?;
     Ok(label.as_str().to_owned())
 }
 

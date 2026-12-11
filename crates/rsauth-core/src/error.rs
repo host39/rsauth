@@ -146,6 +146,12 @@ pub enum AuthError {
     #[error("An authenticator app is already set up for this account.")]
     FactorExists,
 
+    /// A passkey sign-in did not pass: the assertion does not verify, the passkey is unknown or
+    /// not registered for sign-in, the user was not verified, or the ceremony is unknown,
+    /// expired, or spent; deliberately does not say which. Maps to 401.
+    #[error("This passkey was not accepted. Try again, or sign in another way.")]
+    PasskeyRejected,
+
     /// Infrastructure failure. `key` is a dotted log key, never shown to clients. Maps to 500.
     #[error("{key}")]
     Internal {
@@ -228,6 +234,7 @@ impl AuthError {
             Self::StepUpRequired => "STEP_UP_REQUIRED",
             Self::LastFactor => "LAST_FACTOR",
             Self::FactorExists => "FACTOR_EXISTS",
+            Self::PasskeyRejected => "PASSKEY_REJECTED",
             Self::Internal { .. } => "INTERNAL_ERROR",
         }
     }
@@ -252,7 +259,8 @@ impl AuthError {
             | Self::ReauthRequired
             | Self::MfaRequired
             | Self::MfaEnrollmentRequired
-            | Self::StepUpRequired => 401,
+            | Self::StepUpRequired
+            | Self::PasskeyRejected => 401,
             Self::Forbidden { .. }
             | Self::SetupRequired
             | Self::RegistrationClosed
@@ -341,6 +349,7 @@ mod tests {
             (AuthError::StepUpRequired, "STEP_UP_REQUIRED"),
             (AuthError::LastFactor, "LAST_FACTOR"),
             (AuthError::FactorExists, "FACTOR_EXISTS"),
+            (AuthError::PasskeyRejected, "PASSKEY_REJECTED"),
             (
                 AuthError::RateLimited {
                     retry_after_secs: 1,

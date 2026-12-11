@@ -32,11 +32,14 @@ import {
   opaqueRegisterFinishRequestSchema,
   opaqueRegisterStartBodySchema,
   opaqueRegisterStartRequestSchema,
+  passkeyBeginBodySchema,
+  passkeyFinishRequestSchema,
   passkeyListBodySchema,
   passkeyRenameRequestSchema,
   passwordResetRequestSchema,
   recoveryCodesBodySchema,
   retryAfterSecs,
+  SIGN_IN_METHODS,
   SIGNUPS,
   sessionListBodySchema,
   setupStatusBodySchema,
@@ -55,6 +58,7 @@ import {
   vaultBodySchema,
   vaultSlotRequestSchema,
   webauthnCreationBodySchema,
+  webauthnRegisterBeginRequestSchema,
   webauthnRegisterRequestSchema,
   webauthnRequestBodySchema,
   webauthnVerifyRequestSchema,
@@ -640,12 +644,49 @@ test("security key responses parse", () => {
         backupEligible: false,
         backupState: false,
         discoverable: true,
+        signIn: false,
         createdAt: "2026-12-06T18:15:34.353004Z",
       },
     ],
     total: 1,
   });
   assert.equal(keys.items[0]?.lastUsedAt, undefined);
+});
+
+test("passkey sign-in parses its ceremony and refuses an empty token", () => {
+  assert.equal(authRoutes.passkeyBegin, "/auth/passkey/begin");
+  assert.equal(authRoutes.resetUserMfa("a b"), "/admin/users/a%20b/mfa");
+  assert.ok(SIGN_IN_METHODS.includes("passkey"));
+  const begin = passkeyBeginBodySchema.parse({
+    data: {
+      token: "c2VjcmV0LXRva2Vu",
+      options: {
+        challenge: "DJfZzvbsFkdvtMYcOqM0Kf7g5wZ_Reu6TLwhsF8RKDY",
+        timeout: 300000,
+        rpId: "example.com",
+        allowCredentials: [],
+        userVerification: "required",
+      },
+      expiresAt: "2026-12-06T18:20:34.353004Z",
+    },
+  });
+  const requestJson: PublicKeyCredentialRequestOptionsJSON = begin.data.options;
+  assert.equal(requestJson.userVerification, "required");
+  const credential = {
+    id: "AQID",
+    rawId: "AQID",
+    type: "public-key",
+    response: {
+      clientDataJSON: "e30",
+      authenticatorData: "AAAA",
+      signature: "MEUC",
+      userHandle: "AQ",
+    },
+    clientExtensionResults: {},
+  };
+  assert.equal(passkeyFinishRequestSchema.safeParse({ token: "t", credential }).success, true);
+  assert.equal(passkeyFinishRequestSchema.safeParse({ token: "", credential }).success, false);
+  assert.equal(webauthnRegisterBeginRequestSchema.parse({ passkey: true }).passkey, true);
 });
 
 test("OPAQUE routes and requests carry base64url messages", () => {

@@ -1,11 +1,12 @@
 //! `SqlxPasskeyRepository`: security keys and passkeys in `auth.passkeys` and their ceremonies
-//! in `auth.webauthn_challenges` (ADR-009).
+//! in `auth.webauthn_challenges` (ADR-009), and the usernameless ceremonies of passkey sign-in in
+//! `auth.passkey_challenges` (ADR-015).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    Added, AuthError, AuthResult, BoxError, Ceremony, CeremonyPurpose, Passkey, PasskeyId,
-    PasskeyRepository, Removal, TokenHash, UserId,
+    Added, AuthError, AuthResult, BoxError, Ceremony, CeremonyPurpose, Passkey, PasskeyChallenge,
+    PasskeyId, PasskeyRepository, Removal, TokenHash, UserId,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -16,8 +17,15 @@ use crate::repositories::shared::{count, internal, orphaned, violates};
 /// The account `$1`'s keys as [`PasskeyRow`]s, oldest first.
 const LIST: &str = concat!(
     "SELECT created_at, last_used_at, sign_count, id, user_id, backup_eligible, backup_state, ",
-    "discoverable, credential_id, public_key, aaguid, user_handle, label, transports ",
+    "discoverable, sign_in, credential_id, public_key, aaguid, user_handle, label, transports ",
     "FROM auth.passkeys WHERE user_id = $1 ORDER BY created_at, id"
+);
+
+/// The key with credential id `$1` as a [`PasskeyRow`].
+const FIND: &str = concat!(
+    "SELECT created_at, last_used_at, sign_count, id, user_id, backup_eligible, backup_state, ",
+    "discoverable, sign_in, credential_id, public_key, aaguid, user_handle, label, transports ",
+    "FROM auth.passkeys WHERE credential_id = $1"
 );
 
 /// [`PasskeyRepository`] on Postgres, with runtime-checked queries.
@@ -43,6 +51,7 @@ struct PasskeyRow {
     backup_eligible: bool,
     backup_state: bool,
     discoverable: Option<bool>,
+    sign_in: bool,
     credential_id: Vec<u8>,
     public_key: Vec<u8>,
     aaguid: Vec<u8>,
@@ -70,6 +79,7 @@ impl TryFrom<PasskeyRow> for Passkey {
             backup_state: row.backup_state,
             discoverable: row.discoverable,
             user_handle: row.user_handle,
+            sign_in: row.sign_in,
             created_at: row.created_at,
             last_used_at: row.last_used_at,
         })
@@ -167,9 +177,9 @@ impl PasskeyRepository for SqlxPasskeyRepository {
         }
         let inserted = sqlx::query(concat!(
             "INSERT INTO auth.passkeys (created_at, last_used_at, sign_count, id, user_id, ",
-            "backup_eligible, backup_state, discoverable, credential_id, public_key, aaguid, ",
-            "user_handle, label, transports) ",
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
+            "backup_eligible, backup_state, discoverable, sign_in, credential_id, public_key, ",
+            "aaguid, user_handle, label, transports) ",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
         ))
         .bind(key.created_at)
         .bind(key.last_used_at)
@@ -179,6 +189,7 @@ impl PasskeyRepository for SqlxPasskeyRepository {
         .bind(key.backup_eligible)
         .bind(key.backup_state)
         .bind(key.discoverable)
+        .bind(key.sign_in)
         .bind(key.credential_id.as_slice())
         .bind(key.public_key.as_slice())
         .bind(key.aaguid.as_slice())
@@ -317,5 +328,62 @@ impl PasskeyRepository for SqlxPasskeyRepository {
         .await
         .map_err(internal("rsauth.webauthn-challenges.take.failed"))?;
         row.map(Ceremony::try_from).transpose()
+    }
+
+    async fn find(&self, credential_id: &[u8]) -> AuthResult<Option<Passkey>> {
+        let row: Option<PasskeyRow> = sqlx::query_as(FIND)
+            .bind(credential_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal("rsauth.passkeys.find.failed"))?;
+        row.map(Passkey::try_from).transpose()
+    }
+
+    async fn issue(&self, challenge: &PasskeyChallenge) -> AuthResult<()> {
+        sqlx::query(concat!(
+            "INSERT INTO auth.passkey_challenges (created_at, expires_at, token_hash, challenge) ",
+            "VALUES ($1, $2, $3, $4)"
+        ))
+        .bind(challenge.created_at)
+        .bind(challenge.expires_at)
+        .bind(challenge.token_hash.as_bytes().as_slice())
+        .bind(challenge.challenge.as_slice())
+        .execute(&self.pool)
+        .await
+        .map_err(internal("rsauth.passkey-challenges.issue.failed"))?;
+        Ok(())
+    }
+
+    /// One statement: of two requests with the same token, only one gets the challenge.
+    async fn redeem(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<PasskeyChallenge>> {
+        let row: Option<(DateTime<Utc>, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(concat!(
+            "DELETE FROM auth.passkey_challenges WHERE token_hash = $1 ",
+            "RETURNING created_at, expires_at, challenge"
+        ))
+        .bind(hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal("rsauth.passkey-challenges.redeem.failed"))?;
+        Ok(row
+            .map(|(created_at, expires_at, challenge)| PasskeyChallenge {
+                token_hash: *hash,
+                challenge,
+                created_at,
+                expires_at,
+            })
+            .filter(|challenge| challenge.is_open(at)))
+    }
+
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        let done = sqlx::query("DELETE FROM auth.passkey_challenges WHERE expires_at <= $1")
+            .bind(before)
+            .execute(&self.pool)
+            .await
+            .map_err(internal("rsauth.passkey-challenges.purge.failed"))?;
+        Ok(done.rows_affected())
     }
 }

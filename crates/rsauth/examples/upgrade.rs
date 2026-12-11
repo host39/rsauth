@@ -11,8 +11,9 @@
 //!   upgraded schema (an administrator confirms an address and signs in with it), and that the
 //!   key vault `seed` stored still verifies and unlocks with its passphrase and its recovery key
 //!   and still accepts a change, that the account `seed` gave an authenticator app still
-//!   takes the second step (with a recovery code), and that the OPAQUE account `seed` wrote
-//!   still signs in with the export key it had. Passwords are OPAQUE only: the classic passwords
+//!   takes the second step (with a recovery code), that the OPAQUE account `seed` wrote
+//!   still signs in with the export key it had, that a passkey `seed` registered for sign-in
+//!   signs in without a username, and that a key registered as a second factor does not. Passwords are OPAQUE only: the classic passwords
 //!   of a manifest before format 8 are gone after the upgrade, so `check` then only makes sure
 //!   that no such password signs in and that the accounts and their factors are kept.
 //!
@@ -37,7 +38,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth::opaque::{ClientError, Login, Registration};
 use rsauth::ports::{Identity, IdentityKey, IdentityVerifier, MfaCipher, MfaCrypto, Provider};
-use rsauth::testing::FakeKeys;
+use rsauth::testing::{FAKE_PRESENT, FakeKeys};
 use rsauth::vault::{
     Header, KdfParams, Keys, RecoveryKey, Secret, Slot, encoding, new_id, new_prf_salt, prf, unlock,
 };
@@ -64,8 +65,8 @@ const DATABASE_PREFIX: &str = "rsauth_upgrade";
 /// format 6 added `opaque`, format 7 added a security key slot bound to a relying party id
 /// (`securityKeySlot`, `prfOutput`, `rpId`) to `vault`, and from format 8 every sample password
 /// is an OPAQUE one (before, all but the `opaque` account's were classic, which the upgrade to
-/// OPAQUE only drops).
-const FORMAT: u64 = 8;
+/// OPAQUE only drops). Format 9 added `signInKeys`, passkeys registered for sign-in.
+const FORMAT: u64 = 9;
 
 /// The first format whose sample passwords are all OPAQUE.
 const OPAQUE_FORMAT: u64 = 8;
@@ -93,6 +94,12 @@ const MFA_ACCOUNT: &str = "guarded";
 /// the contract between `seed` and `check`: the stored public key is what the fake's assertion
 /// signs with.
 const KEY_ACCOUNT: &str = "keyholder";
+
+/// The account `seed` gives a passkey registered for sign-in (format 9 and later).
+const SIGN_IN_ACCOUNT: &str = "passwordless";
+
+/// The user verification flag of an assertion of `FakeKeys` (with `FAKE_PRESENT`).
+const FAKE_VERIFIED: u8 = 4;
 
 /// The relying party of the sample key.
 const RP_ID: &str = "example.com";
@@ -194,7 +201,7 @@ impl IdentityVerifier for SampleVerifier {
 /// security keys through `FakeKeys`.
 async fn facade(pool: &PgPool, env: &[(&str, &str)]) -> Result<RsAuth> {
     let mut env: HashMap<&str, &str> = env.iter().copied().collect();
-    env.insert("AUTH_METHODS", "password,microsoft");
+    env.insert("AUTH_METHODS", "password,microsoft,passkey");
     env.insert("AUTH_VAULT", "true");
     env.insert("AUTH_MFA", "true");
     env.insert("AUTH_MFA_KEY", MFA_KEY);
@@ -375,12 +382,14 @@ async fn seed(url: &str, manifest: &Path) -> Result {
     let vault = seed_vault(&auth, &admin, first).await?;
     let mfa = seed_mfa(&auth, &admin).await?;
     let passkeys = seed_passkeys(&auth, &admin).await?;
+    let sign_in_keys = seed_sign_in_keys(&auth, &admin).await?;
     let opaque = seed_opaque(&auth, &admin).await?;
     seed_widgets(&pool, &ids).await?;
 
     let factors = Factors {
         mfa,
         passkeys,
+        sign_in_keys,
         opaque,
     };
     write(manifest, sessions, microsoft, vault, factors)?;
@@ -432,6 +441,7 @@ async fn seed_widgets(pool: &PgPool, ids: &HashMap<&str, UserId>) -> Result {
 struct Factors {
     mfa: Vec<Value>,
     passkeys: Vec<Value>,
+    sign_in_keys: Vec<Value>,
     /// The account whose export key `seed` records (a password, written here to keep `write`
     /// short).
     opaque: Vec<Value>,
@@ -466,6 +476,7 @@ fn write(
         "vault": vault,
         "mfa": factors.mfa,
         "passkeys": factors.passkeys,
+        "signInKeys": factors.sign_in_keys,
         "opaque": factors.opaque,
         "widgets": WIDGETS.len(),
     });
@@ -693,9 +704,11 @@ async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
         b"upgrade-sample-key".as_slice(),
         b"upgrade-public-key".as_slice(),
     );
-    let options = mfa.register_options(&caller).await?;
+    let options = mfa.register_options(&caller, false).await?;
     let response = FakeKeys::attestation(credential, public, &options.challenge);
-    let key = mfa.register(&caller, &response, Some("Sample key")).await?;
+    let key = mfa
+        .register(&caller, &response, Some("Sample key"), false)
+        .await?;
     // Registering stepped the session up; the key proves the change.
     let caller = auth.service().verify(signed.token.expose()).await?;
     let options = mfa.step_up_options(&caller).await?;
@@ -711,6 +724,34 @@ async fn seed_passkeys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
         "publicKey": encoding::encode(public),
         "signCount": 1,
         "recoveryCodes": codes,
+    })])
+}
+
+/// Gives [`SIGN_IN_ACCOUNT`] a passkey registered for sign-in. Returns its manifest entry, with
+/// the user handle the key holds.
+async fn seed_sign_in_keys(auth: &RsAuth, admin: &Principal) -> Result<Vec<Value>> {
+    let mfa = auth
+        .mfa()
+        .ok_or("upgrade.config.invalid two-factor is off")?;
+    create(auth, admin, SIGN_IN_ACCOUNT, Role::User).await?;
+    let signed = login(auth, SIGN_IN_ACCOUNT, &password(SIGN_IN_ACCOUNT)).await?;
+    let caller = auth.service().verify(signed.token.expose()).await?;
+    let (credential, public) = (
+        b"upgrade-sign-in-key".as_slice(),
+        b"upgrade-sign-in-public".as_slice(),
+    );
+    let options = mfa.register_options(&caller, true).await?;
+    let response = FakeKeys::attestation(credential, public, &options.challenge);
+    let key = mfa.register(&caller, &response, None, true).await?;
+    Ok(vec![json!({
+        "username": SIGN_IN_ACCOUNT,
+        "password": password(SIGN_IN_ACCOUNT),
+        "id": caller.user_id.to_string(),
+        "keyId": key.id.to_string(),
+        "credentialId": encoding::encode(credential),
+        "publicKey": encoding::encode(public),
+        "userHandle": encoding::encode(&options.user_handle),
+        "signCount": 0,
     })])
 }
 
@@ -785,6 +826,7 @@ async fn check(url: &str, manifest: &Path) -> Result {
     check_vault(&auth, &manifest).await?;
     check_mfa(&auth, &admin, &manifest).await?;
     check_passkeys(&auth, &admin, &manifest).await?;
+    check_sign_in_keys(&auth, &manifest).await?;
     check_opaque(&auth, &manifest).await?;
     check_total(&auth, &admin, &manifest).await?;
     check_email(&pool, &admin).await?;
@@ -807,6 +849,7 @@ async fn check_total(auth: &RsAuth, admin: &Principal, manifest: &Value) -> Resu
         + entries(manifest, "microsoft").len()
         + entries(manifest, "mfa").len()
         + entries(manifest, "passkeys").len()
+        + entries(manifest, "signInKeys").len()
         + entries(manifest, "opaque").len();
     assert_eq!(
         total,
@@ -1178,6 +1221,76 @@ async fn check_passkeys(auth: &RsAuth, admin: &Principal, manifest: &Value) -> R
             usize::try_from(summary.recovery_codes)?,
             entries(&entry, "recoveryCodes").len(),
             "recovery codes of {username}"
+        );
+    }
+    Ok(())
+}
+
+/// Tries the usernameless sign-in of a passkey: a fresh ceremony, then an assertion with the user
+/// verification flag and `handle`.
+async fn passkey_sign_in(
+    auth: &RsAuth,
+    credential: &[u8],
+    public: &[u8],
+    handle: Vec<u8>,
+    count: u32,
+) -> Result<AuthResult<SignedIn>> {
+    let passkey = auth
+        .passkey()
+        .ok_or("upgrade.config.invalid passkey sign-in is off")?;
+    let start = passkey.begin(&client()).await?;
+    let mut assertion = FakeKeys::flagged(
+        credential,
+        public,
+        &start.options.challenge,
+        count,
+        FAKE_PRESENT | FAKE_VERIFIED,
+    );
+    assertion.user_handle = Some(handle);
+    Ok(passkey
+        .finish(start.token.expose(), &assertion, &client())
+        .await)
+}
+
+/// The 16 bytes of an account id in its hyphenated text form: the user handle of a key
+/// registered before passkey sign-in.
+fn id_bytes(id: &str) -> Result<Vec<u8>> {
+    let hex: Vec<u8> = id.bytes().filter(|byte| *byte != b'-').collect();
+    if hex.len() != 32 {
+        return Err(format!("upgrade.check.failed account id {id}").into());
+    }
+    let pairs = (0..16).map(|index| {
+        let pair = std::str::from_utf8(&hex[index * 2..index * 2 + 2]).unwrap_or_default();
+        u8::from_str_radix(pair, 16)
+    });
+    Ok(pairs.collect::<std::result::Result<Vec<u8>, _>>()?)
+}
+
+/// A key registered as a second factor (every one `passkeys` lists) does not sign in on its own,
+/// and from format 9 the sign-in passkey of `signInKeys` does, at the second assurance level.
+async fn check_sign_in_keys(auth: &RsAuth, manifest: &Value) -> Result {
+    for entry in entries(manifest, "passkeys") {
+        let username = text(&entry, "username")?;
+        let credential = encoding::decode(text(&entry, "credentialId")?, "credentialId")?;
+        let public = encoding::decode(text(&entry, "publicKey")?, "publicKey")?;
+        let handle = id_bytes(text(&entry, "id")?)?;
+        let attempt = passkey_sign_in(auth, &credential, &public, handle, u32::MAX).await?;
+        expect_code(&attempt, "PASSKEY_REJECTED", username)?;
+    }
+    for entry in entries(manifest, "signInKeys") {
+        let username = text(&entry, "username")?;
+        let credential = encoding::decode(text(&entry, "credentialId")?, "credentialId")?;
+        let public = encoding::decode(text(&entry, "publicKey")?, "publicKey")?;
+        let handle = encoding::decode(text(&entry, "userHandle")?, "userHandle")?;
+        let count = entry["signCount"].as_u64().unwrap_or_default() + 1;
+        let signed = passkey_sign_in(auth, &credential, &public, handle, u32::try_from(count)?)
+            .await?
+            .map_err(|error| format!("upgrade.check.failed passkey of {username}: {error}"))?;
+        assert_eq!(signed.user.id.to_string(), text(&entry, "id")?, "account");
+        assert_eq!(
+            signed.session.methods,
+            [AuthMethod::Passkey],
+            "methods of a passkey sign-in"
         );
     }
     Ok(())

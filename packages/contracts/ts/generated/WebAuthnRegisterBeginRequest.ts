@@ -4,4 +4,9 @@
  * `POST /auth/mfa/webauthn/register/begin`: signed in, or with the challenge of an enrollment
  * step.
  */
-export type WebAuthnRegisterBeginRequest = { challenge?: string, };
+export type WebAuthnRegisterBeginRequest = { challenge?: string, 
+/**
+ * `true` registers a sign-in passkey (ADR-015): a discoverable credential with user
+ * verification required. Signed in only, while `passkey` is in `AUTH_METHODS`.
+ */
+passkey?: boolean, };

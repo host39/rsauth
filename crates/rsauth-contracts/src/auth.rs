@@ -32,24 +32,29 @@ pub enum SignInMethod {
     Oidc,
     /// A code or link mailed to the address, redeemed for a session (`POST /auth/email/verify`).
     Email,
+    /// A discoverable passkey that verifies the user, without a username
+    /// (`POST /auth/passkey/finish`), for a session at `aal2`.
+    Passkey,
 }
 
 impl SignInMethod {
     /// Every method.
-    pub const ALL: [SignInMethod; 4] = [
+    pub const ALL: [SignInMethod; 5] = [
         SignInMethod::Password,
         SignInMethod::Microsoft,
         SignInMethod::Oidc,
         SignInMethod::Email,
+        SignInMethod::Passkey,
     ];
 
-    /// The wire value: `password`, `microsoft`, `oidc`, or `email`.
+    /// The wire value: `password`, `microsoft`, `oidc`, `email`, or `passkey`.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Password => "password",
             Self::Microsoft => "microsoft",
             Self::Oidc => "oidc",
             Self::Email => "email",
+            Self::Passkey => "passkey",
         }
     }
 
@@ -321,7 +326,7 @@ mod tests {
         .expect("reads");
         assert!(older.methods.is_empty());
         let newer: SetupStatusResponse = serde_json::from_str(
-            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"methods":["passkey","microsoft"]}"#,
+            r#"{"needsSetup":false,"registration":"off","passwordRecovery":false,"methods":["saml","microsoft"]}"#,
         )
         .expect("reads");
         assert_eq!(newer.methods, [SignInMethod::Microsoft]);

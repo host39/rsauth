@@ -5,6 +5,7 @@
  */
 export type WebAuthnUser = { 
 /**
- * The user handle: the account id's 16 bytes, base64url.
+ * The user handle: 32 bytes derived from the account id under the server key, base64url
+ * (never the account id or the username).
  */
 id: string, name: string, displayName: string, };

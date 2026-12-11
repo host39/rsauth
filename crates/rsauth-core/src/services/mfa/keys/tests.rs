@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
 use crate::config::{AuthConfig, MfaBuilder, MfaConfig, WebAuthnConfig};
-use crate::entities::{NewCredential, Rejection, Verified};
+use crate::entities::{NewCredential, PasskeyChallenge, Rejection, Verified};
 use crate::ports::{Clock, PasskeyRepository, PasskeyVerifier};
 use crate::services::SignIn;
 use crate::services::fixture::{Harness, PASSWORD, client, client_at};
@@ -87,12 +87,17 @@ impl SoftKey {
 /// Registers `key` for the caller.
 async fn register(mfa: &MfaService, principal: &Principal, key: &SoftKey) -> Passkey {
     let options = mfa
-        .register_options(principal)
+        .register_options(principal, false)
         .await
         .expect("registration starts");
-    mfa.register(principal, &key.attest(&options.challenge), Some("Blue key"))
-        .await
-        .expect("registers")
+    mfa.register(
+        principal,
+        &key.attest(&options.challenge),
+        Some("Blue key"),
+        false,
+    )
+    .await
+    .expect("registers")
 }
 
 async fn sign_in(harness: &Harness, username: &str) -> SignIn {
@@ -124,11 +129,14 @@ async fn registration_makes_a_factor_and_sign_in_takes_the_key() {
     let first = harness.register("root").await.expect("registers");
     let other = harness.login("root", PASSWORD).await.expect("signs in");
     let root = harness.principal(&first).await;
-    let options = mfa.register_options(&root).await.expect("starts");
+    let options = mfa.register_options(&root, false).await.expect("starts");
     assert_eq!(options.rp_id, "example.com");
     assert_eq!(options.rp_name, "Example");
     assert_eq!(options.user_name, "root");
-    assert_eq!(options.user_handle, root.user_id.as_uuid().as_bytes());
+    // A random-looking handle, stable for the account, never the account id.
+    assert_eq!(options.user_handle.len(), 32);
+    assert_ne!(options.user_handle, root.user_id.as_uuid().as_bytes());
+    assert!(!options.resident_key);
     assert_eq!(options.algorithms, [-7, -8, -257]);
     assert!(options.exclude.is_empty());
     assert!(!options.user_verification);
@@ -139,23 +147,25 @@ async fn registration_makes_a_factor_and_sign_in_takes_the_key() {
             &root,
             &blue.attest(&options.challenge),
             Some("  Blue key  "),
+            false,
         )
         .await
         .expect("registers");
     assert_eq!(key.label, "Blue key");
     assert_eq!(key.transports, ["usb"]);
     assert_eq!(key.discoverable, Some(true));
-    assert_eq!(key.user_handle, root.user_id.as_uuid().as_bytes());
+    assert_eq!(key.user_handle, options.user_handle);
+    assert!(!key.sign_in, "a second factor, not a sign-in passkey");
     assert!(!harness.verifies(&other).await, "other sessions end");
     let root = harness.principal(&first).await;
     assert_eq!(root.assurance, Assurance::Aal2);
     // The ceremony worked once.
     let again = mfa
-        .register(&root, &blue.attest(&options.challenge), None)
+        .register(&root, &blue.attest(&options.challenge), None, false)
         .await;
     assert!(matches!(again, Err(AuthError::InvalidCode)));
     // A second key is excluded from nothing but the first.
-    let options = mfa.register_options(&root).await.expect("second");
+    let options = mfa.register_options(&root, false).await.expect("second");
     assert_eq!(options.exclude.len(), 1);
     assert_eq!(options.exclude[0].id, blue.id);
     let summary = mfa
@@ -398,7 +408,7 @@ async fn an_account_holds_at_most_ten_keys_and_a_credential_id_once() {
         register(&mfa, &root, &SoftKey::new(&index.to_string())).await;
     }
     let root = harness.principal(&first).await;
-    let full = mfa.register_options(&root).await;
+    let full = mfa.register_options(&root, false).await;
     assert!(matches!(full, Err(AuthError::Validation { .. })));
     assert_eq!(
         mfa.passkeys(&root).await.expect("lists").len(),
@@ -406,9 +416,14 @@ async fn an_account_holds_at_most_ten_keys_and_a_credential_id_once() {
     );
     let alice = harness.login("alice", PASSWORD).await.expect("signs in");
     let alice = harness.principal(&alice).await;
-    let options = mfa.register_options(&alice).await.expect("starts");
+    let options = mfa.register_options(&alice, false).await.expect("starts");
     let taken = mfa
-        .register(&alice, &SoftKey::new("0").attest(&options.challenge), None)
+        .register(
+            &alice,
+            &SoftKey::new("0").attest(&options.challenge),
+            None,
+            false,
+        )
         .await;
     assert!(matches!(taken, Err(AuthError::FactorExists)));
 }
@@ -422,7 +437,7 @@ async fn a_second_factor_needs_a_step_up_before_another_is_added() {
     register(&mfa, &root, &blue).await;
     harness.fakes.clock.advance(TimeDelta::minutes(11));
     let root = harness.principal(&first).await;
-    let key = mfa.register_options(&root).await;
+    let key = mfa.register_options(&root, false).await;
     assert!(matches!(key, Err(AuthError::StepUpRequired)));
     let app = mfa.begin(&root).await;
     assert!(matches!(app, Err(AuthError::StepUpRequired)));
@@ -436,7 +451,7 @@ async fn a_second_factor_needs_a_step_up_before_another_is_added() {
     let first = fresh.register("root").await.expect("registers");
     fresh.fakes.clock.advance(TimeDelta::minutes(11));
     let stale = fresh.principal(&first).await;
-    let refused = fresh_mfa.register_options(&stale).await;
+    let refused = fresh_mfa.register_options(&stale, false).await;
     assert!(matches!(refused, Err(AuthError::ReauthRequired)));
 }
 
@@ -705,6 +720,7 @@ async fn enrollment_plants_no_key_once_the_challenge_no_longer_stands() {
         backup_state: false,
         discoverable: None,
         user_handle: Vec::new(),
+        sign_in: false,
         created_at: now,
         last_used_at: None,
     };
@@ -772,7 +788,7 @@ async fn sign_in_options_need_an_open_challenge_and_a_key() {
         AuthMethod::Microsoft,
     );
     assert!(matches!(
-        mfa.register_options(&microsoft).await,
+        mfa.register_options(&microsoft, false).await,
         Err(AuthError::Forbidden { .. })
     ));
     assert!(matches!(
@@ -896,6 +912,22 @@ impl PasskeyRepository for SealedKeys {
     ) -> AuthResult<Option<Ceremony>> {
         panic!("{SEALED}")
     }
+    async fn find(&self, _: &[u8]) -> AuthResult<Option<Passkey>> {
+        panic!("{SEALED}")
+    }
+    async fn issue(&self, _: &PasskeyChallenge) -> AuthResult<()> {
+        panic!("{SEALED}")
+    }
+    async fn redeem(
+        &self,
+        _: &TokenHash,
+        _: DateTime<Utc>,
+    ) -> AuthResult<Option<PasskeyChallenge>> {
+        panic!("{SEALED}")
+    }
+    async fn purge(&self, _: DateTime<Utc>) -> AuthResult<u64> {
+        panic!("{SEALED}")
+    }
 }
 
 impl PasskeyVerifier for SealedKeys {
@@ -976,8 +1008,10 @@ async fn while_keys_are_off_no_key_port_is_touched() {
     for result in [
         mfa.sign_in_options(&challenge, &client()).await.map(|_| ()),
         mfa.step_up_options(&root).await.map(|_| ()),
-        mfa.register_options(&root).await.map(|_| ()),
-        mfa.register(&root, &attestation, None).await.map(|_| ()),
+        mfa.register_options(&root, false).await.map(|_| ()),
+        mfa.register(&root, &attestation, None, false)
+            .await
+            .map(|_| ()),
         mfa.enroll_options(&challenge, &client()).await.map(|_| ()),
         mfa.enroll_key(&challenge, &attestation, None, &client())
             .await

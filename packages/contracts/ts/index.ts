@@ -48,6 +48,8 @@ import type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStart
 import type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
 import type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
 import type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+import type { PasskeyBeginResponse } from "#generated/PasskeyBeginResponse";
+import type { PasskeyFinishRequest } from "#generated/PasskeyFinishRequest";
 import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 import type { PasskeyResponse } from "#generated/PasskeyResponse";
 import type { PasswordResetRequest } from "#generated/PasswordResetRequest";
@@ -122,6 +124,8 @@ export type { OpaquePasswordStartResponse } from "#generated/OpaquePasswordStart
 export type { OpaqueRegisterFinishRequest } from "#generated/OpaqueRegisterFinishRequest";
 export type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartRequest";
 export type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
+export type { PasskeyBeginResponse } from "#generated/PasskeyBeginResponse";
+export type { PasskeyFinishRequest } from "#generated/PasskeyFinishRequest";
 export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 export type { PasskeyResponse } from "#generated/PasskeyResponse";
 export type { PasswordResetRequest } from "#generated/PasswordResetRequest";
@@ -181,6 +185,9 @@ export const REQUEST_ID_HEADER = "X-Request-Id";
  * authentication, the `webauthn*` routes only while it also turns on security keys
  * (`MfaSummaryResponse.factors` may then list `webauthn`). Passwords use OPAQUE only: the
  * `opaque*`, `inviteUser`, and `enrollUser` routes exist while the server enables `password`.
+ * `passkeyBegin` and `passkeyFinish` exist while it enables `passkey` (sign-in passkeys register
+ * through `webauthnRegisterBegin` with `passkey: true`), and `resetUserMfa` while
+ * `AUTH_MFA_ADMIN_RESET` is on.
  */
 export const authRoutes = {
   setup: "/auth/setup",
@@ -201,6 +208,7 @@ export const authRoutes = {
   rejectUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/reject`,
   inviteUser: "/admin/users/invite",
   enrollUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/enroll`,
+  resetUserMfa: (id: string) => `/admin/users/${encodeURIComponent(id)}/mfa`,
   microsoftSetup: "/auth/microsoft/setup",
   oidcSession: "/auth/oidc/session",
   oidcSetup: "/auth/oidc/setup",
@@ -228,6 +236,8 @@ export const authRoutes = {
   webauthnRegisterFinish: "/auth/mfa/webauthn/register/finish",
   passkeys: "/auth/mfa/webauthn",
   passkey: (id: string) => `/auth/mfa/webauthn/${encodeURIComponent(id)}`,
+  passkeyBegin: "/auth/passkey/begin",
+  passkeyFinish: "/auth/passkey/finish",
   opaqueLoginStart: "/auth/opaque/login/start",
   opaqueLoginFinish: "/auth/opaque/login/finish",
   opaqueRegisterStart: "/auth/opaque/register/start",
@@ -268,6 +278,7 @@ export const AUTH_ERROR_CODES = [
   "STEP_UP_REQUIRED",
   "LAST_FACTOR",
   "FACTOR_EXISTS",
+  "PASSKEY_REJECTED",
   "INTERNAL_ERROR",
   "PAYLOAD_TOO_LARGE",
   "UNSUPPORTED_MEDIA_TYPE",
@@ -289,6 +300,7 @@ export const SIGN_IN_METHODS = [
   "microsoft",
   "oidc",
   "email",
+  "passkey",
 ] as const satisfies readonly SignInMethod[];
 
 /** Who may create an account themselves (`AUTH_REGISTRATION`). */
@@ -844,6 +856,8 @@ export const webauthnStepUpRequestSchema = z.object({
 /** `POST /auth/mfa/webauthn/register/begin`: signed in, or with an enrollment challenge. */
 export const webauthnRegisterBeginRequestSchema = z.object({
   challenge: challenge.optional(),
+  /** `true` registers a sign-in passkey (signed in only, while `passkey` is enabled). */
+  passkey: z.boolean().optional(),
 }) satisfies z.ZodType<WebAuthnRegisterBeginRequest>;
 
 /** A security key's label, as the server accepts it. */
@@ -858,6 +872,7 @@ export const webauthnRegisterRequestSchema = z.object({
   credential: webauthnRegistrationSchema,
   label: passkeyLabel.optional(),
   challenge: challenge.optional(),
+  passkey: z.boolean().optional(),
 }) satisfies z.ZodType<WebAuthnRegisterRequest>;
 
 /** `PATCH /auth/mfa/webauthn/{id}` */
@@ -915,9 +930,26 @@ export const passkeyResponseSchema = z.object({
   backupEligible: z.boolean(),
   backupState: z.boolean(),
   discoverable: z.boolean().optional(),
+  signIn: z.boolean(),
   createdAt: timestamp,
   lastUsedAt: timestamp.optional(),
 }) satisfies z.ZodType<PasskeyResponse>;
+
+/**
+ * `POST /auth/passkey/begin`: the ceremony's token and the options for
+ * `navigator.credentials.get` (no `allowCredentials`; `mediation: "conditional"` works).
+ */
+export const passkeyBeginResponseSchema = z.object({
+  token: z.string(),
+  options: webauthnRequestOptionsSchema,
+  expiresAt: timestamp,
+}) satisfies z.ZodType<PasskeyBeginResponse>;
+
+/** `POST /auth/passkey/finish`: the token and the passkey's assertion, without PRF results. */
+export const passkeyFinishRequestSchema = z.object({
+  token: z.string().min(1),
+  credential: webauthnAuthenticationSchema,
+}) satisfies z.ZodType<PasskeyFinishRequest>;
 
 /** A new authenticator secret, shown once. */
 export const totpSetupResponseSchema = z.object({
@@ -1161,6 +1193,8 @@ export const webauthnRequestBodySchema = detailsResponseSchema(webauthnRequestOp
 export const passkeyBodySchema = detailsResponseSchema(passkeyResponseSchema);
 /** `GET /auth/mfa/webauthn` */
 export const passkeyListBodySchema = listResponseSchema(passkeyResponseSchema);
+/** `POST /auth/passkey/begin` */
+export const passkeyBeginBodySchema = detailsResponseSchema(passkeyBeginResponseSchema);
 /** `POST /auth/opaque/login/start` */
 export const opaqueLoginStartBodySchema = detailsResponseSchema(opaqueLoginStartResponseSchema);
 /** `POST /auth/opaque/register/start` */

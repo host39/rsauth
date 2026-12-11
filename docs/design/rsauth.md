@@ -345,7 +345,8 @@ The rules the repositories apply inside their transactions are defined in core s
 | `EmailService` | Built only while `email` is enabled: `start(email, client)` and `change(principal, email, client)` (validate and check the per-IP start limit, then return a `Delivery` whose `send()` stores the challenge and calls the `Mailer` after the client got its answer; `change` also needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise, and an approved account), `verify_code(email, code, client)` and `verify_token(token, client)` (redeem a sign-in challenge; the account with the verified address, or a new one by `AUTH_EMAIL_NEW_ACCOUNTS`; then a session with `methods` `{email}`), `confirm(principal, code, client)` (the address becomes the caller's verified email), `setup(principal, setup_token)` (first administrator), `purge` |
 | `VaultService` | Built only while `AUTH_VAULT` is on ([Key Vault](#key-vault)): `status(user)` (key id and epoch, for application servers), `get(principal)`, `create(principal, input)` (needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES`, `REAUTH_REQUIRED` otherwise), `change(principal, change)` (adds, replaces, removes slots), `rotate(principal, rotation)`, `disable(principal, epoch, proof)`, `used(principal, id)`; every write but `used` checks the proof, then the epoch; pending accounts are refused |
 | `RecoveryService` | Built only while `password` and `email` are enabled, `AUTH_PASSWORD_RECOVERY_URL` is set ([Sign-In Methods](#sign-in-methods)): `forgot(email, client)` (validates, counts the start against the client IP, returns a `Delivery` that mails a `recover` challenge only to an enabled account with a password whose verified address it is), `reset_token(token, client)` and `reset_code(email, code, client)` (redeem the challenge once and offer the account an OPAQUE enrollment, keeping the old password until the enrollment replaces it; the answer is an `Enrollment`), reached through `RsAuth::recovery()` and `AuthService::recovery()` |
-| `MfaService` | Built only while `AUTH_MFA` is on ([Two-Factor Authentication](#two-factor-authentication)): `verify(challenge, code, client)` (second step of a sign-in: a session with `aal2`), `step_up(principal, code, client)`, `begin(principal)` and `confirm(principal, code, client)` (enroll an authenticator), `enroll(challenge)` and `finish(challenge, code, client)` (enrollment a required role must do before its session), `remove(principal, code, client)`, `generate(principal, code, client)` and `clear(principal, code, client)` (recovery codes), `summary(user)`, `purge`; while `AUTH_MFA_WEBAUTHN` is on also `sign_in_options(challenge, client)`, `step_up_options(principal)`, `register_options(principal)` and `register(principal, attestation, label)`, `enroll_options(challenge, client)` and `enroll_key(challenge, attestation, label, client)`, `passkeys(principal)`, `rename(principal, id, label)`, and `remove_key(principal, id, proof, client)`, and `verify`, `step_up`, and the changes take a code or an assertion (`impl Into<MfaProof>`); `OpaqueService::login_finish` and `EmailService::redeem_code` / `redeem_token` return the `SignIn` outcome (`Session`, `MfaRequired`, `EnrollmentRequired`) |
+| `MfaService` | Built only while `AUTH_MFA` is on ([Two-Factor Authentication](#two-factor-authentication)): `verify(challenge, code, client)` (second step of a sign-in: a session with `aal2`), `step_up(principal, code, client)`, `begin(principal)` and `confirm(principal, code, client)` (enroll an authenticator), `enroll(challenge)` and `finish(challenge, code, client)` (enrollment a required role must do before its session), `remove(principal, code, client)`, `generate(principal, code, client)` and `clear(principal, code, client)` (recovery codes), `summary(user)`, `purge`; while `AUTH_MFA_WEBAUTHN` is on also `sign_in_options(challenge, client)`, `step_up_options(principal)`, `register_options(principal, passkey)` and `register(principal, attestation, label, passkey)` (with `passkey`, a discoverable key that verifies the user, stored as a sign-in passkey; `METHOD_DISABLED` while `passkey` is off), `enroll_options(challenge, client)` and `enroll_key(challenge, attestation, label, client)`, `passkeys(principal)`, `rename(principal, id, label)`, and `remove_key(principal, id, proof, client)`, and while `AUTH_MFA_ADMIN_RESET` is on `reset(actor, id)` (an administrator with step-up clears another account's second factors and revokes its sessions), and `verify`, `step_up`, and the changes take a code or an assertion (`impl Into<MfaProof>`); `OpaqueService::login_finish` and `EmailService::redeem_code` / `redeem_token` return the `SignIn` outcome (`Session`, `MfaRequired`, `EnrollmentRequired`) |
+| `PasskeyService` | Built only while `passkey` is enabled ([ADR-015](../adr/015-passkey-sign-in.md)); needs `AUTH_MFA` and `AUTH_MFA_WEBAUTHN`: `begin(client)` (a ceremony in `auth.passkey_challenges` for 5 minutes, bound to no account; a `PasskeyStart` with its token and request options without `allowCredentials`, user verification required) and `finish(token, assertion, client)` (takes the ceremony once, finds the sign-in passkey by credential id, checks the assertion under the second-step lockout with user verification, the stored user handle, a rising counter, and unchanged backup eligibility; a disabled account is refused after a valid assertion; then a session with `methods` `{passkey}` at `aal2`), `purge`, reached through `RsAuth::passkey()` and `AuthService::passkey()` |
 | `AdminService` | `list`, `get`, `update` (role, disabled, display name; every change revokes that user's sessions while `password` or `oidc` is on), `approve`, `reject`, `delete`, and while password sign-in is on `invite` (an account without a credential), `enroll` (a password reset to an enrollment), both returning an `Enrollment` token, and `unlock`; refuses to remove, disable, or demote the last active administrator; caller must be `administrator` |
 | `SignupService` | Built only while `AUTH_SIGNUP_LINK_URL` is set ([ADR-014](../adr/014-self-signup.md)); needs `Ports::signups` and `Ports::mailer`: `request(principal, input, client)` (a pending account's contact address and note; stores the request with two fresh single-use tokens and returns a `Notice` that mails the administrators, or `AUTH_SIGNUP_NOTIFY`, the Approve and Reject links), `review(token, caller)` (the request a token belongs to; spends nothing), `decide(token, caller)` (approves or deletes the account; one decision per request), `approve(id)` and `reject(id)` (the administration API's, with the mail to the person); review and decide always need a signed-in active administrator |
 | `LoginGuard` | Brute-force protection; see [Brute-Force Protection](#brute-force-protection) |
@@ -422,6 +423,7 @@ While `AUTH_MFA` is on, the second step has a lockout of its own (`auth.mfa_fail
 | `VaultConflict` (the vault's epoch moved on since the client read it) | 409 | `VAULT_CONFLICT` |
 | `ProofInvalid` (the proof of key possession does not match) | 403 | `PROOF_INVALID` |
 | `LastSlot` (the change would remove the last key slot) | 422 | `LAST_SLOT` |
+| `PasskeyRejected` (a passkey sign-in with an unknown, expired, or spent ceremony, a credential that is not a sign-in passkey, or an assertion that does not pass) | 401 | `PASSKEY_REJECTED` |
 | `Internal { key, source }` | 500 | `INTERNAL_ERROR` |
 
 Applications that have their own error type map `AuthError` with a `From` impl in their adapter layer. `401` answers also carry `WWW-Authenticate: Bearer`, and `429` answers `Retry-After` (`AuthError::retry_after_secs`).
@@ -592,9 +594,10 @@ Security keys and passkeys, at most 10 per account ([ADR-009](../adr/009-securit
 | `credential_id` | `bytea` | not null, unique across accounts (`passkeys_credential_id_key`), 1 to 1023 bytes |
 | `public_key` | `bytea` | not null; the COSE key as received |
 | `aaguid` | `bytea` | not null, 16 bytes |
-| `user_handle` | `bytea` | not null, 1 to 64 bytes; the account id's 16 bytes |
+| `user_handle` | `bytea` | not null, 1 to 64 bytes; the 32-byte HMAC handle of the account (keys from before passkey sign-in: the account id's 16 bytes) |
 | `label` | `text` | not null, 1 to 64 characters |
 | `transports` | `text[]` | not null, default `{}` |
+| `sign_in` | `boolean` | not null, default `false`; a passkey registered for sign-in (migration `20261217120000_add_passkey_sign_in`) |
 
 ### `auth.webauthn_challenges`
 
@@ -610,6 +613,17 @@ Open WebAuthn ceremonies, one per account and purpose, single use, 5 minutes.
 | `challenge` | `bytea` | not null; 32 random bytes |
 
 Both tables exist whether or not `AUTH_MFA_WEBAUTHN` is on; the migration is expand only.
+
+### `auth.passkey_challenges`
+
+Open passkey sign-in ceremonies ([ADR-015](../adr/015-passkey-sign-in.md)), bound to no account, single use (`DELETE ... RETURNING`), 5 minutes; migration `20261217120000_add_passkey_sign_in`. Exists whether or not `passkey` is enabled.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `created_at` | `timestamptz` | not null |
+| `expires_at` | `timestamptz` | not null; index for purging |
+| `token_hash` | `bytea` | primary key, 32 bytes; SHA-256 of the ceremony token |
+| `challenge` | `bytea` | not null, 16 to 64 bytes |
 
 ### `auth.opaque_credentials`
 
@@ -744,7 +758,7 @@ async fn handler(user: AuthUser) -> ... { user.require(Role::Administrator)?; ..
 
 Relative to where the application mounts the router (for example `/api`):
 
-Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`, `mfa` means `AUTH_MFA=true`, `webauthn` means `AUTH_MFA_WEBAUTHN=true` as well, `recovery` means password recovery is on, `signup` means self-signup is on, and `password` is password sign-in, always over OPAQUE). There is no route that takes a password: the OPAQUE routes carry only protocol messages.
+Only the routes of the enabled methods are mounted (the Method column; `any` is always mounted; `vault` means `AUTH_VAULT=true`, `mfa` means `AUTH_MFA=true`, `webauthn` means `AUTH_MFA_WEBAUTHN=true` as well, `passkey` means `passkey` in `AUTH_METHODS` (which needs `webauthn`), `mfa-reset` means `AUTH_MFA_ADMIN_RESET=true` as well, `recovery` means password recovery is on, `signup` means self-signup is on, and `password` is password sign-in, always over OPAQUE). There is no route that takes a password: the OPAQUE routes carry only protocol messages.
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -803,9 +817,12 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 | `POST /auth/mfa/webauthn/finish` | webauthn | public; rate limited | `challenge`, `credential` (`AuthenticationResponseJSON`); token, expiry, and user like login |
 | `POST /auth/mfa/step-up/webauthn/begin` | webauthn | user | request options for a step-up or a fresh factor |
 | `POST /auth/mfa/step-up/webauthn/finish` | webauthn | user | `credential`; raises the current session to `aal2`; `204` |
-| `POST /auth/mfa/webauthn/register/begin` | webauthn | user, or public with `challenge`; rate limited | `{}` or `{ challenge }`; WebAuthn Level 3 creation options |
-| `POST /auth/mfa/webauthn/register/finish` | webauthn | user, or public with `challenge`; rate limited | `credential` (`RegistrationResponseJSON`), optional `label` (and `challenge`); `201` with the key signed in, or token, expiry, and user with a challenge |
-| `GET /auth/mfa/webauthn` | webauthn | user | the caller's keys (`ListResponse`) |
+| `POST /auth/mfa/webauthn/register/begin` | webauthn | user, or public with `challenge`; rate limited | `{}` or `{ challenge }`, optional `passkey` (a sign-in passkey: resident key and user verification required; refused with `challenge`); WebAuthn Level 3 creation options |
+| `POST /auth/mfa/webauthn/register/finish` | webauthn | user, or public with `challenge`; rate limited | `credential` (`RegistrationResponseJSON`), optional `label` and `passkey` (and `challenge`); `201` with the key signed in, or token, expiry, and user with a challenge |
+| `GET /auth/mfa/webauthn` | webauthn | user | the caller's keys (`ListResponse`), each with `signIn` |
+| `POST /auth/passkey/begin` | passkey | public; rate limited | `{}`; `token`, `options` (request options without `allowCredentials`, for `mediation: "conditional"`), `expiresAt` |
+| `POST /auth/passkey/finish` | passkey | public; rate limited | `token`, `credential` (`AuthenticationResponseJSON`); token, expiry, and user like login, at `aal2`; `401 PASSKEY_REJECTED` |
+| `DELETE /admin/users/{id}/mfa` | mfa-reset | administrator, step-up | clears the account's second factors and revokes its sessions; `204`; `403` for the caller's own account |
 | `PATCH /auth/mfa/webauthn/{id}` | webauthn | user, step-up | `label`; `204` |
 | `DELETE /auth/mfa/webauthn/{id}` | webauthn | user, step-up | `code` or `credential`; `204`; `LAST_FACTOR` |
 
@@ -819,7 +836,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft`, `oidc`, `email` |
+| `AUTH_METHODS` | `password` | Comma-separated enabled sign-in methods: `password`, `microsoft`, `oidc`, `email`, `passkey` (needs `AUTH_MFA` and `AUTH_MFA_WEBAUTHN`, [ADR-015](../adr/015-passkey-sign-in.md)) |
 | `AUTH_OPAQUE_SETUP` | required while `password` is enabled | The OPAQUE server setup, base64url (128 bytes: OPRF seed, server private key, fake public key), from `rsauth::opaque::generate_setup()` or `cargo run -p rsauth --example opaque-setup` (the facade's `opaque` feature, on by default); every record depends on it, so keep it like a signing key |
 | `AUTH_MICROSOFT_TENANT_ID` | required for `microsoft` | Directory (tenant) id, a GUID (single tenant only) |
 | `AUTH_MICROSOFT_CLIENT_ID` | required for `microsoft` | Application (client) id of the API's registration, a GUID |
@@ -857,6 +874,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_MFA_MAX_FAILURES` | `5` | Wrong second factors within the failure window before the second step locks, 3 to 10 |
 | `AUTH_MFA_LOCK_MINUTES` | `15` | Length of the first lock, 5 to 1440; each consecutive lock doubles it, up to 1440 |
 | `AUTH_MFA_WEBAUTHN` | `false` | With `AUTH_MFA`, turns on security keys and passkeys as a second factor ([ADR-009](../adr/009-security-keys.md)); needs the facade's `webauthn` feature |
+| `AUTH_MFA_ADMIN_RESET` | `false` | With `AUTH_MFA`, lets an administrator with step-up clear another account's second factors (`MfaService::reset`, `DELETE /admin/users/{id}/mfa`); revokes that account's sessions and logs `rsauth.mfa.admin-reset` |
 | `AUTH_WEBAUTHN_RP_ID` | required for `AUTH_MFA_WEBAUTHN` | The relying party id: a lowercase domain with at least one dot, or `localhost`; not an IP address; changing it makes every key unusable |
 | `AUTH_WEBAUTHN_RP_NAME` | `AUTH_MFA_ISSUER` | The name browsers show, 1 to 64 characters |
 | `AUTH_WEBAUTHN_ORIGINS` | required for `AUTH_MFA_WEBAUTHN` | Comma-separated origins the browser may answer from (at most 16): `https://` on the relying party id or a subdomain, or `http://localhost` with an optional port; no path and no default port (`:443`, `:80`), which browsers leave out of the origin |
@@ -934,6 +952,8 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 - **Enrollment.** Starting an authenticator while signed in (`MfaService::begin`, `POST /auth/mfa/totp/begin`) needs a sign-in or step-up within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED`, logged as `rsauth.mfa.reauth-required`), so a stolen older session cannot enroll its own authenticator. Unconfirmed authenticators expire after a day.
 - **Changes.** Confirming or removing an authenticator revokes the account's other sessions; removing it deletes the recovery codes and is refused (`LAST_FACTOR`) while the role requires MFA. A password change or reset, an administrator's change, and signing out the other sessions also delete the account's open challenges. An enrollment challenge confirms its authenticator and is consumed in one transaction, after the sign-in checks. No administrator reset yet; the trade-offs are listed in ADR-008.
 - **Security keys** ([ADR-009](../adr/009-security-keys.md)). With `AUTH_MFA_WEBAUTHN=true`, security keys and passkeys are a primary factor (`webauthn`, up to 10 per account) beside the authenticator app: the second sign-in step, step-up, and the fresh factor of changes take an assertion instead of a code, failed assertions count toward the lockout, and recovery codes stay valid while any primary factor exists. `rsauth-webauthn` checks the challenge, the origin, the relying party id hash, user presence (user verification is preferred, logged, not required), and the signature; the core keeps single-use ceremonies bound to the account, purpose, and challenge or session, the account's own keys, the user handle, and the signature counter (refused when the stored counter is nonzero and the new one is not higher, a drop to 0 included, `rsauth.mfa.webauthn.counter`). Registering or removing a key revokes the other sessions and challenges; removing needs a step-up and a fresh factor. While it is off, no key route or port runs, and stored keys still count as factors (fail closed).
+- **Passkey sign-in** ([ADR-015](../adr/015-passkey-sign-in.md)). With `passkey` in `AUTH_METHODS`, a key registered with `passkey` (a discoverable credential that verifies the user, flagged `sign_in`) signs in on its own and without a username: `begin` and `finish` give a session with `methods` `{passkey}` at `aal2`, which never needs a second step and counts as covered by two-factor authentication. Its user handle is HMAC-SHA256 of the account id under a key derived from `AUTH_MFA_KEY`, never the account id or username. Failures before an account is known count per client IP (`401 PASSKEY_REJECTED`, logged `rsauth.passkey.rejected` with a reason); a failed assertion of a known key also counts toward the second-step lockout. A sign-in passkey is also a second factor for password sign-in. The server adds no PRF extension and refuses PRF results, as for every assertion.
+- **Administrator reset.** With `AUTH_MFA_ADMIN_RESET=true`, `MfaService::reset(actor, id)` lets an active administrator with step-up clear another account's authenticator, keys, recovery codes, open challenges, and failure counts in one transaction, then revokes its sessions; logged `rsauth.mfa.admin-reset` at warning level with the actor, the account, and counts. Vault slots stay.
 - Logs: `rsauth.mfa.challenge-issued`, `rsauth.mfa.verified`, `rsauth.mfa.enrolled`, `rsauth.mfa.removed`, `rsauth.mfa.stepped-up`, `rsauth.mfa.recovery-generated`, `rsauth.mfa.recovery-cleared`, `rsauth.mfa.recovery-used`, `rsauth.mfa.code-rejected`, `rsauth.mfa.locked`, `rsauth.mfa.step-up-required`, `rsauth.mfa.enrollment-required`, `rsauth.mfa.reauth-required`, `rsauth.mfa.challenges-revoked`, `rsauth.mfa.webauthn.attested`, `rsauth.mfa.webauthn.asserted`, `rsauth.mfa.webauthn.rejected`, `rsauth.mfa.webauthn.counter`; infrastructure keys `rsauth.mfa.ports-missing`, `rsauth.mfa.secret-unreadable`, and `rsauth.mfa.*` in storage. Secrets, codes, and challenge tokens are never logged.
 
 ## Contracts

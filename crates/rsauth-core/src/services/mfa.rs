@@ -35,7 +35,9 @@ use crate::services::sessions::SessionService;
 use crate::services::shared::seconds_until;
 use crate::services::stepup::StepUp;
 use crate::totp;
-use crate::values::{Assurance, AuthMethod, ClientInfo, FactorKind, SessionId, TokenHash, UserId};
+use crate::values::{
+    Assurance, AuthMethod, ClientInfo, FactorKind, Role, SessionId, TokenHash, UserId,
+};
 
 /// How long an unconfirmed authenticator secret stays usable.
 const UNCONFIRMED: TimeDelta = TimeDelta::days(1);
@@ -94,11 +96,13 @@ pub(crate) enum Check<'a> {
     },
     /// A recovery code, normalized.
     Recovery(String),
-    /// An assertion of one of the account's keys, and the challenge of the ceremony it answers.
+    /// An assertion of one of the account's keys, and the challenge of the ceremony it answers;
+    /// `sign_in` for passkey sign-in (user verification and a user handle required).
     Key {
         key: Box<Passkey>,
         challenge: Vec<u8>,
         assertion: &'a Assertion,
+        sign_in: bool,
     },
     /// Nothing that can pass: a malformed code, an authenticator code without an
     /// authenticator, or an assertion of a credential the account does not hold.
@@ -133,6 +137,9 @@ pub struct MfaService {
     /// OPAQUE records, while password sign-in is enabled: a password challenge is checked
     /// against the account's record (a password changed since then voids it).
     records: Option<Arc<dyn OpaqueRepository>>,
+    /// Whether passkey sign-in is enabled (`passkey` in `AUTH_METHODS`, ADR-015): only then are
+    /// keys registered as sign-in passkeys.
+    passkey: bool,
 }
 
 impl MfaService {
@@ -185,6 +192,7 @@ impl MfaService {
                 .enabled(AuthMethod::Password)
                 .then(|| ports.opaque_records.clone())
                 .flatten(),
+            passkey: config.passkey().is_some(),
         })
     }
 
@@ -534,6 +542,50 @@ impl MfaService {
         Ok(())
     }
 
+    /// Clears another account's second factors, for deployments without self-serve recovery
+    /// (`AUTH_MFA_ADMIN_RESET`, ADR-015): its authenticator, security keys and sign-in
+    /// passkeys, recovery codes, open challenges and ceremonies, and second-step failures, in
+    /// one transaction, then revokes every session of the account. Returns how many
+    /// authenticators and keys were deleted. Logged as `rsauth.mfa.admin-reset` with both
+    /// accounts, never with a secret. The account's vault slots stay (ADR-012).
+    ///
+    /// Needs an administrator (`Forbidden`, `AccountPending`) with a step-up, as every
+    /// administrator write (`StepUpRequired`); `Forbidden` while `AUTH_MFA_ADMIN_RESET` is off
+    /// and for the administrator's own account, which changes its factors itself; `NotFound`
+    /// (`User`) for an unknown account.
+    pub async fn reset(&self, actor: &Principal, id: UserId) -> AuthResult<u64> {
+        if actor.pending {
+            return Err(AuthError::AccountPending);
+        }
+        actor.require(Role::Administrator)?;
+        if !self.config.admin_reset() {
+            return Err(AuthError::forbidden(
+                "Administrators cannot reset two-factor authentication on this server.",
+            ));
+        }
+        if actor.user_id == id {
+            return Err(AuthError::forbidden(
+                "Change your own second factors in your account settings.",
+            ));
+        }
+        self.step.check(actor).await?;
+        let user = self
+            .users
+            .get(id)
+            .await?
+            .ok_or(AuthError::not_found("User"))?;
+        let removed = self.repo.reset(user.id).await?;
+        let revoked = self.session_store.delete_all(user.id, None).await?;
+        tracing::warn!(
+            actor_id = %actor.user_id,
+            user_id = %user.id,
+            removed,
+            revoked,
+            "rsauth.mfa.admin-reset"
+        );
+        Ok(removed)
+    }
+
     /// Deletes expired challenges, unconfirmed authenticators older than a day, and failure
     /// records that never locked and no longer count; returns how many rows.
     pub async fn purge(&self) -> AuthResult<u64> {
@@ -768,6 +820,24 @@ impl MfaService {
             // No open ceremony: like an unknown challenge, counted against the client only.
             return Err(reject(slot, client));
         };
+        let confirming = match expect {
+            Expect::Enroll { challenge, .. } => Some(challenge),
+            Expect::Any { .. } => None,
+        };
+        self.guarded(user, check, confirming, slot, client).await
+    }
+
+    /// Runs a prepared check under the account's second-step lockout: reserves it, runs it, and
+    /// clears the failures on success or settles the failure. `confirming` as for
+    /// [`MfaService::totp`].
+    pub(crate) async fn guarded(
+        &self,
+        user: UserId,
+        check: Check<'_>,
+        confirming: Option<Option<&TokenHash>>,
+        slot: Slot<'_>,
+        client: &ClientInfo,
+    ) -> AuthResult<FactorKind> {
         let now = self.clock.now();
         let threshold = self.config.max_failures();
         let seen = match self
@@ -785,7 +855,7 @@ impl MfaService {
                 });
             }
         };
-        if let Some(kind) = self.attempt(user, check, &expect).await? {
+        if let Some(kind) = self.attempt(user, check, confirming).await? {
             drop(slot);
             let now = self.clock.now();
             return match self.repo.clear(user, now).await? {
@@ -884,7 +954,7 @@ impl MfaService {
         &self,
         user: UserId,
         check: Check<'_>,
-        expect: &Expect<'_>,
+        confirming: Option<Option<&TokenHash>>,
     ) -> AuthResult<Option<FactorKind>> {
         match check {
             Check::Nothing => Ok(None),
@@ -892,8 +962,9 @@ impl MfaService {
                 key,
                 challenge,
                 assertion,
+                sign_in,
             } => Ok(self
-                .assert_key(&key, &challenge, assertion)
+                .assert_key(&key, &challenge, assertion, sign_in)
                 .await?
                 .then_some(FactorKind::WebAuthn)),
             Check::Totp {
@@ -901,16 +972,10 @@ impl MfaService {
                 secret,
                 previous,
                 code,
-            } => {
-                let challenge = match expect {
-                    Expect::Enroll { challenge, .. } => Some(*challenge),
-                    Expect::Any { .. } => None,
-                };
-                Ok(self
-                    .totp(&factor, &secret, previous, code, challenge)
-                    .await?
-                    .then_some(FactorKind::Totp))
-            }
+            } => Ok(self
+                .totp(&factor, &secret, previous, code, confirming)
+                .await?
+                .then_some(FactorKind::Totp)),
             Check::Recovery(code) => {
                 let hashes: Vec<TokenHash> = self
                     .config

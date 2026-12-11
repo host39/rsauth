@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 
 use crate::config::Signups;
-use crate::entities::{Assertion, Session, User, UserPatch};
+use crate::entities::{Assertion, RequestOptions, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Role, SessionToken, Username};
 
@@ -150,6 +150,18 @@ pub struct MfaStep {
     pub challenge: SessionToken,
     /// Empty for an enrollment challenge.
     pub factors: Vec<FactorKind>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The start of a passkey sign-in (ADR-015): the token that names the ceremony (shown to the
+/// client once; only its hash is stored), the options for `navigator.credentials.get` with an
+/// empty `allowCredentials` (usernameless, `mediation: "conditional"` works), and when the
+/// ceremony expires.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PasskeyStart {
+    pub token: SessionToken,
+    pub options: RequestOptions,
     pub expires_at: DateTime<Utc>,
 }
 
