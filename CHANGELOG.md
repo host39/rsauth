@@ -16,6 +16,8 @@ Passwordless email sign-in with a one-time code and a magic link from one mailed
 
 Optional end-to-end encryption key vault: clients wrap a data key they made into slots, the server stores only opaque wraps, and applications encrypt their own records. Design: [ADR-007](./docs/adr/007-e2ee-vault.md).
 
+Vault record encryption now includes the algorithm id byte in the associated data, so sealed records written before this change no longer open (the format changes outright before `1.0.0`; the test vectors are regenerated). `TokenHash` equality (`==`) is constant-time.
+
 Optional two-factor authentication for password and email sign-in: authenticator app codes (TOTP) and recovery codes, a second sign-in step, per-role enforcement, step-up for sensitive changes, and a lockout of its own. Design: [ADR-008](./docs/adr/008-two-factor-authentication.md).
 
 Security keys and passkeys (WebAuthn) as a second factor and for step-up, several per account. Design: [ADR-009](./docs/adr/009-security-keys.md).

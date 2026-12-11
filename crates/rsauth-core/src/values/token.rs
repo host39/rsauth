@@ -30,7 +30,7 @@ impl fmt::Debug for SessionToken {
 
 /// SHA-256 of a token string. Sessions are stored and looked up by this hash. `Debug` is
 /// redacted as well, because hashes stay out of logs.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct TokenHash([u8; TokenHash::LEN]);
 
 impl TokenHash {
@@ -49,6 +49,21 @@ impl TokenHash {
     /// through timing.
     pub fn matches(&self, other: &TokenHash) -> bool {
         same(&self.0, &other.0)
+    }
+}
+
+/// Equality goes through [`same`], so `==` cannot become a timing leak.
+impl PartialEq for TokenHash {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other)
+    }
+}
+
+impl Eq for TokenHash {}
+
+impl std::hash::Hash for TokenHash {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 

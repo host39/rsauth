@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::encoding::{decode, encode};
 use crate::kdf::{KdfParams, MIN_MEMORY};
 use crate::key::{NONCE_BYTES, TAG_BYTES};
+use crate::keys::record_aad;
 use crate::slot::SCHEME;
 use crate::{
     DataKey, Header, Keys, Kid, RECORD_ALGORITHM, RecoveryKey, Secret, Slot, SlotKind,
@@ -588,6 +589,31 @@ fn records_carry_their_algorithm_id() {
             "{length} bytes"
         );
     }
+}
+
+/// The algorithm id is part of the associated data: a value sealed as if another algorithm id
+/// stood in front (one that passes the id check, simulated by sealing with that id in the
+/// associated data) does not open.
+#[test]
+fn records_bind_their_algorithm_id() {
+    let keys = keys();
+    let fields: [&[u8]; 2] = [b"widgets", b"42"];
+    let label = "my-app/record/v1";
+    let aad = record_aad(RECORD_ALGORITHM + 1, label, &fields);
+    let (nonce, ciphertext) = keys.key.seal(&mut stream(5), b"{}", &aad).expect("sealed");
+    let mut sealed = vec![RECORD_ALGORITHM];
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    assert_eq!(
+        keys.decrypt(label, &fields, &sealed),
+        Err(VaultError::Damaged)
+    );
+    let aad = record_aad(RECORD_ALGORITHM, label, &fields);
+    let (nonce, ciphertext) = keys.key.seal(&mut stream(5), b"{}", &aad).expect("sealed");
+    let mut sealed = vec![RECORD_ALGORITHM];
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    assert!(keys.decrypt(label, &fields, &sealed).is_ok());
 }
 
 /// A header of a scheme this library does not know is refused, by `unlock` before any slot is

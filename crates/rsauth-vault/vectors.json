@@ -8,7 +8,7 @@
     ],
     "label": "my-app/record/v1",
     "plaintext": "{\"name\":\"a\"}",
-    "sealed": "AcjJysvMzc7P0NHS09TV1tfY2drb3N3e33w1vMX-vDUiNQiF_m-5p_WTffKnWcKwfQLF94k"
+    "sealed": "AcjJysvMzc7P0NHS09TV1tfY2drb3N3e33w1vMX-vDUiNQiF_jq-nFCgjWR0HP5HovWmya8"
   },
   "header": {
     "epoch": 1,

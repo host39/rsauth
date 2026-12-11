@@ -131,7 +131,7 @@ fn sorted(mut slots: Vec<Slot>) -> Vec<Slot> {
 /// An unlocked vault: the data key and its key id.
 #[derive(Clone)]
 pub struct Keys {
-    key: DataKey,
+    pub(crate) key: DataKey,
     kid: Kid,
 }
 
@@ -470,7 +470,7 @@ impl Keys {
         })
     }
 
-    /// Encrypts application data under the data key. The associated data is `label` (chosen by
+    /// Encrypts application data under the data key. The associated data is the algorithm id and `label` (chosen by
     /// the application, for example `my-app/record/v1`) framed with `fields`, so a ciphertext
     /// never opens under another label or other fields. Put everything that names the data in
     /// `fields` (at least the record's kind and id): a server can otherwise swap two
@@ -485,7 +485,11 @@ impl Keys {
         fields: &[&[u8]],
         message: &[u8],
     ) -> Result<Vec<u8>, VaultError> {
-        let (nonce, ciphertext) = self.key.seal(source, message, &frame(label, fields))?;
+        let (nonce, ciphertext) = self.key.seal(
+            source,
+            message,
+            &record_aad(RECORD_ALGORITHM, label, fields),
+        )?;
         let mut sealed = Vec::with_capacity(1 + NONCE_BYTES + ciphertext.len());
         sealed.push(RECORD_ALGORITHM);
         sealed.extend_from_slice(&nonce);
@@ -545,8 +549,19 @@ impl Keys {
         let (nonce, ciphertext) = rest
             .split_first_chunk::<NONCE_BYTES>()
             .ok_or(VaultError::Damaged)?;
-        self.key.open(nonce, ciphertext, &frame(label, fields))
+        self.key
+            .open(nonce, ciphertext, &record_aad(algorithm, label, fields))
     }
+}
+
+/// The associated data of a record: the algorithm id, then the label and fields, framed, so the
+/// id byte in front of the ciphertext is authenticated as well.
+pub(crate) fn record_aad(algorithm: u8, label: &str, fields: &[&[u8]]) -> Vec<u8> {
+    let algorithm = [algorithm];
+    let mut all: Vec<&[u8]> = Vec::with_capacity(1 + fields.len());
+    all.push(&algorithm);
+    all.extend_from_slice(fields);
+    frame(label, &all)
 }
 
 /// Refuses a header of a scheme this library does not know.
