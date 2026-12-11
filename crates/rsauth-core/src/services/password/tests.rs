@@ -2,6 +2,7 @@
 //! lockout and per-IP limits, sliding and absolute session expiry, disabled users, session
 //! revocation, and password changes.
 
+use crate::config::Signups;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -43,7 +44,7 @@ async fn reports_first_run_until_an_account_exists() {
     let harness = Harness::start().await;
     let status = harness.auth.setup_status().await.expect("status");
     assert!(status.needs_setup);
-    assert!(!status.registration_open);
+    assert_eq!(status.registration, Signups::Off);
     harness.root().await;
     let status = harness.auth.setup_status().await.expect("status");
     assert!(!status.needs_setup);
@@ -127,18 +128,52 @@ async fn registration_is_closed_after_the_first_account_by_default() {
 
 #[tokio::test]
 async fn open_registration_creates_plain_users_only() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
+    let harness = Harness::with(AuthConfig::builder().registration(Signups::Open)).await;
     harness.root().await;
     // Presenting the setup token again does not make a second administrator.
     let signed = harness.register("second").await.expect("open registration");
     assert_eq!(signed.user.role, Role::User);
     let status = harness.auth.setup_status().await.expect("status");
-    assert!(status.registration_open);
+    assert_eq!(status.registration, Signups::Open);
+}
+
+#[tokio::test]
+async fn pending_registration_creates_accounts_that_wait_for_approval() {
+    let harness = Harness::with(AuthConfig::builder().registration(Signups::Pending)).await;
+    let root = harness.root().await;
+    assert!(!root.pending, "the first administrator is active");
+    let signed = harness
+        .register("second")
+        .await
+        .expect("pending registration");
+    assert_eq!(signed.user.role, Role::User);
+    assert!(signed.user.is_pending());
+    let principal = harness
+        .auth
+        .identify(signed.token.expose())
+        .await
+        .expect("identifies");
+    assert!(principal.pending);
+    let error = harness
+        .auth
+        .verify(signed.token.expose())
+        .await
+        .expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+    let status = harness.auth.setup_status().await.expect("status");
+    assert_eq!(status.registration, Signups::Pending);
+    let approved = harness
+        .auth
+        .approve(signed.user.id)
+        .await
+        .expect("approves");
+    assert!(!approved.is_pending());
+    assert!(harness.verifies(&signed).await);
 }
 
 #[tokio::test]
 async fn usernames_are_unique_case_insensitively() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
+    let harness = Harness::with(AuthConfig::builder().registration(Signups::Open)).await;
     harness.register("alice").await.expect("first");
     let error = harness.register("ALICE").await.expect_err("taken");
     assert!(matches!(error, AuthError::UsernameTaken), "{error:?}");
@@ -590,7 +625,7 @@ async fn lists_active_sessions_most_recent_first() {
 
 #[tokio::test]
 async fn revokes_one_session() {
-    let harness = Harness::with(AuthConfig::builder().registration_open(true)).await;
+    let harness = Harness::with(AuthConfig::builder().registration(Signups::Open)).await;
     harness.root().await;
     let first = harness.login("root", PASSWORD).await.expect("signed in");
     let second = harness.login("root", PASSWORD).await.expect("signed in");

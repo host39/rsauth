@@ -6,8 +6,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rsauth_core::{
-    AuthError, AuthResult, DisplayName, Lockout, NewPassword, NewUser, Page, PasswordCredential,
-    RegisterPolicy, Reservation, Role, Subject, User, UserId, UserPatch, UserRepository, Username,
+    Admission, AuthError, AuthResult, DisplayName, Lockout, NewPassword, NewUser, Page,
+    PasswordCredential, RegisterPolicy, Reservation, Role, Subject, User, UserId, UserPatch,
+    UserRepository, Username,
 };
 use sqlx::{PgConnection, PgPool};
 
@@ -37,11 +38,11 @@ impl SqlxUserRepository {
     async fn insert(
         conn: &mut PgConnection,
         user: NewUser,
-        role: Role,
+        admission: Admission,
         credential: NewPassword,
     ) -> AuthResult<User> {
         let user_id = user.id;
-        let created = Self::add(conn, user, role, false).await?;
+        let created = Self::add(conn, user, admission.role, admission.pending).await?;
         sqlx::query(
             "INSERT INTO auth.password_credentials (changed_at, user_id, hash) VALUES ($1, $2, $3)",
         )
@@ -242,8 +243,8 @@ impl UserRepository for SqlxUserRepository {
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         advisory_lock(&mut tx, KEY).await?;
         let administrators = Self::administrators_on(&mut tx, KEY).await?;
-        let role = policy.decide(administrators)?;
-        let user = Self::insert(&mut tx, user, role, credential).await?;
+        let admission = policy.decide(administrators)?;
+        let user = Self::insert(&mut tx, user, admission, credential).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(user)
     }
@@ -251,8 +252,11 @@ impl UserRepository for SqlxUserRepository {
     async fn create(&self, user: NewUser, credential: NewPassword) -> AuthResult<User> {
         const KEY: &str = "rsauth.users.create.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
-        let role = user.role;
-        let user = Self::insert(&mut tx, user, role, credential).await?;
+        let admission = Admission {
+            role: user.role,
+            pending: false,
+        };
+        let user = Self::insert(&mut tx, user, admission, credential).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(user)
     }

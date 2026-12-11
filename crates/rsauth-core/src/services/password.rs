@@ -96,7 +96,7 @@ impl PasswordService {
     ) -> AuthResult<SignedIn> {
         self.classic()?;
         let policy = RegisterPolicy {
-            registration_open: self.config.registration_open(),
+            registration: self.config.registration(),
             setup_token_ok: self.setup.accepts(setup_token),
         };
         // Fail early, before spending hashing work; the repository checks again under its lock.

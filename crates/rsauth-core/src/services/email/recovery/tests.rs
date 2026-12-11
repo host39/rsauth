@@ -8,7 +8,7 @@ use std::sync::Arc;
 use chrono::TimeDelta;
 
 use super::*;
-use crate::config::{AuthConfig, EmailAccounts, EmailConfig, PasswordProtocol};
+use crate::config::{AuthConfig, EmailConfig, PasswordProtocol, Signups};
 use crate::entities::{Principal, UserPatch};
 use crate::ports::{EmailRepository, Mail, UserRepository};
 use crate::services::fixture::{PASSWORD, SETUP, WRONG, client, client_at};
@@ -23,7 +23,7 @@ const RESET_PAGE: &str = "https://app.example/auth/reset";
 
 fn settings(recovery: bool) -> EmailConfig {
     let builder = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .product("Example");
     let builder = if recovery {
         builder.recovery(RESET_PAGE)
@@ -39,7 +39,7 @@ async fn start(fakes: &Fakes, methods: &[AuthMethod], recovery: bool) -> AuthSer
         .password_protocol(PasswordProtocol::Opaque)
         .opaque_setup(base64::encode(&[5; 128]))
         .email(settings(recovery))
-        .registration_open(true)
+        .registration(Signups::Open)
         .setup_token(SETUP)
         .build()
         .expect("valid");

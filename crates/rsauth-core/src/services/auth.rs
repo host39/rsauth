@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, Signups};
 use crate::entities::{Principal, Session, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
@@ -212,7 +212,11 @@ impl AuthService {
     pub async fn setup_status(&self) -> AuthResult<SetupStatus> {
         Ok(SetupStatus {
             needs_setup: self.users.administrators().await? == 0,
-            registration_open: self.password.is_some() && self.config.registration_open(),
+            registration: if self.password.is_some() {
+                self.config.registration()
+            } else {
+                Signups::Off
+            },
             methods: self.config.methods().to_vec(),
             password_protocol: self
                 .password

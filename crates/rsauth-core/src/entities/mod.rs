@@ -39,5 +39,5 @@ pub use crate::entities::passkey::{
 };
 pub use crate::entities::principal::Principal;
 pub use crate::entities::session::Session;
-pub use crate::entities::user::{NewUser, RegisterPolicy, User, UserPatch};
+pub use crate::entities::user::{Admission, NewUser, RegisterPolicy, User, UserPatch};
 pub use crate::entities::vault::{KeySlot, MAX_SLOTS, Vault, VaultStatus};

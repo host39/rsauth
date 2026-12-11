@@ -4,7 +4,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::config::PasswordProtocol;
+use crate::config::{PasswordProtocol, Signups};
 use crate::entities::{Assertion, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Password, Role, SessionToken, Username};
@@ -45,8 +45,9 @@ pub struct SetupStatus {
     /// No active administrator exists yet: the first one needs the setup token (with password
     /// registration, or the Microsoft setup route).
     pub needs_setup: bool,
-    /// Password sign-ups are open (always `false` while password sign-in is off).
-    pub registration_open: bool,
+    /// Who may register with a password (`AUTH_REGISTRATION`; always `off` while password
+    /// sign-in is off): a `pending` registration signs in to an account that waits for approval.
+    pub registration: Signups,
     /// The enabled sign-in methods, so a client shows only those.
     pub methods: Vec<AuthMethod>,
     /// How password sign-in proves the password (`AUTH_PASSWORD_PROTOCOL`), while `password`

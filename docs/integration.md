@@ -128,7 +128,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 | `AUTH_PASSWORD_PROTOCOL` | `classic` | How passwords are proven while `password` is enabled: `classic`, `opaque`, or `both` (step 16; `opaque` and `both` need the `opaque` feature) |
 | `AUTH_OPAQUE_SETUP` | required for `opaque` and `both` | The OPAQUE server setup, base64url (step 16) |
 | `AUTH_OPAQUE_ENROLL_HOURS` | `72` | How long an enrollment link from an administrator stays valid, 1 to 720 hours (step 16; read only while OPAQUE is on) |
-| `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
+| `AUTH_REGISTRATION` | `off` | Password sign-ups after the first (administrator) account: `off`, `pending` (the account waits for an administrator's approval), or `open` |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration (16 or more characters, no whitespace) |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
 | `AUTH_SESSION_MAX_DAYS` | `90` | Absolute session lifetime (at least the TTL) |
@@ -144,7 +144,7 @@ CREATE INDEX widgets_owner_id_idx ON widgets (owner_id);
 - The `AUTH_MICROSOFT_*` variables of [Microsoft sign-in](#11-microsoft-sign-in) are read only while `microsoft` is in `AUTH_METHODS`, and the `AUTH_OIDC_*` variables of [OpenID Connect sign-in](#12-openid-connect-sign-in) only while `oidc` is.
 - While no active administrator exists and `AUTH_SETUP_TOKEN` is unset, `build()` generates a token and logs it once (`rsauth.setup.token-issued`); the operator copies it into the first registration (or the Microsoft or OpenID Connect setup route). Set `AUTH_SETUP_TOKEN` when several instances run, since each would generate its own.
 - Behind a reverse proxy, list the proxy in `AUTH_TRUSTED_PROXIES`, or every client shares the proxy's address in the per-IP limits.
-- Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration_open(true).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
+- Applications that keep configuration elsewhere build it with `AuthConfig::builder()` (for example `.registration(Signups::Pending).setup_token(token).build()?`). Two settings exist only there: `failure_window` (15 minutes) and `touch_interval` (1 hour).
 - Document the `AUTH_*` variables with the application's own environment variables.
 
 ## 5. Call the Services
@@ -557,7 +557,7 @@ export function describe(error: unknown): { message: string; field?: string; wai
 
 ### Screens and Errors
 
-- **First run.** `GET /auth/setup` answers `needsSetup`. While it is true, show a registration form with a setup token field; the first account becomes the administrator. Afterwards, `registrationOpen` says whether to offer sign-up at all.
+- **First run.** `GET /auth/setup` answers `needsSetup`. While it is true, show a registration form with a setup token field; the first account becomes the administrator. Afterwards, `registration` says whether to offer sign-up at all (`off`, `pending`, `open`); after a `pending` sign-up the session is pending, so show a "waiting for approval" screen instead of the application.
 - **Forms.** The request schemas (`registerRequestSchema`, `changePasswordRequestSchema`, `createUserRequestSchema`, and the others) repeat the server's rules and messages, so forms can validate before sending. The server stays the authority: a `400 VALIDATION_ERROR` names the failing request field in `field` (the same camelCase names, `current` and `new` for a password change, `body` for malformed JSON).
 - **Messages.** Every error body has a human-readable `error` that can be shown as is, for example "Too many failed sign-in attempts. Try again in 15 minutes." Branch on `code` (`AUTH_ERROR_CODES`), never on the message, and handle unknown codes like a generic failure.
 - **Waiting.** On `429` (`RATE_LIMITED` or `ACCOUNT_LOCKED`), `retryAfterSecs(body)` says how long to keep the submit button disabled.

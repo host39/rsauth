@@ -2,6 +2,7 @@
 //! on the first sign-in, disabled accounts refused, unique usernames, and first-run setup with
 //! the setup token.
 
+use crate::config::Signups;
 use chrono::DateTime;
 
 use crate::config::{AuthConfig, MicrosoftConfig, NewAccounts};
@@ -23,7 +24,7 @@ async fn start(fakes: &Fakes, methods: &[AuthMethod], new_accounts: NewAccounts)
     let config = AuthConfig::builder()
         .methods(methods.to_vec())
         .microsoft(microsoft)
-        .registration_open(true)
+        .registration(Signups::Open)
         .setup_token(SETUP)
         .build()
         .expect("valid");

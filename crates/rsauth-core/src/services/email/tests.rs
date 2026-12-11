@@ -5,7 +5,7 @@
 
 use chrono::TimeDelta;
 
-use crate::config::{AuthConfig, EmailAccounts, EmailConfig};
+use crate::config::{AuthConfig, EmailConfig, Signups};
 use crate::entities::{NewPassword, NewUser, Principal, Purpose, UserPatch, read_code};
 use crate::error::AuthError;
 use crate::ports::{EmailRepository, Mail, UserRepository};
@@ -31,7 +31,7 @@ async fn start_with(fakes: &Fakes, methods: &[AuthMethod], email: EmailConfig) -
         .expect("starts")
 }
 
-async fn start(fakes: &Fakes, new_accounts: EmailAccounts) -> AuthService {
+async fn start(fakes: &Fakes, new_accounts: Signups) -> AuthService {
     let email = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
         .new_accounts(new_accounts)
         .build()
@@ -75,7 +75,7 @@ fn wrong(code: &str) -> String {
 #[tokio::test]
 async fn a_code_signs_in_once_and_creates_an_account_when_open() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, "Jane.Doe@Example.com").await;
     let mail = last(&fakes, "jane.doe@example.com");
@@ -122,7 +122,7 @@ async fn a_code_signs_in_once_and_creates_an_account_when_open() {
 #[tokio::test]
 async fn the_link_signs_in_and_burns_the_code() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Pending).await;
+    let auth = start(&fakes, Signups::Pending).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
@@ -150,7 +150,7 @@ async fn the_link_signs_in_and_burns_the_code() {
 #[tokio::test]
 async fn expired_challenges_fail() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
@@ -167,7 +167,7 @@ async fn expired_challenges_fail() {
 #[tokio::test]
 async fn wrong_codes_end_the_code_but_not_the_link() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
@@ -200,7 +200,7 @@ async fn wrong_codes_end_the_code_but_not_the_link() {
 #[tokio::test]
 async fn a_new_challenge_supersedes_the_old_one() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let first = last(&fakes, JANE);
@@ -221,7 +221,7 @@ async fn a_new_challenge_supersedes_the_old_one() {
 #[tokio::test]
 async fn a_code_of_one_address_does_not_redeem_another() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     send(&email, "john@example.com").await;
@@ -293,7 +293,7 @@ async fn starts_answer_alike_and_mail_only_known_addresses_while_off() {
 #[tokio::test]
 async fn unverified_emails_never_select_an_account() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let created = email
@@ -317,7 +317,7 @@ async fn unverified_emails_never_select_an_account() {
 #[tokio::test]
 async fn disabled_accounts_get_no_mail_and_cannot_sign_in() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
@@ -350,12 +350,12 @@ async fn disabled_accounts_get_no_mail_and_cannot_sign_in() {
 #[tokio::test]
 async fn closed_sign_ups_refuse_a_valid_code_without_an_account() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
     // The same store, now with sign-ups off (as after a configuration change).
-    let closed = start(&fakes, EmailAccounts::Off).await;
+    let closed = start(&fakes, Signups::Off).await;
     let error = closed
         .email()
         .expect("enabled")
@@ -368,7 +368,7 @@ async fn closed_sign_ups_refuse_a_valid_code_without_an_account() {
 #[tokio::test]
 async fn limits_challenges_per_address_silently() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     for _ in 0..7 {
         send(&email, JANE).await;
@@ -498,7 +498,7 @@ async fn changes_and_confirms_an_address_by_code() {
 #[tokio::test]
 async fn setup_needs_the_setup_token_and_an_email_sign_in() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Pending).await;
+    let auth = start(&fakes, Signups::Pending).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let signed = email
@@ -535,7 +535,7 @@ async fn setup_needs_the_setup_token_and_an_email_sign_in() {
 #[tokio::test]
 async fn mail_failures_are_returned_and_logged_only() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     fakes.mailer.set_failing(true);
     let delivery = email
@@ -548,7 +548,7 @@ async fn mail_failures_are_returned_and_logged_only() {
 #[tokio::test]
 async fn purge_drops_old_challenges() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     assert_eq!(auth.purge().await.expect("purged"), 0);
@@ -560,7 +560,7 @@ async fn purge_drops_old_challenges() {
 #[tokio::test]
 async fn a_confirmed_change_notifies_the_previous_address() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let signed = email
@@ -697,7 +697,7 @@ async fn with_password(fakes: &Fakes, settings: EmailConfig) -> AuthService {
     let config = AuthConfig::builder()
         .methods(vec![AuthMethod::Password, AuthMethod::Email])
         .email(settings)
-        .registration_open(true)
+        .registration(Signups::Open)
         .setup_token(SETUP)
         .build()
         .expect("valid");
@@ -805,7 +805,7 @@ async fn address_changes_are_limited_per_account() {
 #[tokio::test]
 async fn plus_addressed_variants_share_one_sending_limit() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     for number in 0..7 {
         send(&email, &format!("jane+{number}@example.com")).await;
@@ -830,7 +830,7 @@ async fn plus_addressed_variants_share_one_sending_limit() {
 #[tokio::test]
 async fn codes_and_tokens_are_stored_as_keyed_hashes() {
     let fakes = Fakes::new();
-    let auth = start(&fakes, EmailAccounts::Open).await;
+    let auth = start(&fakes, Signups::Open).await;
     let email = auth.email().expect("enabled").clone();
     send(&email, JANE).await;
     let mail = last(&fakes, JANE);
@@ -849,7 +849,7 @@ const ROTATED: &str = "u8Rk2Lx7Pq1Wv5Nt9Yb3Hc6Gm0Df4Js2A";
 #[tokio::test]
 async fn a_rotated_secret_still_verifies_as_the_previous_one() {
     let fakes = Fakes::new();
-    let before = start(&fakes, EmailAccounts::Open).await;
+    let before = start(&fakes, Signups::Open).await;
     let email = before.email().expect("enabled").clone();
     send(&email, JANE).await;
     let first = last(&fakes, JANE);
@@ -858,7 +858,7 @@ async fn a_rotated_secret_still_verifies_as_the_previous_one() {
     // The same store with a new secret and the old one as the previous: old challenges verify.
     let rotated = EmailConfig::builder("https://app.example/auth/email", ROTATED)
         .previous_secret(TEST_SECRET)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .build()
         .expect("valid");
     let after = start_with(&fakes, &[AuthMethod::Email], rotated).await;
@@ -877,7 +877,7 @@ async fn a_rotated_secret_still_verifies_as_the_previous_one() {
     send(&email, "john@example.com").await;
     let stale = last(&fakes, "john@example.com");
     let only_new = EmailConfig::builder("https://app.example/auth/email", ROTATED)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .build()
         .expect("valid");
     let later = start_with(&fakes, &[AuthMethod::Email], only_new).await;
@@ -888,7 +888,7 @@ async fn a_rotated_secret_still_verifies_as_the_previous_one() {
         .expect("code under the new secret");
     // A challenge issued under the new secret does not verify under another one.
     let other = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .build()
         .expect("valid");
     let elsewhere = start_with(&fakes, &[AuthMethod::Email], other).await;

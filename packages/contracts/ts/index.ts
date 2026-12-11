@@ -64,6 +64,7 @@ import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 import type { SignInMethod } from "#generated/SignInMethod";
 import type { SignInResponse } from "#generated/SignInResponse";
+import type { Signups } from "#generated/Signups";
 import type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 import type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 import type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -139,6 +140,7 @@ export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 export type { SignInMethod } from "#generated/SignInMethod";
 export type { SignInResponse } from "#generated/SignInResponse";
+export type { Signups } from "#generated/Signups";
 export type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 export type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 export type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -303,6 +305,9 @@ export const PASSWORD_PROTOCOLS = [
   "both",
 ] as const satisfies readonly PasswordProtocol[];
 
+/** Who may create an account themselves (`AUTH_REGISTRATION`). */
+export const SIGNUPS = ["off", "pending", "open"] as const satisfies readonly Signups[];
+
 /** Every kind of second factor this release knows. */
 export const MFA_FACTORS = [
   "totp",
@@ -448,6 +453,9 @@ export const passwordProtocolSchema = z.enum(
   PASSWORD_PROTOCOLS
 ) satisfies z.ZodType<PasswordProtocol>;
 
+/** Who may create an account themselves. */
+export const signupsSchema = z.enum(SIGNUPS) satisfies z.ZodType<Signups>;
+
 export const oidcProviderResponseSchema = z.object({
   name: z.string(),
   issuer: z.string(),
@@ -456,7 +464,8 @@ export const oidcProviderResponseSchema = z.object({
 
 export const setupStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
-  registrationOpen: z.boolean(),
+  /** Who may sign up with a password: nobody, anyone pending approval, or anyone. */
+  registration: signupsSchema,
   /** Unknown methods (from a newer server) are skipped; an older server only had passwords. */
   methods: z
     .array(z.string())

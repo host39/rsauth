@@ -107,8 +107,14 @@ impl State {
             .count() as u64
     }
 
-    fn insert(&mut self, user: NewUser, role: Role, credential: NewPassword) -> AuthResult<User> {
-        let user = self.add(user, role, false)?;
+    fn insert(
+        &mut self,
+        user: NewUser,
+        role: Role,
+        pending: bool,
+        credential: NewPassword,
+    ) -> AuthResult<User> {
+        let user = self.add(user, role, pending)?;
         self.credentials.insert(
             user.id,
             PasswordCredential {
@@ -250,13 +256,13 @@ impl UserRepository for MemoryStore {
         policy: RegisterPolicy,
     ) -> AuthResult<User> {
         let mut state = self.open()?;
-        let role = policy.decide(state.administrators())?;
-        state.insert(user, role, credential)
+        let admission = policy.decide(state.administrators())?;
+        state.insert(user, admission.role, admission.pending, credential)
     }
 
     async fn create(&self, user: NewUser, credential: NewPassword) -> AuthResult<User> {
         let role = user.role;
-        self.open()?.insert(user, role, credential)
+        self.open()?.insert(user, role, false, credential)
     }
 
     async fn get(&self, id: UserId) -> AuthResult<Option<User>> {
@@ -462,8 +468,8 @@ impl OpaqueRepository for MemoryStore {
         policy: RegisterPolicy,
     ) -> AuthResult<User> {
         let mut state = self.open()?;
-        let role = policy.decide(state.administrators())?;
-        let user = state.add(user, role, false)?;
+        let admission = policy.decide(state.administrators())?;
+        let user = state.add(user, admission.role, admission.pending)?;
         let at = record.at;
         state
             .records
@@ -1445,6 +1451,7 @@ impl PasskeyRepository for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Signups;
     use crate::values::DisplayName;
 
     fn new_user(username: &str) -> NewUser {
@@ -1466,7 +1473,7 @@ mod tests {
 
     /// What a service decides while it still sees zero users.
     const STALE_FIRST: RegisterPolicy = RegisterPolicy {
-        registration_open: false,
+        registration: Signups::Off,
         setup_token_ok: true,
     };
 
@@ -1486,7 +1493,7 @@ mod tests {
         assert!(matches!(second, AuthError::RegistrationClosed));
         // With open registration it becomes a plain user, never a second administrator.
         let open = RegisterPolicy {
-            registration_open: true,
+            registration: Signups::Open,
             ..STALE_FIRST
         };
         let third = store

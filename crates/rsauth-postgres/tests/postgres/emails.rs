@@ -8,8 +8,7 @@ use chrono::TimeDelta;
 use rsauth_core::testing::{FakeMailer, Fakes};
 use rsauth_core::{
     AuthConfig, AuthError, AuthMethod, AuthService, Challenge, ChallengeId, ChallengeKey, Email,
-    EmailAccounts, EmailConfig, EmailRepository, Ports, Purpose, Role, TokenHash, UserId,
-    UserRepository,
+    EmailConfig, EmailRepository, Ports, Purpose, Role, Signups, TokenHash, UserId, UserRepository,
 };
 use rsauth_postgres::{SqlxEmailRepository, SqlxSessionRepository, SqlxUserRepository};
 use sqlx::PgPool;
@@ -594,7 +593,7 @@ async fn signs_in_and_sets_up_by_email_end_to_end(pool: PgPool) {
     .mailer(fakes.mailer.clone())
     .keyed(fakes.tokens.clone());
     let settings = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-        .new_accounts(EmailAccounts::Pending)
+        .new_accounts(Signups::Pending)
         .ttl(TimeDelta::minutes(10))
         .build()
         .expect("valid");

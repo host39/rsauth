@@ -783,7 +783,7 @@ async fn email_sign_in_takes_the_second_step_too() {
         "https://app.example/auth/email",
         "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa",
     )
-    .new_accounts(crate::config::EmailAccounts::Open)
+    .new_accounts(crate::config::Signups::Open)
     .build()
     .expect("valid");
     let config = AuthConfig::builder()
@@ -1124,7 +1124,7 @@ fn email_settings() -> EmailConfig {
         "https://app.example/auth/email",
         "Zq4Hk1Vb9zR7mT2xW8pL3nC6yF0dJ5sGa",
     )
-    .new_accounts(crate::config::EmailAccounts::Open)
+    .new_accounts(crate::config::Signups::Open)
     .build()
     .expect("valid")
 }

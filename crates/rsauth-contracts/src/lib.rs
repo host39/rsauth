@@ -28,7 +28,7 @@ pub use crate::admin::{
 pub use crate::auth::{
     ChangePasswordRequest, LoginRequest, MicrosoftSetupRequest, OidcProviderResponse,
     OidcSessionRequest, OidcSetupRequest, RegisterRequest, SessionResponse, SetupStatusResponse,
-    SignInMethod, SignInResponse, UpdateProfileRequest,
+    SignInMethod, SignInResponse, Signups, UpdateProfileRequest,
 };
 pub use crate::email::{
     EmailConfirmRequest, EmailSetupRequest, EmailStartRequest, EmailStartResponse,

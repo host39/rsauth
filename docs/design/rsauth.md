@@ -190,7 +190,7 @@ trait TokenIssuer { fn issue(&self) -> (SessionToken, TokenHash); fn hash(&self,
 
 trait UserRepository {
     /// One transaction: pg_advisory_xact_lock(<fixed key>), count users, insert. With zero users the
-    /// new user becomes `administrator` (only if `policy.setup_token_ok`); otherwise `policy.registration_open`
+    /// new user becomes `administrator` (only if `policy.setup_token_ok`); otherwise `policy.registration`
     /// must be true and the role is `user`. Decided inside the lock, so two concurrent first registrations
     /// produce exactly one administrator.
     async fn register(&self, user: NewUser, credential: NewPassword, policy: RegisterPolicy) -> Result<User>;
@@ -336,7 +336,7 @@ trait PasskeyVerifier {                                                         
 }
 ```
 
-`RegisterPolicy` holds what the service decided before the lock (`registration_open`, the setup token check result); the repository repeats the count of active administrators inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed. `UserPatch::approve` clears `pending_since`. `administrators()` has a default (any account counts as one) so implementations written for 0.1 keep compiling.
+`RegisterPolicy` holds what the service decided before the lock (`registration`, the setup token check result) and `decide` returns an `Admission` (role, and whether the account is pending); the repository repeats the count of active administrators inside the lock and returns `SetupRequired` or `RegistrationClosed` when the state changed. `UserPatch::approve` clears `pending_since`. `administrators()` has a default (any account counts as one) so implementations written for 0.1 keep compiling.
 
 The rules the repositories apply inside their transactions are defined in core so every implementation shares them: `RegisterPolicy::decide(count)` (first administrator), `User::ensure_admin_remains(next, others)` (last-administrator guard), and `Lockout::reserve` / `Lockout::lock` / `Lockout::holds` / `Lockout::is_stale` (the lockout steps). The services receive their adapters bundled as `Ports`.
 
@@ -363,7 +363,7 @@ Rules:
 - Unknown usernames verify against a fixed dummy hash and return the same "Invalid username or password." error, so timing and messages do not reveal accounts.
 - Disabled users cannot sign in and their sessions stop verifying immediately.
 - Sessions slide for `session_ttl` (30 days) up to `session_max` (90 days) from creation.
-- While no active administrator exists (approved and enabled), the first one needs the setup token (configured, or 32 random bytes generated at startup and logged once), with password registration or the Microsoft, OpenID Connect, or email setup route. Comparison is constant-time. After that, registration follows `registration_open` and creates `user` accounts only. Pending accounts do not end setup.
+- While no active administrator exists (approved and enabled), the first one needs the setup token (configured, or 32 random bytes generated at startup and logged once), with password registration or the Microsoft, OpenID Connect, or email setup route. Comparison is constant-time. After that, registration follows `AUTH_REGISTRATION` and creates `user` accounts only: refused (`off`), pending until approved (`pending`), or active (`open`). Pending accounts do not end setup.
 
 ### Sign-In Methods
 
@@ -749,7 +749,7 @@ Only the routes of the enabled methods are mounted (the Method column; `any` is 
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, passwordRecovery, methods, oidc?, passwordProtocol? }` for first-run and sign-in screens; `oidc` is `{ name, issuer, clientId }` while `oidc` is on; `passwordProtocol` (`classic`, `opaque`, `both`) while `password` is on; `passwordRecovery` is `true` while password recovery is on (a sign-in screen offers "Forgot password") |
+| `GET /auth/setup` | any | public | `{ needsSetup, registration, passwordRecovery, methods, oidc?, passwordProtocol? }` for first-run and sign-in screens; `oidc` is `{ name, issuer, clientId }` while `oidc` is on; `passwordProtocol` (`classic`, `opaque`, `both`) while `password` is on; `passwordRecovery` is `true` while password recovery is on (a sign-in screen offers "Forgot password") |
 | `GET /auth/me` | any | user, pending too | current user (`pending` tells) |
 | `PATCH /auth/me` | any | user | `displayName` |
 | `GET /admin/users` | any | administrator | paginated list |
@@ -862,7 +862,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_WEBAUTHN_RP_ID` | required for `AUTH_MFA_WEBAUTHN` | The relying party id: a lowercase domain with at least one dot, or `localhost`; not an IP address; changing it makes every key unusable |
 | `AUTH_WEBAUTHN_RP_NAME` | `AUTH_MFA_ISSUER` | The name browsers show, 1 to 64 characters |
 | `AUTH_WEBAUTHN_ORIGINS` | required for `AUTH_MFA_WEBAUTHN` | Comma-separated origins the browser may answer from (at most 16): `https://` on the relying party id or a subdomain, or `http://localhost` with an optional port; no path and no default port (`:443`, `:80`), which browsers leave out of the origin |
-| `AUTH_REGISTRATION_OPEN` | `false` | Allow password sign-ups after the first (administrator) account |
+| `AUTH_REGISTRATION` | `off` | Password sign-ups after the first (administrator) account: `off`, `pending` (the account waits for approval), or `open` |
 | `AUTH_SETUP_TOKEN` | random, logged once at startup | Token required for the first registration |
 | `AUTH_SESSION_TTL_DAYS` | `30` | Sliding session lifetime |
 | `AUTH_SESSION_MAX_DAYS` | `90` | Absolute session lifetime |
@@ -874,7 +874,7 @@ Bodies use the same envelopes as the RustInit template so applications parse one
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `60` | Requests per client IP per minute to the public auth routes |
 | `AUTH_RECENT_SIGNIN_MINUTES` | `10` | How recent a sign-in (or, while `AUTH_MFA` is on, a step-up) must be for an address change (`POST /auth/email/change`), to create a vault (`POST /auth/vault`), and for the step-up window of sensitive operations, 1 to 1440 |
 
-Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION_OPEN` is `true` or `false`; `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled, the `AUTH_OIDC_*` variables only while `oidc` is, and the `AUTH_EMAIL_*` variables only while `email` is (`max_attempts`, five wrong codes per challenge, exists only on `EmailConfig::builder`); `max_age` (ten minutes, how old an ID token may be at the exchange) exists only on `OidcConfig::builder`. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
+Validation: numbers are whole and at least 1; session lifetimes are at most 3650 days and lockout lengths at most one year; `AUTH_SESSION_MAX_DAYS` must be at least `AUTH_SESSION_TTL_DAYS` and `AUTH_LOCKOUT_MAX_MINUTES` at least `AUTH_LOCKOUT_MINUTES`; `AUTH_SETUP_TOKEN` needs 16 or more characters without whitespace; `AUTH_REGISTRATION` is `off`, `pending`, or `open` (any letter case); `AUTH_METHODS` lists at least one known method; the Microsoft ids are GUIDs, and the scope and audiences hold no whitespace or commas; blank values count as unset. The `AUTH_MICROSOFT_*` variables are read only while `microsoft` is enabled, the `AUTH_OIDC_*` variables only while `oidc` is, and the `AUTH_EMAIL_*` variables only while `email` is (`max_attempts`, five wrong codes per challenge, exists only on `EmailConfig::builder`); `max_age` (ten minutes, how old an ID token may be at the exchange) exists only on `OidcConfig::builder`. One `ConfigError` (`rsauth.config.invalid AUTH_...`) names every invalid variable. Two settings exist only on the builder: `failure_window` (15 minutes, the account and per-IP failure window) and `touch_interval` (1 hour). Per-IP limits group IPv6 clients by /64 prefix.
 
 ### SMTP Settings
 

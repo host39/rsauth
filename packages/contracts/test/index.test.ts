@@ -43,6 +43,7 @@ import {
   setupStatusBodySchema,
   setupStatusResponseSchema,
   signInBodySchema,
+  SIGNUPS,
   totpConfirmRequestSchema,
   totpSetupBodySchema,
   type UserRole,
@@ -77,14 +78,14 @@ describe("responses", () => {
     const body = setupStatusBodySchema.parse({
       data: {
         needsSetup: true,
-        registrationOpen: false,
+        registration: "off",
         methods: ["microsoft", "saml", "password"],
         passwordRecovery: false,
       },
     });
     assert.deepEqual(body.data, {
       needsSetup: true,
-      registrationOpen: false,
+      registration: "off",
       methods: ["microsoft", "password"],
       passwordRecovery: false,
     });
@@ -94,7 +95,7 @@ describe("responses", () => {
     const body = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: false,
+        registration: "off",
         methods: ["oidc"],
         passwordRecovery: false,
         oidc: { name: "Example SSO", issuer: "https://auth.example.com", clientId: "my-app" },
@@ -106,7 +107,7 @@ describe("responses", () => {
 
   test("an older server's setup status means password sign-in", () => {
     const body = setupStatusBodySchema.parse({
-      data: { needsSetup: true, registrationOpen: false, passwordRecovery: false },
+      data: { needsSetup: true, registration: "off", passwordRecovery: false },
     });
     assert.deepEqual(body.data.methods, ["password"]);
     assert.equal(body.data.passwordProtocol, undefined);
@@ -116,7 +117,7 @@ describe("responses", () => {
     const opaque = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: true,
+        registration: "pending",
         passwordProtocol: "opaque",
         passwordRecovery: true,
       },
@@ -125,13 +126,16 @@ describe("responses", () => {
     const newer = setupStatusBodySchema.parse({
       data: {
         needsSetup: false,
-        registrationOpen: true,
+        registration: "pending",
         passwordProtocol: "opaque-pq",
         passwordRecovery: false,
       },
     });
     assert.equal(newer.data.passwordProtocol, undefined);
     assert.deepEqual([...PASSWORD_PROTOCOLS], ["classic", "opaque", "both"]);
+    assert.deepEqual([...SIGNUPS], ["off", "pending", "open"]);
+    const closed = { ...newer.data, registrationOpen: true, registration: undefined };
+    assert.equal(setupStatusBodySchema.safeParse({ data: closed }).success, false);
   });
 
   test("pending accounts, and an older server's users are approved", () => {
@@ -365,7 +369,7 @@ test("password recovery takes a code with its address or the token of a link", (
   assert.equal(passwordResetRequestSchema.safeParse({ token: "a-token" }).success, true);
   assert.equal(passwordResetRequestSchema.safeParse({ ...code, token: "a-token" }).success, false);
   assert.equal(passwordResetRequestSchema.safeParse({ email: "jane@example.com" }).success, false);
-  const status = { needsSetup: false, registrationOpen: false, methods: ["password"] };
+  const status = { needsSetup: false, registration: "off", methods: ["password"] };
   assert.equal(setupStatusResponseSchema.safeParse(status).success, false);
   const recovery = { ...status, passwordRecovery: true };
   assert.equal(setupStatusResponseSchema.parse(recovery).passwordRecovery, true);

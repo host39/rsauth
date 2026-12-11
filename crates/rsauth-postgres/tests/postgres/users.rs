@@ -2,6 +2,7 @@
 //! last-administrator guard, and the atomic lockout steps for accounts and unknown usernames.
 
 use chrono::TimeDelta;
+use rsauth_core::Signups;
 use rsauth_core::{
     AuthError, AuthResult, DisplayName, Lockout, Page, RegisterPolicy, Reservation, Role,
     SessionRepository, Subject, User, UserId, UserPatch, UserRepository, Username,
@@ -14,7 +15,7 @@ use crate::support::{at, create, credential, new_user, race, session};
 
 /// What a service decides while it still sees zero accounts and the setup token matched.
 const FIRST: RegisterPolicy = RegisterPolicy {
-    registration_open: false,
+    registration: Signups::Off,
     setup_token_ok: true,
 };
 
@@ -115,7 +116,7 @@ async fn registers_the_first_account_as_administrator(pool: PgPool) {
         .expect_err("registration closed");
     assert!(matches!(closed, AuthError::RegistrationClosed));
     let open = RegisterPolicy {
-        registration_open: true,
+        registration: Signups::Open,
         setup_token_ok: false,
     };
     let second = users
@@ -152,7 +153,7 @@ async fn concurrent_first_registrations_produce_one_administrator(pool: PgPool) 
 #[ignore = "requires Postgres: run make test-db"]
 async fn concurrent_open_registrations_still_produce_one_administrator(pool: PgPool) {
     let open = RegisterPolicy {
-        registration_open: true,
+        registration: Signups::Open,
         setup_token_ok: true,
     };
     let results = register_concurrently(&pool, 5, open).await;
@@ -184,7 +185,7 @@ async fn usernames_are_unique_case_insensitively(pool: PgPool) {
         .expect_err("taken");
     assert!(matches!(taken, AuthError::UsernameTaken));
     let open = RegisterPolicy {
-        registration_open: true,
+        registration: Signups::Open,
         setup_token_ok: false,
     };
     let taken = users

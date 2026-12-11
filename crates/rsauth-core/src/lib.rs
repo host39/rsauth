@@ -31,9 +31,9 @@ pub mod totp;
 pub mod values;
 
 pub use crate::config::{
-    AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
-    MfaBuilder, MfaConfig, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
-    OIDC_ALGORITHMS, OidcBuilder, OidcConfig, PasswordProtocol, WebAuthnBuilder, WebAuthnConfig,
+    AuthConfig, AuthConfigBuilder, ConfigError, EmailBuilder, EmailConfig, MfaBuilder, MfaConfig,
+    MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig, PasswordProtocol, Signups, WebAuthnBuilder, WebAuthnConfig,
 };
 pub use crate::entities::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
@@ -41,7 +41,7 @@ pub use crate::entities::{
     Rejection, Removal, RequestOptions, Verified, check_credential, check_prf,
 };
 pub use crate::entities::{
-    Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
+    Admission, Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
     MfaChallenge, MfaPurpose, NewPassword, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
     OpaqueRecord, OpaqueState, PasswordCredential, Principal, Provider, Purpose, RegisterPolicy,
     Reservation, Session, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus,

@@ -112,12 +112,13 @@ mod builder;
 pub use crate::builder::{BuildError, RsAuth, RsAuthBuilder};
 pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
-    EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
-    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS,
-    OidcBuilder, OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal,
-    Purpose, RateLimiter, RecoveryService, Registration, Role, Session, SessionId, SessionService,
-    SessionToken, SetupStatus, SignedIn, User, UserChanges, UserId, Username, bearer, client_ip,
+    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailBuilder, EmailConfig,
+    EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder, MicrosoftCloud,
+    MicrosoftConfig, MicrosoftService, NewAccount, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig, OidcProvider, OidcService, Page, Password, PasswordService, Principal, Purpose,
+    RateLimiter, RecoveryService, Registration, Role, Session, SessionId, SessionService,
+    SessionToken, SetupStatus, SignedIn, Signups, User, UserChanges, UserId, Username, bearer,
+    client_ip,
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
@@ -217,7 +218,7 @@ pub mod ports {
         PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
     };
     pub use rsauth_core::{
-        Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
+        Admission, Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
         IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewPassword, NewUser,
         PasswordCredential, PasswordHasher, Ports, Provider, RegisterPolicy, ReplayRepository,
         Reservation, SessionRepository, Subject, SystemClock, TokenHash, TokenIssuer, UserPatch,
