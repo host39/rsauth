@@ -259,7 +259,14 @@ impl OpaqueService {
             .start(user, AuthMethod::Password, client)
             .await?;
         let record = self.confirm(&signed, state.identifier.as_deref()).await?;
-        let rekey = self.offer(&signed.user, &record, &state).await?;
+        let rekey = match self.offer(&signed.user, &record, &state).await {
+            Ok(rekey) => rekey,
+            Err(error) => {
+                // No session without the answer that carries it.
+                self.sessions.withdraw(&signed).await?;
+                return Err(error);
+            }
+        };
         tracing::info!(
             user_id = %signed.user.id,
             ip = ?client.ip(),
@@ -280,7 +287,8 @@ impl OpaqueService {
     /// validation error on `rekey`, and the client signs in again. While the account has a
     /// second factor, the caller needs a recent `aal2` session (`StepUpRequired`), which the
     /// second step of that sign-in gives. Nothing counts toward the lockout: the sign-in proved
-    /// the password. The answer's token goes to [`OpaqueService::rekey_finish`].
+    /// the password. The answer's token goes to [`OpaqueService::rekey_finish`]; only that
+    /// token does, the rekey token itself does not.
     pub async fn rekey_start(
         &self,
         principal: &Principal,
@@ -289,26 +297,26 @@ impl OpaqueService {
     ) -> AuthResult<OpaqueStep> {
         self.step.check(principal).await?;
         let grant = self
-            .take(rekey, OpaquePurpose::Rekey, Some(principal.user_id))
+            .take(rekey, OpaquePurpose::RekeyGrant, Some(principal.user_id))
             .await?
             .ok_or_else(|| expired("rekey"))?;
-        // Bound to the sign-in that proved the password: its session (or a later one).
-        let bound = principal.method == AuthMethod::Password
-            && principal
-                .signed_in_at
-                .is_some_and(|at| at >= grant.created_at);
-        let identifier = grant.identifier.filter(|_| bound);
-        let Some(identifier) = identifier else {
-            return Err(expired("rekey"));
+        let (Some(identifier), Some(proved)) = (grant.identifier, grant.proved) else {
+            return Err(broken());
         };
+        if !bound(principal, grant.created_at) {
+            return Err(expired("rekey"));
+        }
         let Some((user, record)) = self.caller(principal).await? else {
             return Err(AuthError::Unauthorized);
         };
-        if !record.is_some_and(|record| self.setups.outdated(&record)) {
+        let Some(record) = record.filter(|record| self.setups.outdated(record)) else {
             return Err(AuthError::validation(
                 "rekey",
                 "This password already uses the current server setup.",
             ));
+        };
+        if record.identifier != proved {
+            return Err(changed());
         }
         let Some(response) =
             self.server
@@ -320,6 +328,9 @@ impl OpaqueService {
         draft.user_id = Some(user.id);
         draft.username = Some(user.username);
         draft.identifier = Some(identifier);
+        draft.proved = Some(proved);
+        // Dated like the grant, so the finish checks the same sign-in.
+        draft.created_at = grant.created_at;
         draft.expires_at = draft.expires_at.min(grant.expires_at);
         self.records.start(&draft).await?;
         Ok(OpaqueStep {
@@ -330,12 +341,14 @@ impl OpaqueService {
         })
     }
 
-    /// Finishes the move: the client's registration record (made with the same password)
-    /// replaces the record under the previous setup, which keeps the account's sessions, second
-    /// factors, and pending enrollments. When the record changed meanwhile (a password change,
-    /// a reset, or another device's move), nothing is stored and this fails with a validation
-    /// error on `rekey`. The new record gives the client a new export key: a vault password slot
-    /// must be wrapped again with it (ADR-016, ADR-017).
+    /// Finishes the move with the token [`OpaqueService::rekey_start`] answered (a rekey token
+    /// from a sign-in is refused here): the client's registration record (made with the same
+    /// password) replaces the record the sign-in proved, which keeps the account's sessions,
+    /// second factors, and pending enrollments. The caller must still hold a password session
+    /// from that sign-in (or a later one). When the record changed meanwhile (a password
+    /// change, a reset, or another device's move), nothing is stored and this fails with a
+    /// validation error on `rekey`. The new record gives the client a new export key: a vault
+    /// password slot must be wrapped again with it (ADR-016, ADR-017).
     pub async fn rekey_finish(
         &self,
         principal: &Principal,
@@ -351,13 +364,19 @@ impl OpaqueService {
             .take(rekey, OpaquePurpose::Rekey, Some(principal.user_id))
             .await?
             .ok_or_else(|| expired("rekey"))?;
-        let identifier = state.identifier.ok_or_else(broken)?;
+        let (Some(identifier), Some(proved)) = (state.identifier, state.proved) else {
+            return Err(broken());
+        };
+        if !bound(principal, state.created_at) {
+            return Err(expired("rekey"));
+        }
         let moved = match self.setups.previous() {
             Some(previous) => self
                 .records
                 .rekey(
                     principal.user_id,
                     previous.key(),
+                    &proved,
                     self.new_record(identifier, record),
                 )
                 .await
@@ -365,10 +384,7 @@ impl OpaqueService {
             None => false,
         };
         if !moved {
-            return Err(AuthError::validation(
-                "rekey",
-                "The password changed meanwhile. Sign in again.",
-            ));
+            return Err(changed());
         }
         tracing::info!(
             user_id = %principal.user_id,
@@ -738,9 +754,10 @@ impl OpaqueService {
     }
 
     /// A rekey token for `user` when the sign-in `login` proved a record made under the previous
-    /// setup (ADR-017): stored with a fresh credential identifier for the record to come, dated
-    /// at the sign-in's start (so only sessions created since qualify), and valid for the
-    /// recent sign-in window, which leaves time for a second step.
+    /// setup (ADR-017): a grant stored with the proved record's credential identifier and a
+    /// fresh one for the record to come, dated at the sign-in's start (so only sessions created
+    /// since qualify), and valid for the recent sign-in window, which leaves time for a second
+    /// step.
     async fn offer(
         &self,
         user: &User,
@@ -750,10 +767,11 @@ impl OpaqueService {
         if !self.setups.outdated(record) {
             return Ok(None);
         }
-        let (token, mut draft) = self.draft(OpaquePurpose::Rekey);
+        let (token, mut draft) = self.draft(OpaquePurpose::RekeyGrant);
         draft.user_id = Some(user.id);
         draft.username = Some(user.username.clone());
         draft.identifier = Some(self.identifier());
+        draft.proved = Some(record.identifier.clone());
         draft.created_at = login.created_at;
         draft.expires_at = self.ports.clock.now() + self.config.recent_sign_in();
         self.records.start(&draft).await?;
@@ -771,6 +789,7 @@ impl OpaqueService {
             user_id: None,
             username: None,
             identifier: None,
+            proved: None,
             state: None,
             failures: 0,
             locked_until: None,
@@ -802,6 +821,13 @@ impl OpaqueService {
 /// The credential identifier of a fake record for `username`.
 fn unknown(username: &Username) -> Vec<u8> {
     [UNKNOWN, username.canonical().as_bytes()].concat()
+}
+
+/// Whether `principal` is a password session of the sign-in that started at `at` (or a later
+/// one): a rekey belongs to the sign-in that proved the password.
+fn bound(principal: &Principal, at: DateTime<Utc>) -> bool {
+    principal.method == AuthMethod::Password
+        && principal.signed_in_at.is_some_and(|signed| signed >= at)
 }
 
 /// The account or username a sign-in state counts against.
@@ -838,6 +864,10 @@ fn malformed(field: &str) -> AuthError {
 
 fn expired(field: &str) -> AuthError {
     AuthError::validation(field, "This step expired or was already used. Start again.")
+}
+
+fn changed() -> AuthError {
+    AuthError::validation("rekey", "The password changed meanwhile. Sign in again.")
 }
 
 fn expired_enrollment() -> AuthError {

@@ -120,7 +120,8 @@ pub(crate) async fn rekey_start(
     Ok(details(OpaqueRegisterStartResponse::from(&step)))
 }
 
-/// Finishes the move: the new record replaces the one under the previous setup. Sessions stay;
+/// Finishes the move with the start's `registration` token (never the sign-in's `rekey`): the
+/// new record replaces the one the sign-in proved under the previous setup. Sessions stay;
 /// the new export key replaces the old one, so wrap a vault password slot again right after.
 #[utoipa::path(
     post,
@@ -131,7 +132,7 @@ pub(crate) async fn rekey_start(
     request_body = OpaqueRekeyFinishRequest,
     responses(
         (status = 204, description = "The record uses the current setup"),
-        (status = 400, description = "A malformed record (`VALIDATION_ERROR` on `registrationRecord`), an unknown, expired, or spent `registration`, or a record that changed meanwhile (`VALIDATION_ERROR` on `rekey`)", body = ErrorResponse),
+        (status = 400, description = "A malformed record (`VALIDATION_ERROR` on `registrationRecord`), an unknown, expired, or spent `registration` (the sign-in's `rekey` is not one), a session other than a password session of that sign-in, or a record that changed meanwhile (`VALIDATION_ERROR` on `rekey`)", body = ErrorResponse),
         (status = 401, description = "Missing, expired, or revoked token (`UNAUTHORIZED`), or no recent step-up while the account has a second factor (`STEP_UP_REQUIRED`)", body = ErrorResponse),
     )
 )]

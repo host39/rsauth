@@ -491,13 +491,19 @@ impl OpaqueRepository for MemoryStore {
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
-    async fn rekey(&self, user: UserId, from: &str, record: NewRecord) -> AuthResult<bool> {
+    async fn rekey(
+        &self,
+        user: UserId,
+        from: &str,
+        proved: &[u8],
+        record: NewRecord,
+    ) -> AuthResult<bool> {
         let mut state = self.open()?;
-        let Some(existing) = state
-            .records
-            .get(&user)
-            .filter(|existing| existing.suite == record.suite && existing.server_key == from)
-        else {
+        let Some(existing) = state.records.get(&user).filter(|existing| {
+            existing.suite == record.suite
+                && existing.server_key == from
+                && existing.identifier == proved
+        }) else {
             return Ok(false);
         };
         let created_at = existing.created_at;

@@ -51,7 +51,8 @@ Migration `20261218120000_add_vault_password_slots` adds `password` to `auth.vau
 
 ### Threat Model
 
-- A reader of the database or a hostile server gets the wrap, the salt, and the binding digest, none of which helps without the export key, which needs the password and an online OPAQUE exchange.
+- A reader of the database alone gets the wrap, the salt, and the binding digest, none of which helps without the export key, which needs the password and an OPAQUE exchange with the server's setup.
+- Against a compromised server, a password slot is only as strong as the sign-in password. Whoever holds the database and `AUTH_OPAQUE_SETUP` (a hostile server, or a thief of both) can run the OPAQUE exchange of the account's record alone and test password guesses offline, each at the cost of the client's Argon2id stretching; a guess that opens the record also gives the export key that unwraps the slot. During a rotation ([ADR-017](./017-opaque-setup-rotation.md)) the previous setup counts as well. People who need more than their password's strength against such an attacker keep the data behind a passphrase, a recovery key, or a security key instead.
 - A hostile server can lie about `stale`; at worst a client tries the unwrap and gets `StalePassword`, or skips a slot that would have opened.
 - The binding is set when the server stores the wrap, from a read of the record just before the vault's save, not in its transaction. A session that kept an old export key could rewrap after another device changed the password; the change and reset revoke the other sessions and challenges, which narrows this to a request already in flight, and the slot then reads fresh but fails to open (`StalePassword`), with other slots still working. Reading the record inside the save would not close this: the client made the wrap before the request, so the server cannot tell which registration it came from.
 

@@ -448,6 +448,17 @@ async fn a_rotated_record_signs_in_and_moves_to_the_current_setup() {
         .await;
     assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed.body["field"], "registrationRequest");
+    // The sign-in's token does not finish a move: only the start's token does.
+    let skipped = app
+        .send(post("/auth/opaque/rekey/finish").token(&token).json(json!({
+            "registration": rekey,
+            "registrationRecord": upload("chosen by an attacker"),
+        })))
+        .await;
+    assert_eq!(skipped.status, StatusCode::BAD_REQUEST, "{}", skipped.body);
+    assert_eq!(skipped.body["field"], "rekey", "{}", skipped.body);
+    let counts = records(&app, &token).await;
+    assert_eq!(counts.body["data"], json!({ "current": 0, "previous": 1 }));
 
     let start = app
         .send(post("/auth/opaque/rekey/start").token(&token).json(json!({

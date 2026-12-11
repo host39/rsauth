@@ -93,7 +93,13 @@ impl OpaqueRepository for Sealed {
         self.touched()
     }
 
-    async fn rekey(&self, _user: UserId, _from: &str, _record: NewRecord) -> AuthResult<bool> {
+    async fn rekey(
+        &self,
+        _user: UserId,
+        _from: &str,
+        _proved: &[u8],
+        _record: NewRecord,
+    ) -> AuthResult<bool> {
         self.touched()
     }
 

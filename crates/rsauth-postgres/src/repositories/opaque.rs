@@ -147,6 +147,7 @@ struct StateRow {
     purpose: String,
     username: Option<String>,
     identifier: Option<Vec<u8>>,
+    proved: Option<Vec<u8>>,
     state: Option<Vec<u8>>,
     enrollment: Option<Vec<u8>>,
     ip_window: Option<DateTime<Utc>>,
@@ -157,7 +158,7 @@ struct StateRow {
 macro_rules! state_columns {
     () => {
         "created_at, expires_at, locked_until, failures, user_id, token_hash, purpose, \
-         username, identifier, state, enrollment, ip_window, host(ip) AS ip"
+         username, identifier, proved, state, enrollment, ip_window, host(ip) AS ip"
     };
 }
 
@@ -173,6 +174,7 @@ impl TryFrom<StateRow> for OpaqueState {
             user_id: row.user_id.map(UserId::from),
             username: row.username.map(Username::stored),
             identifier: row.identifier,
+            proved: row.proved,
             state: row.state,
             failures: u32::try_from(row.failures).map_err(|error| decode(error.to_string()))?,
             locked_until: row.locked_until,
@@ -270,9 +272,15 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         Ok(u64::try_from(count).unwrap_or_default())
     }
 
-    /// One transaction: the account's row lock, then an update that matches only a record still
-    /// under the previous server key.
-    async fn rekey(&self, user: UserId, from: &str, record: NewRecord) -> AuthResult<bool> {
+    /// One transaction: the account's row lock, then an update that matches only the record the
+    /// sign-in proved (its credential identifier), still under the previous server key.
+    async fn rekey(
+        &self,
+        user: UserId,
+        from: &str,
+        proved: &[u8],
+        record: NewRecord,
+    ) -> AuthResult<bool> {
         const KEY: &str = "rsauth.opaque-credentials.rekey.failed";
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         match SqlxUserRepository::hold(&mut tx, user, KEY).await {
@@ -282,7 +290,7 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         let moved = sqlx::query(concat!(
             "UPDATE auth.opaque_credentials SET changed_at = $1, server_key = $2, ",
             "identifier = $3, record = $4 ",
-            "WHERE user_id = $5 AND suite = $6 AND server_key = $7"
+            "WHERE user_id = $5 AND suite = $6 AND server_key = $7 AND identifier = $8"
         ))
         .bind(record.at)
         .bind(&record.server_key)
@@ -291,6 +299,7 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         .bind(user.as_uuid())
         .bind(&record.suite)
         .bind(from)
+        .bind(proved)
         .execute(&mut *tx)
         .await
         .map_err(internal(KEY))?;
@@ -413,8 +422,9 @@ impl OpaqueRepository for SqlxOpaqueRepository {
     async fn start(&self, state: &OpaqueState) -> AuthResult<()> {
         sqlx::query(concat!(
             "INSERT INTO auth.opaque_states (created_at, expires_at, locked_until, failures, ",
-            "user_id, token_hash, purpose, username, identifier, state, enrollment, ip_window, ",
-            "ip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::inet)"
+            "user_id, token_hash, purpose, username, identifier, proved, state, enrollment, ",
+            "ip_window, ip) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, ",
+            "$14::inet)"
         ))
         .bind(state.created_at)
         .bind(state.expires_at)
@@ -425,6 +435,7 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         .bind(state.purpose.as_str())
         .bind(state.username.as_ref().map(Username::as_str))
         .bind(state.identifier.as_deref())
+        .bind(state.proved.as_deref())
         .bind(state.state.as_deref())
         .bind(
             state

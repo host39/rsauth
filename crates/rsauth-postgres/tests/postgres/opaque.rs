@@ -30,6 +30,7 @@ fn state(seed: u8, purpose: OpaquePurpose, user: Option<UserId>) -> OpaqueState 
         user_id: user,
         username: Some(Username::new("Alice").expect("valid")),
         identifier: Some(vec![seed; 43]),
+        proved: None,
         state: Some(vec![seed; 192]),
         failures: 3,
         locked_until: Some(at(10)),
@@ -229,9 +230,16 @@ async fn a_rekey_moves_only_a_record_still_under_the_previous_key(pool: PgPool) 
         "a record under either key counts"
     );
 
+    // Another record than the sign-in proved: nothing.
+    assert!(
+        !records
+            .rekey(alice.id, PREVIOUS, &[2; 43], record(3, 9))
+            .await
+            .expect("reads")
+    );
     assert!(
         records
-            .rekey(alice.id, PREVIOUS, record(3, 9))
+            .rekey(alice.id, PREVIOUS, &[1; 43], record(3, 9))
             .await
             .expect("moves")
     );
@@ -249,27 +257,27 @@ async fn a_rekey_moves_only_a_record_still_under_the_previous_key(pool: PgPool) 
     // Moved already, replaced by a change, without a record, or without an account: nothing.
     assert!(
         !records
-            .rekey(alice.id, PREVIOUS, record(4, 10))
+            .rekey(alice.id, PREVIOUS, &[1; 43], record(4, 10))
             .await
             .expect("reads")
     );
     records.save(bob.id, record(5, 10)).await.expect("changed");
     assert!(
         !records
-            .rekey(bob.id, PREVIOUS, record(6, 11))
+            .rekey(bob.id, PREVIOUS, &[2; 43], record(6, 11))
             .await
             .expect("reads")
     );
     let carol = create(&pool, "carol", Role::User).await;
     assert!(
         !records
-            .rekey(carol.id, PREVIOUS, record(7, 11))
+            .rekey(carol.id, PREVIOUS, &[7; 43], record(7, 11))
             .await
             .expect("reads")
     );
     assert!(
         !records
-            .rekey(UserId::generate(), PREVIOUS, record(8, 11))
+            .rekey(UserId::generate(), PREVIOUS, &[8; 43], record(8, 11))
             .await
             .expect("reads")
     );
@@ -285,20 +293,34 @@ async fn a_rekey_moves_only_a_record_still_under_the_previous_key(pool: PgPool) 
 async fn rekey_states_are_stored_and_taken(pool: PgPool) {
     let records = SqlxOpaqueRepository::new(pool.clone());
     let alice = create(&pool, "alice", Role::User).await;
-    let rekey = OpaqueState {
-        state: None,
-        locked_until: None,
-        failures: 0,
-        ip: None,
-        ..state(9, OpaquePurpose::Rekey, Some(alice.id))
-    };
-    records.start(&rekey).await.expect("stored");
-    let taken = records
-        .take(&rekey.token_hash, OpaquePurpose::Rekey, at(0))
-        .await
-        .expect("reads")
-        .expect("taken");
-    assert_eq!(taken, rekey);
+    for (seed, purpose, other) in [
+        (8, OpaquePurpose::RekeyGrant, OpaquePurpose::Rekey),
+        (9, OpaquePurpose::Rekey, OpaquePurpose::RekeyGrant),
+    ] {
+        let rekey = OpaqueState {
+            proved: Some(vec![seed + 1; 43]),
+            state: None,
+            locked_until: None,
+            failures: 0,
+            ip: None,
+            ..state(seed, purpose, Some(alice.id))
+        };
+        records.start(&rekey).await.expect("stored");
+        assert!(
+            records
+                .take(&rekey.token_hash, other, at(0))
+                .await
+                .expect("reads")
+                .is_none(),
+            "a grant is not a rekey, nor the other way around"
+        );
+        let taken = records
+            .take(&rekey.token_hash, purpose, at(0))
+            .await
+            .expect("reads")
+            .expect("taken");
+        assert_eq!(taken, rekey);
+    }
 }
 
 #[sqlx::test(migrator = "rsauth_postgres::MIGRATOR")]

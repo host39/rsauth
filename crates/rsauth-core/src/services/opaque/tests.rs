@@ -1054,7 +1054,7 @@ impl OpaqueRepository for Sealed {
     async fn count(&self, _: &str, _: &str) -> AuthResult<u64> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
-    async fn rekey(&self, _: UserId, _: &str, _: NewRecord) -> AuthResult<bool> {
+    async fn rekey(&self, _: UserId, _: &str, _: &[u8], _: NewRecord) -> AuthResult<bool> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
     async fn sign_up(&self, _: NewUser, _: NewRecord, _: RegisterPolicy) -> AuthResult<User> {

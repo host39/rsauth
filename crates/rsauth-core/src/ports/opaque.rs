@@ -105,10 +105,17 @@ pub trait OpaqueRepository: Send + Sync {
     async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()>;
 
     /// Moves the account's record to the current setup after a sign-in under the previous one
-    /// (ADR-017): replaces it with `record` (keeping `created_at`) only while it is still of
-    /// `record.suite` with the server key `from`, under the account's row lock; `false`
-    /// (nothing changed) when the record changed meanwhile or is gone. Pending enrollments stay.
-    async fn rekey(&self, user: UserId, from: &str, record: NewRecord) -> AuthResult<bool>;
+    /// (ADR-017): replaces it with `record` (keeping `created_at`) only while it is still the
+    /// record the sign-in proved (of `record.suite`, with the server key `from` and the
+    /// credential identifier `proved`), under the account's row lock; `false` (nothing changed)
+    /// when the record changed meanwhile or is gone. Pending enrollments stay.
+    async fn rekey(
+        &self,
+        user: UserId,
+        from: &str,
+        proved: &[u8],
+        record: NewRecord,
+    ) -> AuthResult<bool>;
 
     /// Creates an account an administrator invites: no credential, only `enrollment` (for
     /// `user.id`), in one transaction. `UsernameTaken` when the username is in use.

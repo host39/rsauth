@@ -30,18 +30,20 @@ Answering under the previous setup costs what answering under the current one co
 
 ### The Rekey After a Sign-In
 
-When a sign-in proves a record of the previous setup, its finish stores a **rekey grant**, an OPAQUE state with the purpose `rekey`, and hands its token to the client with the outcome (`OpaqueSignIn::rekey`; on the wire `rekey` in the `200` session or the `202` challenge). The grant names the account, a fresh credential identifier for the record to come, and the start time of the sign-in that proved the password, and it lasts the recent sign-in window (`AUTH_RECENT_SIGNIN_MINUTES`), which leaves time for a second step.
+When a sign-in proves a record of the previous setup, its finish stores a **rekey grant**, an OPAQUE state with the purpose `rekey-grant`, and hands its token to the client with the outcome (`OpaqueSignIn::rekey`; on the wire `rekey` in the `200` session or the `202` challenge). The grant names the account, the credential identifier of the record the sign-in proved, a fresh credential identifier for the record to come, and the start time of the sign-in that proved the password, and it lasts the recent sign-in window (`AUTH_RECENT_SIGNIN_MINUTES`), which leaves time for a second step. If storing the grant fails after the session was issued, the session is withdrawn and the sign-in fails, so no session exists without the answer that carries the grant.
 
 With the session the sign-in gave (or the second step gave), the client then registers the same password under the current setup in two round trips:
 
-1. `rekey_start` (`POST /auth/opaque/rekey/start`, signed in): the grant's token and a registration request. The grant is spent, and is honoured only for the account it names, from a password session created at or after the sign-in's start, and while the account's record is still under the previous setup. While the account has a second factor, a recent `aal2` session is required, which the second step of that sign-in gives. Nothing counts toward the lockout: the sign-in proved the password. The answer is a registration response under the current setup and a 60-second token.
-2. `rekey_finish` (`POST /auth/opaque/rekey/finish`, signed in): that token and the registration record. Under the account's row lock, the new record replaces the old one only while the old one is still under the previous setup's key; a change, a reset, or another device's move in between wins, and the rekey fails with a validation error on `rekey`. Sessions, second factors, and pending enrollments stay, since the password did not change.
+1. `rekey_start` (`POST /auth/opaque/rekey/start`, signed in): the grant's token and a registration request. The grant is spent, and is honoured only for the account it names, from a password session created at or after the sign-in's start, and while the account's record is still the one the sign-in proved, under the previous setup. While the account has a second factor, a recent `aal2` session is required, which the second step of that sign-in gives. Nothing counts toward the lockout: the sign-in proved the password. The answer is a registration response under the current setup and a 60-second token for a state with the purpose `rekey`, which carries the grant's account, identifiers, and sign-in time.
+2. `rekey_finish` (`POST /auth/opaque/rekey/finish`, signed in): that token and the registration record. It takes only a `rekey` state, never a grant, so a client cannot skip the start's checks by sending the grant here with a record of its own making. It checks the caller again (the account, a password session created at or after the sign-in's start, and a recent `aal2` session while the account has a second factor). Under the account's row lock, the new record replaces the old one only while the old one is still the record the sign-in proved (its credential identifier) under the previous setup's key; a change, a reset, or another device's move in between wins, and the rekey fails with a validation error on `rekey`. Sessions, second factors, and pending enrollments stay, since the password did not change.
 
-The binding to the sign-in, not only to a session, keeps the promise that a stolen session cannot choose a password: the grant's token is answered once, to the client that proved the password, and an older session or another account's cannot use it. The existing password change is not reused, because it proves the current password a second time, which needs the password typed or kept for a second sign-in under the previous setup.
+The binding to the sign-in, not only to a session, keeps the promise that a stolen session cannot choose a password: the grant's token is answered once, to the client that proved the password, and an older session, a session of another sign-in method, or another account's cannot use it. The grant and the state of a started move have separate purposes, so each token works only for its own step; were they one purpose, a leaked grant and any session of the account (a stolen one, or one from email or OpenID Connect sign-in) would replace the record with keys of an attacker's choosing. The existing password change is not reused, because it proves the current password a second time, which needs the password typed or kept for a second sign-in under the previous setup.
 
 ### The Export Key and the Vault
 
 The rekey is a new registration, so it gives a new export key. While the account's record is under the previous setup, the vault counts it as the account's record ([ADR-016](./016-vault-password-slots.md): `OpaqueRepository::identifier` takes the server keys of both setups), and its password slot stays fresh, since a sign-in under the previous setup gives the same export key as before. After the rekey the record has a new credential identifier, so the slot reads `stale: true` until the client wraps it again. The client holds both export keys at that moment (the sign-in's and the rekey's), so right after `rekey_finish` it unlocks the vault with the old one and replaces the slot with a wrap under the new one in one vault `PATCH`, as after a password change. If that step is lost, the slot reads stale and the person unlocks with another slot.
+
+The rekey changes nothing about the strength of a password slot: against a compromised server (the database and `AUTH_OPAQUE_SETUP`, or the previous setup while it is kept), a password slot is only as strong as the sign-in password. Whoever holds both can run the OPAQUE exchange of a record alone and test password guesses offline, each at the cost of the client's Argon2id stretching, and every guess that opens the record also gives the export key that unwraps the slot. During a rotation this holds for both setups.
 
 ### Operator Steps
 
@@ -54,7 +56,7 @@ A rotation after a suspected leak of the setup is weaker than one on a schedule:
 
 ### Storage
 
-Migration `20261219120000_add_opaque_rotation` adds `rekey` to the purposes of `auth.opaque_states` and an index on `auth.opaque_credentials (server_key)` for the counts. The repository port gains `rekey` (the conditional replace), `count` (records per suite and server key), and `identifier` takes a list of server keys.
+Migration `20261219120000_add_opaque_rotation` adds `rekey-grant` and `rekey` to the purposes of `auth.opaque_states`, the column `proved` (the credential identifier of the record a grant's sign-in proved), and an index on `auth.opaque_credentials (server_key)` for the counts. The repository port gains `rekey` (the conditional replace, matching the server key and the proved identifier), `count` (records per suite and server key), and `identifier` takes a list of server keys.
 
 ## Consequences
 
@@ -73,7 +75,7 @@ Migration `20261219120000_add_opaque_rotation` adds `rekey` to the purposes of `
 
 ### Neutral
 
-- Every rekey grant is an OPAQUE state like the others, deleted by `purge` when it expires.
+- Every rekey grant and every started move is an OPAQUE state like the others, deleted by `purge` when it expires.
 - A password change of a record under the previous setup proves it with that setup and stores the new record under the current one, which moves it too.
 
 ## Alternatives Considered

@@ -67,9 +67,10 @@ impl fmt::Debug for NewRecord {
 }
 
 /// What a protocol run started for: a sign-in, a new account, a password change, the first
-/// password of an account an administrator invited or reset (an enrollment), or the move of a
-/// record to the current server setup after a sign-in under the previous one (a rekey,
-/// ADR-017).
+/// password of an account an administrator invited or reset (an enrollment), the grant a
+/// sign-in under the previous server setup hands out (a rekey grant, ADR-017), or the move of
+/// the record to the current setup that such a grant starts (a rekey). The grant and the move
+/// are separate purposes, so neither token is taken for the other.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum OpaquePurpose {
@@ -77,6 +78,7 @@ pub enum OpaquePurpose {
     Register,
     Change,
     Enroll,
+    RekeyGrant,
     Rekey,
 }
 
@@ -87,6 +89,7 @@ impl OpaquePurpose {
             Self::Register => "register",
             Self::Change => "change",
             Self::Enroll => "enroll",
+            Self::RekeyGrant => "rekey-grant",
             Self::Rekey => "rekey",
         }
     }
@@ -107,6 +110,7 @@ impl FromStr for OpaquePurpose {
             "register" => Ok(Self::Register),
             "change" => Ok(Self::Change),
             "enroll" => Ok(Self::Enroll),
+            "rekey-grant" => Ok(Self::RekeyGrant),
             "rekey" => Ok(Self::Rekey),
             _ => Err(AuthError::internal(
                 "rsauth.opaque.purpose-unknown",
@@ -128,8 +132,12 @@ pub struct OpaqueState {
     /// The username a sign-in or a new account runs for.
     pub username: Option<Username>,
     /// A sign-in's: the record's credential identifier (a replaced record supersedes it). A
-    /// registration's (and a rekey's): the fresh identifier of the record to come.
+    /// registration's (and a rekey grant's or a rekey's): the fresh identifier of the record to
+    /// come.
     pub identifier: Option<Vec<u8>>,
+    /// A rekey grant's and a rekey's: the credential identifier of the record the sign-in
+    /// proved, which the move replaces only while the account still has it.
+    pub proved: Option<Vec<u8>>,
     /// The serialized server login state (`ServerLogin` in opaque-ke), for a sign-in or a
     /// password change.
     pub state: Option<Vec<u8>>,

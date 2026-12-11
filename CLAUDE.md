@@ -91,6 +91,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - Built-in SMTP mailer and password recovery by email (`AUTH_SMTP_*`, `AUTH_PASSWORD_RECOVERY_URL`, `rsauth-smtp`, `RecoveryService`): [docs/adr/013-smtp-mailer.md](./docs/adr/013-smtp-mailer.md)
 - Self-signup with administrator approval (`AUTH_REGISTRATION`, `AUTH_SIGNUP_*`, `SignupService`): [docs/adr/014-self-signup.md](./docs/adr/014-self-signup.md)
 - Passkey sign-in and the administrator reset of second factors (`passkey` in `AUTH_METHODS`, `AUTH_MFA_ADMIN_RESET`, `PasskeyService`): [docs/adr/015-passkey-sign-in.md](./docs/adr/015-passkey-sign-in.md)
+- Rotation of the OPAQUE server setup (`AUTH_OPAQUE_SETUP_PREVIOUS`, rekey grants, `rekey_start` and `rekey_finish`): [docs/adr/017-opaque-setup-rotation.md](./docs/adr/017-opaque-setup-rotation.md)
 - Release contents and upgrade notes: [CHANGELOG.md](./CHANGELOG.md)
 - Dependency boundaries: [boundaries.config.mjs](./boundaries.config.mjs)
 

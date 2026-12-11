@@ -2,22 +2,27 @@
 //! under the previous setup signs in with that setup and gets a rekey token, the rekey moves it
 //! to the current setup and keeps the sessions, the token belongs to its sign-in, records under
 //! either setup and unknown usernames get answers of the same shape, a removed previous setup
-//! leaves its records with the answer of a missing one, a second step keeps the token, and the
-//! administrators count the records per setup.
+//! leaves its records with the answer of a missing one, a second step keeps the token, the
+//! administrators count the records per setup, the rekey token and the token of the move's
+//! start each work only for their own step, and a grant that cannot be stored leaves no session.
 
 use std::sync::Arc;
 
-use chrono::TimeDelta;
+use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::{AuthConfig, AuthConfigBuilder, MfaConfig, Signups};
-use crate::entities::{OpaqueRecord, Principal};
+use crate::entities::{
+    NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord, OpaqueState, Principal,
+    RegisterPolicy, User,
+};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, OpaqueRepository};
 use crate::services::fixture::{Harness, PASSWORD, SETUP, WRONG, client, register};
 use crate::services::{AuthService, OpaqueService, OpaqueSignIn, RecordCounts, SignIn};
-use crate::testing::{FakeOpaque, Fakes};
+use crate::testing::{FakeOpaque, Fakes, MemoryStore};
 use crate::totp;
-use crate::values::{AuthMethod, Username, base64};
+use crate::values::{AuthMethod, TokenHash, UserId, Username, base64};
 
 const MFA_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
@@ -427,6 +432,200 @@ async fn a_second_step_keeps_the_rekey_token() {
         record(&harness, "root").await.server_key,
         harness.opaque.server_key()
     );
+}
+
+#[tokio::test]
+async fn a_rekey_token_cannot_finish_a_move() {
+    let harness = rotated(AuthConfig::builder()).await;
+    let opaque = &harness.opaque;
+    let before = record(&harness, "root").await;
+    let proven = sign_in(opaque, "root", PASSWORD).await.expect("signs in");
+    let token = proven.rekey.clone().expect("a rekey");
+    let signed = proven.session().expect("a session");
+    let principal = harness.principal(&signed).await;
+
+    // The grant sent straight to the finish, with a record the caller made up, from the
+    // sign-in's own session and from a session of another method: refused, nothing stored.
+    for caller in [
+        principal.clone(),
+        principal.clone().method(AuthMethod::Email),
+    ] {
+        let error = opaque
+            .rekey_finish(&caller, token.expose(), &FakeOpaque::upload("chosen"))
+            .await
+            .expect_err("a grant is no rekey state");
+        assert!(rekey_error(&error), "{error:?}");
+        assert_eq!(record(&harness, "root").await, before, "nothing moved");
+    }
+
+    // The grant still starts the move, whose own token finishes it.
+    rekey(opaque, &principal, token.expose(), PASSWORD)
+        .await
+        .expect("moves");
+    assert_eq!(
+        record(&harness, "root").await.server_key,
+        opaque.server_key()
+    );
+}
+
+#[tokio::test]
+async fn the_token_of_a_rekey_start_is_no_grant() {
+    let harness = rotated(AuthConfig::builder()).await;
+    let opaque = &harness.opaque;
+    let proven = sign_in(opaque, "root", PASSWORD).await.expect("signs in");
+    let token = proven.rekey.clone().expect("a rekey");
+    let signed = proven.session().expect("a session");
+    let principal = harness.principal(&signed).await;
+    let step = opaque
+        .rekey_start(&principal, token.expose(), &FakeOpaque::request())
+        .await
+        .expect("starts");
+    let error = opaque
+        .rekey_start(&principal, step.token.expose(), &FakeOpaque::request())
+        .await
+        .expect_err("not a grant");
+    assert!(rekey_error(&error), "{error:?}");
+    opaque
+        .rekey_finish(
+            &principal,
+            step.token.expose(),
+            &FakeOpaque::upload(PASSWORD),
+        )
+        .await
+        .expect("the start's token finishes the move");
+    assert_eq!(
+        record(&harness, "root").await.server_key,
+        opaque.server_key()
+    );
+}
+
+#[tokio::test]
+async fn the_finish_of_a_move_checks_the_session_again() {
+    let harness = rotated(AuthConfig::builder()).await;
+    let opaque = &harness.opaque;
+    let proven = sign_in(opaque, "root", PASSWORD).await.expect("signs in");
+    let token = proven.rekey.clone().expect("a rekey");
+    let signed = proven.session().expect("a session");
+    let principal = harness.principal(&signed).await;
+    let step = opaque
+        .rekey_start(&principal, token.expose(), &FakeOpaque::request())
+        .await
+        .expect("starts");
+    let other = principal.method(AuthMethod::Email);
+    let error = opaque
+        .rekey_finish(&other, step.token.expose(), &FakeOpaque::upload(PASSWORD))
+        .await
+        .expect_err("another method");
+    assert!(rekey_error(&error), "{error:?}");
+    assert_eq!(
+        record(&harness, "root").await.server_key,
+        opaque.previous_key().expect("previous"),
+        "nothing moved"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_that_cannot_be_stored_leaves_no_session() {
+    let config = AuthConfig::builder();
+    let fakes = Fakes::new();
+    let opaque = before(&fakes, config.clone()).await;
+    register(&opaque, "root", PASSWORD)
+        .await
+        .expect("registers");
+    let config = config
+        .setup_token(SETUP)
+        .opaque_setup(Fakes::SETUP)
+        .opaque_previous(old())
+        .build()
+        .expect("valid config");
+    let ports = fakes
+        .ports()
+        .opaque_records(Arc::new(NoGrants(fakes.store.clone())));
+    let auth = AuthService::new(ports, config).await.expect("starts");
+    let opaque = auth.opaque().expect("password sign-in");
+    let sessions = fakes.store.all_sessions().len();
+    let error = sign_in(opaque, "root", PASSWORD)
+        .await
+        .expect_err("no grant");
+    assert!(matches!(error, AuthError::Internal { .. }), "{error:?}");
+    assert_eq!(fakes.store.all_sessions().len(), sessions, "no new session");
+}
+
+/// The fakes' OPAQUE storage, but a rekey grant cannot be stored.
+struct NoGrants(Arc<MemoryStore>);
+
+#[async_trait]
+impl OpaqueRepository for NoGrants {
+    async fn find(&self, username: &Username) -> AuthResult<Option<(User, Option<OpaqueRecord>)>> {
+        self.0.find(username).await
+    }
+    async fn identifier(
+        &self,
+        user: UserId,
+        suite: &str,
+        keys: &[String],
+    ) -> AuthResult<Option<Vec<u8>>> {
+        self.0.identifier(user, suite, keys).await
+    }
+    async fn count(&self, suite: &str, server_key: &str) -> AuthResult<u64> {
+        self.0.count(suite, server_key).await
+    }
+    async fn sign_up(
+        &self,
+        user: NewUser,
+        record: NewRecord,
+        policy: RegisterPolicy,
+    ) -> AuthResult<User> {
+        self.0.sign_up(user, record, policy).await
+    }
+    async fn save(&self, user: UserId, record: NewRecord) -> AuthResult<()> {
+        self.0.save(user, record).await
+    }
+    async fn rekey(
+        &self,
+        user: UserId,
+        from: &str,
+        proved: &[u8],
+        record: NewRecord,
+    ) -> AuthResult<bool> {
+        self.0.rekey(user, from, proved, record).await
+    }
+    async fn invite(&self, user: NewUser, enrollment: &OpaqueEnrollment) -> AuthResult<User> {
+        self.0.invite(user, enrollment).await
+    }
+    async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        self.0.reset(enrollment).await
+    }
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        OpaqueRepository::offer(self.0.as_ref(), enrollment).await
+    }
+    async fn enrollment(
+        &self,
+        hash: &TokenHash,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<(User, OpaqueEnrollment)>> {
+        self.0.enrollment(hash, at).await
+    }
+    async fn enroll(&self, user: UserId, hash: &TokenHash, record: NewRecord) -> AuthResult<bool> {
+        self.0.enroll(user, hash, record).await
+    }
+    async fn start(&self, state: &OpaqueState) -> AuthResult<()> {
+        if state.purpose == OpaquePurpose::RekeyGrant {
+            return Err(AuthError::internal("rsauth.test.grant", "no grants"));
+        }
+        OpaqueRepository::start(self.0.as_ref(), state).await
+    }
+    async fn take(
+        &self,
+        hash: &TokenHash,
+        purpose: OpaquePurpose,
+        at: DateTime<Utc>,
+    ) -> AuthResult<Option<OpaqueState>> {
+        self.0.take(hash, purpose, at).await
+    }
+    async fn purge(&self, before: DateTime<Utc>) -> AuthResult<u64> {
+        OpaqueRepository::purge(self.0.as_ref(), before).await
+    }
 }
 
 #[tokio::test]
