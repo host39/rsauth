@@ -978,6 +978,8 @@ Optional second factor for password and email sign-in ([ADR-008](../adr/008-two-
 
 ## Security Notes
 
+The cryptography baseline ([ADR-018](../adr/018-crypto-baseline.md)) lists every primitive, its key size, and its quantum exposure, and sets the rules new code follows: every stored format carries a scheme or algorithm id, symmetric first (256-bit keys, XChaCha20-Poly1305, HKDF-SHA256, Argon2id, HMAC-SHA256), public-key cryptography only where unavoidable, hybrid post-quantum during the transition, audited libraries only, and a hybrid option for everything quantum-vulnerable the library controls before 2030 (NIST IR 8547).
+
 - No password reaches the server and no password hash is stored: password sign-in is OPAQUE only, with Argon2id key stretching on the client (see [OPAQUE Password Authentication](#opaque-password-authentication)).
 - Tokens: 256 bits from the OS RNG; only the SHA-256 is stored; lookups are by hash.
 - Every admin change to a user and every password change revokes that user's sessions (password change keeps the current session). A sign-in that verified a password which was changed or reset while it ran re-reads the credential after storing its session and withdraws it (`rsauth.login.superseded`, answered `INVALID_CREDENTIALS`), so no session made with a replaced password survives the revocation.

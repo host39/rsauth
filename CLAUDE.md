@@ -88,6 +88,7 @@ Run `make check` before considering work done. If a check needs infrastructure t
 - OPAQUE password authentication, the only password protocol (`AUTH_OPAQUE_SETUP`, `rsauth-opaque`): [docs/adr/011-opaque-password-authentication.md](./docs/adr/011-opaque-password-authentication.md)
 - The OPAQUE password as a vault slot (export key, stale password slots, `rsauth_vault::password`): [docs/adr/016-vault-password-slots.md](./docs/adr/016-vault-password-slots.md)
 - Hybrid post-quantum TLS of the outbound fetches (aws-lc-rs, `X25519MLKEM768`): [docs/adr/010-post-quantum-tls.md](./docs/adr/010-post-quantum-tls.md)
+- Cryptography baseline (every primitive, its size and quantum exposure; rules for algorithm agility, symmetric first, hybrid post-quantum, audited libraries, timing; follow-ups): [docs/adr/018-crypto-baseline.md](./docs/adr/018-crypto-baseline.md)
 - Built-in SMTP mailer and password recovery by email (`AUTH_SMTP_*`, `AUTH_PASSWORD_RECOVERY_URL`, `rsauth-smtp`, `RecoveryService`): [docs/adr/013-smtp-mailer.md](./docs/adr/013-smtp-mailer.md)
 - Self-signup with administrator approval (`AUTH_REGISTRATION`, `AUTH_SIGNUP_*`, `SignupService`): [docs/adr/014-self-signup.md](./docs/adr/014-self-signup.md)
 - Passkey sign-in and the administrator reset of second factors (`passkey` in `AUTH_METHODS`, `AUTH_MFA_ADMIN_RESET`, `PasskeyService`): [docs/adr/015-passkey-sign-in.md](./docs/adr/015-passkey-sign-in.md)

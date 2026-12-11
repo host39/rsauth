@@ -27,3 +27,4 @@ To add a new ADR:
 - [015 - Passkey Sign-In and Administrator Reset of Second Factors](./015-passkey-sign-in.md)
 - [016 - The OPAQUE Password as a Vault Slot](./016-vault-password-slots.md)
 - [017 - Rotating the OPAQUE Server Setup](./017-opaque-setup-rotation.md)
+- [018 - Cryptography Baseline and Post-Quantum Readiness](./018-crypto-baseline.md)
