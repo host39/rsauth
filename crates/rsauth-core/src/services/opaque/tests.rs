@@ -4,6 +4,7 @@
 //! factor after a proven password, registration, password changes, enrollments, and the sealed
 //! ports while password sign-in is off.
 
+use crate::config::Signups;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -167,8 +168,24 @@ async fn registration_follows_the_setup_rules() {
 }
 
 #[tokio::test]
+async fn pending_registration_creates_accounts_that_wait_for_approval() {
+    let (harness, opaque) = with(config().registration(Signups::Pending)).await;
+    let root = register(&opaque, "root", PASSWORD).await;
+    assert!(!root.user.is_pending());
+    let signed = register(&opaque, "alice", PASSWORD).await;
+    assert_eq!(signed.user.role, Role::User);
+    assert!(signed.user.is_pending());
+    let error = harness
+        .auth
+        .verify(signed.token.expose())
+        .await
+        .expect_err("pending");
+    assert!(matches!(error, AuthError::AccountPending), "{error:?}");
+}
+
+#[tokio::test]
 async fn a_taken_username_shows_at_the_finish() {
-    let (_, opaque) = with(config().registration_open(true)).await;
+    let (_, opaque) = with(config().registration(Signups::Open)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .register_start("ROOT", &FakeOpaque::request())
@@ -414,7 +431,7 @@ async fn starts_count_against_the_client_ip() {
 
 #[tokio::test]
 async fn states_work_once_and_expire() {
-    let (harness, opaque) = with(config().registration_open(true)).await;
+    let (harness, opaque) = with(config().registration(Signups::Open)).await;
     register(&opaque, "root", PASSWORD).await;
     let step = opaque
         .login_start("root", &FakeOpaque::request(), &client())
@@ -484,7 +501,7 @@ async fn a_record_replaced_during_the_sign_in_withdraws_its_session() {
 
 #[tokio::test]
 async fn disabled_accounts_fail_only_after_the_password() {
-    let (harness, opaque) = with(config().registration_open(true)).await;
+    let (harness, opaque) = with(config().registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -614,7 +631,7 @@ async fn changes_the_password_after_proving_the_current_one() {
 
 #[tokio::test]
 async fn a_change_state_belongs_to_its_caller() {
-    let (harness, opaque) = with(config().registration_open(true)).await;
+    let (harness, opaque) = with(config().registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let root = harness.principal(&root).await;
@@ -818,7 +835,7 @@ async fn an_invited_account_enrolls_and_then_signs_in() {
 
 #[tokio::test]
 async fn a_reset_to_an_enrollment_replaces_every_credential() {
-    let (harness, opaque) = with(config().registration_open(true)).await;
+    let (harness, opaque) = with(config().registration(Signups::Open)).await;
     let root = register(&opaque, "root", PASSWORD).await;
     let user = register(&opaque, "user", PASSWORD).await;
     let actor = harness.principal(&root).await;
@@ -1040,6 +1057,9 @@ impl OpaqueRepository for Sealed {
     async fn reset(&self, _: &OpaqueEnrollment) -> AuthResult<()> {
         panic!("OPAQUE storage was called while password sign-in is off")
     }
+    async fn offer(&self, _: &OpaqueEnrollment) -> AuthResult<()> {
+        panic!("OPAQUE storage was called while password sign-in is off")
+    }
     async fn enrollment(
         &self,
         _: &TokenHash,
@@ -1121,5 +1141,5 @@ async fn disabled_password_sign_in_seals_the_opaque_ports() {
     );
     auth.purge().await.expect("purges");
     let status = auth.setup_status().await.expect("status");
-    assert!(!status.registration_open);
+    assert_eq!(status.registration, Signups::Off);
 }

@@ -370,14 +370,14 @@ mod tests {
 
     #[tokio::test]
     async fn email_sign_in_redeems_the_mailed_code() {
-        use rsauth::{EmailAccounts, EmailConfig};
+        use rsauth::{EmailConfig, Signups};
 
         let fakes = Fakes::new();
         let config = AuthConfig::builder()
             .methods(vec![AuthMethod::Email])
             .email(
                 EmailConfig::builder("http://localhost:4000/auth/email", TEST_SECRET)
-                    .new_accounts(EmailAccounts::Open)
+                    .new_accounts(Signups::Open)
                     .build()
                     .expect("valid"),
             )

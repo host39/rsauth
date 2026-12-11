@@ -1,5 +1,6 @@
-//! The text of the mails email sign-in sends: generic, naming the product only when one is
-//! configured, with every inserted value escaped in the HTML body.
+//! The text of the mails email sign-in and password recovery send: generic, naming the product
+//! only when one is configured, with every inserted value escaped in the HTML body. Applications
+//! that want their own wording render it from the raw parts of [`Mail`] (code, link, purpose).
 
 use chrono::TimeDelta;
 
@@ -8,7 +9,7 @@ use crate::entities::{Purpose, display_code};
 use crate::ports::Mail;
 use crate::values::Email;
 
-/// The mail for a challenge with `code` (and `link`, for sign-in) to `to`.
+/// The mail for a challenge with `code` (and `link`, for sign-in and recovery) to `to`.
 pub(crate) fn compose(
     config: &EmailConfig,
     to: Email,
@@ -36,7 +37,24 @@ pub(crate) fn compose(
                  can ignore this email."
             ),
         ),
-        Purpose::SignIn | Purpose::Changed => (
+        Purpose::Recover => (
+            match product {
+                Some(product) => format!("Reset your password for {product}"),
+                None => "Reset your password".to_owned(),
+            },
+            match product {
+                Some(product) => {
+                    format!("Use this code to set a new password for {product}:")
+                }
+                None => "Use this code to set a new password:".to_owned(),
+            },
+            format!(
+                "The code and the link work once and expire in {lifetime}. If you did not ask \
+                 to reset your password, you can ignore this email: your password stays as it \
+                 is."
+            ),
+        ),
+        _ => (
             match product {
                 Some(product) => format!("Your sign-in code for {product}"),
                 None => "Your sign-in code".to_owned(),
@@ -59,9 +77,13 @@ pub(crate) fn compose(
         escape(&code)
     );
     if let Some(link) = &link {
-        text.push_str(&format!("Or open this link to sign in:\n{link}\n\n"));
+        let (action, anchor) = match purpose {
+            Purpose::Recover => ("set a new password", "set a new password with this link"),
+            _ => ("sign in", "sign in with this link"),
+        };
+        text.push_str(&format!("Or open this link to {action}:\n{link}\n\n"));
         html.push_str(&format!(
-            "<p>Or <a href=\"{}\">sign in with this link</a>.</p>\n",
+            "<p>Or <a href=\"{}\">{anchor}</a>.</p>\n",
             escape(link)
         ));
     }
@@ -76,6 +98,7 @@ pub(crate) fn compose(
         code,
         link,
         purpose,
+        reject: None,
     }
 }
 
@@ -118,11 +141,12 @@ pub(crate) fn notice(config: &EmailConfig, to: Email, new: &Email) -> Mail {
         code: String::new(),
         link: None,
         purpose: Purpose::Changed,
+        reject: None,
     }
 }
 
 /// `value` with the characters HTML gives meaning to replaced by entities.
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for char in value.chars() {
         match char {
@@ -187,6 +211,28 @@ mod tests {
         assert!(mail.html().contains("A &lt;b&gt; &amp; &quot;c&quot;"));
         assert!(mail.html().contains("?a=1#token=tok"));
         assert!(!mail.html().contains("<b>"));
+    }
+
+    #[test]
+    fn recovery_mail_has_the_code_and_the_recovery_link() {
+        let config = EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
+            .product("Example")
+            .recovery("https://app.example/auth/reset")
+            .build()
+            .expect("valid");
+        let link = config.recovery_link("tok");
+        let mail = compose(&config, email(), Purpose::Recover, "ABCDEFGH", link);
+        assert_eq!(mail.purpose(), Purpose::Recover);
+        assert_eq!(mail.subject(), "Reset your password for Example");
+        assert_eq!(mail.code(), "ABCD-EFGH");
+        assert_eq!(
+            mail.link(),
+            Some("https://app.example/auth/reset#token=tok")
+        );
+        assert!(mail.text().contains("set a new password"));
+        assert!(!mail.text().contains("sign in"));
+        assert!(mail.html().contains("set a new password with this link"));
+        assert!(mail.text().contains("15 minutes"));
     }
 
     #[test]

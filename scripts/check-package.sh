@@ -64,8 +64,11 @@ import {
   authRoutes,
   type ErrorResponse,
   errorResponseSchema,
+  type OpaqueLoginStartRequest,
+  opaqueLoginFinishRequestSchema,
+  opaqueLoginStartBodySchema,
+  opaqueRegisterStartRequestSchema,
   REQUEST_ID_HEADER,
-  registerRequestSchema,
   retryAfterSecs,
   type SignInResponse,
   signInBodySchema,
@@ -74,24 +77,46 @@ import {
   userListBodySchema,
 } from "@rsauth/contracts";
 
-export async function signIn(base: string, username: string, password: string) {
-  const response = await fetch(`${base}${authRoutes.login}`, {
+async function post(base: string, route: string, payload: unknown): Promise<[boolean, unknown]> {
+  const response = await fetch(`${base}${route}`, {
     method: "POST",
     headers: { "content-type": "application/json", [REQUEST_ID_HEADER]: "consumer-1" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify(payload),
   });
-  const body: unknown = await response.json();
-  if (!response.ok) {
-    const error: ErrorResponse = errorResponseSchema.parse(body);
-    const code = AUTH_ERROR_CODES.find((known): known is AuthErrorCode => known === error.code);
-    return { code, wait: retryAfterSecs(error) };
+  return [response.ok, await response.json()];
+}
+
+function failure(body: unknown) {
+  const error: ErrorResponse = errorResponseSchema.parse(body);
+  const code = AUTH_ERROR_CODES.find((known): known is AuthErrorCode => known === error.code);
+  return { code, wait: retryAfterSecs(error) };
+}
+
+/** Both round trips of an OPAQUE sign-in; `finish` stands in for the OPAQUE client library. */
+export async function signIn(
+  base: string,
+  start: OpaqueLoginStartRequest,
+  finish: (credentialResponse: string) => string
+) {
+  const [started, first] = await post(base, authRoutes.opaqueLoginStart, start);
+  if (!started) {
+    return failure(first);
+  }
+  const step = opaqueLoginStartBodySchema.parse(first).data;
+  const request = opaqueLoginFinishRequestSchema.parse({
+    login: step.login,
+    credentialFinalization: finish(step.credentialResponse),
+  });
+  const [ok, body] = await post(base, authRoutes.opaqueLoginFinish, request);
+  if (!ok) {
+    return failure(body);
   }
   const session: SignInResponse = signInBodySchema.parse(body).data;
   const role: UserRole = session.user.role;
   return { token: session.token, admin: role === USER_ROLES[0] };
 }
 
-export const form = registerRequestSchema.safeParse({});
+export const form = opaqueRegisterStartRequestSchema.safeParse({});
 export const users = userListBodySchema.parse({ items: [], total: 0 }).items;
 EOF
 

@@ -97,6 +97,8 @@
 //! - `oidc` (opt-in): OpenID Connect sign-in's ID token verifier (`oidc`), with the HTTPS client
 //!   for the provider's discovery document and signing keys. Whether it runs is decided at
 //!   startup (`AUTH_METHODS`).
+//! - `smtp` (opt-in): the built-in SMTP mailer (`smtp`, ADR-013) on lettre, configured by the
+//!   `AUTH_SMTP_*` variables.
 //! - `crypto`: random tokens, the keyed hasher, the digest, and the two-factor cipher in `ports`,
 //!   for custom storage.
 //! - `testing`: in-memory fakes of every port (`testing`), for application tests.
@@ -109,8 +111,9 @@
 //!   (`default-features = false, features = ["vault"]` builds for `wasm32-unknown-unknown`).
 //!
 //! Sign-in methods are chosen at startup with `AUTH_METHODS` (any of `password`, `microsoft`,
-//! `oidc`, and `email`). Email sign-in mails through the application's [`Mailer`]
-//! ([`RsAuthBuilder::mailer`]); RsAuth sends no mail itself.
+//! `oidc`, and `email`). Email sign-in and password recovery mail through a [`Mailer`]
+//! ([`RsAuthBuilder::mailer`]): the application's own, or the built-in SMTP mailer of the `smtp`
+//! feature (`smtp::SmtpMailer`).
 //! A method that is not enabled gets no service, no routes, and no token checks: its code never
 //! runs.
 //!
@@ -121,12 +124,12 @@ mod builder;
 pub use crate::builder::{BuildError, RsAuth, RsAuthBuilder};
 pub use rsauth_core::{
     AdminService, Assurance, AuthConfig, AuthConfigBuilder, AuthError, AuthMethod, AuthResult,
-    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailAccounts,
-    EmailBuilder, EmailConfig, EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder,
-    MicrosoftCloud, MicrosoftConfig, MicrosoftService, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
-    OidcConfig, OidcProvider, OidcService, Page, Password, Principal, Purpose, RateLimiter, Role,
-    Session, SessionId, SessionService, SessionToken, SetupStatus, SignedIn, User, UserChanges,
-    UserId, Username, bearer, client_ip,
+    AuthService, ClientInfo, ConfigError, Delivery, DisplayName, Email, EmailBuilder, EmailConfig,
+    EmailService, IpRange, Lockout, Mail, Mailer, MicrosoftBuilder, MicrosoftCloud,
+    MicrosoftConfig, MicrosoftService, NewAccounts, OIDC_ALGORITHMS, OidcBuilder, OidcConfig,
+    OidcProvider, OidcService, Page, Password, Principal, Purpose, RateLimiter, RecoveryService,
+    Role, Session, SessionId, SessionService, SessionToken, SetupStatus, SignedIn, Signups, User,
+    UserChanges, UserId, Username, bearer, client_ip,
 };
 /// Security keys and passkeys as a second factor (ADR-009), while `AUTH_MFA_WEBAUTHN` is on:
 /// the relying party, the options for the browser, the browser's responses
@@ -136,6 +139,11 @@ pub use rsauth_core::{
 pub use rsauth_core::{
     Assertion, Attestation, CreationOptions, KeyDescriptor, MAX_PASSKEYS, Passkey, PasskeyId,
     RequestOptions, WebAuthnBuilder, WebAuthnConfig, check_credential, check_prf,
+};
+/// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set.
+pub use rsauth_core::{
+    Decided, MAX_NOTE_CHARS, Notice, Review, SignupBuilder, SignupConfig, SignupInput,
+    SignupRequest, SignupService, Verdict,
 };
 
 /// base64url without padding (RFC 4648, section 5), the text form of every binary WebAuthn and
@@ -222,10 +230,10 @@ pub mod ports {
         PasskeyRepository, PasskeyVerifier, RS256, Rejection, Removal, Verified,
     };
     pub use rsauth_core::{
-        Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
+        Admission, Attempt, Challenge, ChallengeId, ChallengeKey, Clock, EmailRepository, Identity,
         IdentityKey, IdentityRepository, IdentityVerifier, KeyedHasher, NewUser, Ports, Provider,
-        RegisterPolicy, ReplayRepository, Reservation, SessionRepository, Subject, SystemClock,
-        TokenHash, TokenIssuer, UserPatch, UserRepository,
+        RegisterPolicy, ReplayRepository, Reservation, SessionRepository, SignupRepository,
+        Subject, SystemClock, TokenHash, TokenIssuer, UserPatch, UserRepository,
     };
     pub use rsauth_core::{
         CredentialId, Digest, KdfParams, Kid, Label, PrfSalt, Proof, RpId, Salt, Scheme, Seal,
@@ -267,6 +275,13 @@ pub mod microsoft {
 #[cfg(feature = "oidc")]
 pub mod oidc {
     pub use rsauth_oidc::{DocumentSource, HttpsDocuments, OidcVerifier};
+}
+
+/// The built-in SMTP mailer (ADR-013): [`smtp::SmtpConfig`] reads the `AUTH_SMTP_*` variables,
+/// and [`smtp::SmtpMailer`] implements [`Mailer`] for [`RsAuthBuilder::mailer`].
+#[cfg(feature = "smtp")]
+pub mod smtp {
+    pub use rsauth_smtp::{SmtpBuilder, SmtpConfig, SmtpMailer};
 }
 
 /// The WebAuthn verifier of security keys and passkeys (ADR-009), for custom ports. The builder

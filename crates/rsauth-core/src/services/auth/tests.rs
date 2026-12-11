@@ -7,10 +7,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::{AuthConfig, EmailAccounts, EmailConfig, MicrosoftConfig, OidcConfig};
+use crate::config::{AuthConfig, EmailConfig, MicrosoftConfig, OidcConfig, Signups};
 use crate::entities::{
     Challenge, ChallengeKey, Identity, IdentityKey, NewRecord, NewUser, OpaqueEnrollment,
-    OpaquePurpose, OpaqueRecord, OpaqueState, Principal, RegisterPolicy, Session, User,
+    OpaquePurpose, OpaqueRecord, OpaqueState, Principal, Purpose, RegisterPolicy, Session, User,
 };
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{
@@ -98,6 +98,10 @@ impl OpaqueRepository for Sealed {
     }
 
     async fn reset(&self, _enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        self.touched()
+    }
+
+    async fn offer(&self, _enrollment: &OpaqueEnrollment) -> AuthResult<()> {
         self.touched()
     }
 
@@ -224,11 +228,11 @@ impl EmailRepository for Sealed {
         self.touched()
     }
 
-    async fn redeem_token(
+    async fn redeem_link(
         &self,
+        _purpose: Purpose,
         _token_hashes: &[TokenHash],
         _at: DateTime<Utc>,
-        _max_attempts: u32,
     ) -> AuthResult<Option<Challenge>> {
         self.touched()
     }
@@ -304,7 +308,7 @@ const NONCE: &str = "nonce-for-tests";
 
 fn email() -> EmailConfig {
     EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-        .new_accounts(EmailAccounts::Open)
+        .new_accounts(Signups::Open)
         .build()
         .expect("valid")
 }
@@ -761,7 +765,7 @@ async fn setup_status_reports_the_methods_and_active_administrators() {
         AuthConfig::builder()
             .methods(vec![AuthMethod::Microsoft])
             .microsoft(microsoft())
-            .registration_open(true)
+            .registration(Signups::Open)
             .setup_token(SETUP)
             .build()
             .expect("valid"),
@@ -770,8 +774,9 @@ async fn setup_status_reports_the_methods_and_active_administrators() {
     .expect("starts");
     let status = auth.setup_status().await.expect("status");
     assert!(status.needs_setup);
-    assert!(
-        !status.registration_open,
+    assert_eq!(
+        status.registration,
+        Signups::Off,
         "password sign-ups need password sign-in"
     );
     assert_eq!(status.methods, [AuthMethod::Microsoft]);

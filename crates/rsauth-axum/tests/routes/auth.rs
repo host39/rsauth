@@ -1,7 +1,7 @@
 //! `/auth/*`: setup, registration and sign-in over OPAQUE, profile, password, and sessions.
 
 use axum::http::StatusCode;
-use rsauth_core::AuthConfig;
+use rsauth_core::{AuthConfig, Signups};
 use serde_json::json;
 
 use crate::support::{App, PASSWORD, SETUP, WRONG, delete, get, patch, post};
@@ -15,8 +15,9 @@ async fn setup_status_reports_the_first_run() {
         reply.body,
         json!({ "data": {
             "needsSetup": true,
-            "registrationOpen": false,
+            "registration": "off",
             "methods": ["password"],
+            "passwordRecovery": false,
         } })
     );
     app.root().await;
@@ -48,19 +49,28 @@ async fn the_first_registration_needs_the_setup_token_and_becomes_administrator(
 }
 
 #[tokio::test]
-async fn later_registrations_follow_registration_open() {
+async fn later_registrations_follow_the_registration_setting() {
     let closed = App::start().await;
     closed.root().await;
     let reply = closed.register("alice", None).await;
     reply.assert_error(StatusCode::FORBIDDEN, "REGISTRATION_CLOSED");
 
-    let open = App::with(AuthConfig::builder().registration_open(true)).await;
+    let open = App::with(AuthConfig::builder().registration(Signups::Open)).await;
     open.root().await;
     let reply = open.register("alice", None).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     assert_eq!(reply.body["data"]["user"]["role"], "user");
     let taken = open.register("ALICE", None).await;
     taken.assert_error(StatusCode::CONFLICT, "USERNAME_TAKEN");
+
+    let pending = App::with(AuthConfig::builder().registration(Signups::Pending)).await;
+    pending.root().await;
+    let reply = pending.register("alice", None).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.body["data"]["user"]["role"], "user");
+    assert_eq!(reply.body["data"]["user"]["pending"], true);
+    let setup = pending.send(get("/auth/setup")).await;
+    assert_eq!(setup.body["data"]["registration"], "pending");
 }
 
 #[tokio::test]

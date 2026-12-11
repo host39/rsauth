@@ -19,7 +19,9 @@ mod mfa;
 mod microsoft;
 mod oidc;
 mod opaque;
+mod recovery;
 mod sessions;
+mod signup;
 mod vault;
 mod webauthn;
 
@@ -50,7 +52,7 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Every method, public and rate limited per client IP: `GET /auth/setup`.
 /// - Every method, signed-in users: `PATCH /auth/me`; pending accounts too: `GET /auth/me`.
 /// - Every method, administrators: `GET /admin/users`, `GET`, `PATCH`, and `DELETE
-///   /admin/users/{id}`, `POST /admin/users/{id}/approve`.
+///   /admin/users/{id}`, `POST /admin/users/{id}/approve`, `POST /admin/users/{id}/reject`.
 /// - Password sign-in, always over OPAQUE: `POST /auth/opaque/login/start`,
 ///   `POST /auth/opaque/login/finish`, `POST /auth/opaque/register/start`,
 ///   `POST /auth/opaque/register/finish`, `POST /auth/opaque/enroll/start`, and
@@ -68,6 +70,13 @@ pub const SECURITY_SCHEME: &str = "bearerAuth";
 /// - Email sign-in: `POST /auth/email/start` and `POST /auth/email/verify` (public, rate
 ///   limited), `POST /auth/email/change` and `POST /auth/email/confirm` (signed in), and
 ///   `POST /auth/email/setup` (signed in, pending accounts too, rate limited).
+/// - Password recovery, while `password` and `email` are enabled and
+///   `AUTH_PASSWORD_RECOVERY_URL` is set: `POST /auth/password/forgot` and
+///   `POST /auth/password/reset` (public, rate limited).
+/// - Self-signup, while `AUTH_SIGNUP_LINK_URL` is set: `POST /auth/signup` (signed in, pending
+///   accounts too), and `POST /auth/signup/review` and `POST /auth/signup/decide` (public with an
+///   approval link's token, rate limited; a signed-in administrator too unless
+///   `AUTH_SIGNUP_TOKEN_ONLY` is set).
 /// - The vault, while `AUTH_VAULT` is on (signed in): `GET`, `POST`, and `PATCH /auth/vault`,
 ///   `POST /auth/vault/rotate`, `POST /auth/vault/disable`, and
 ///   `POST /auth/vault/slots/{id}/used`.
@@ -97,7 +106,8 @@ where
     let mut admin = OpenApiRouter::default()
         .routes(routes!(admin::list))
         .routes(routes!(admin::get, admin::update, admin::delete))
-        .routes(routes!(admin::approve));
+        .routes(routes!(admin::approve))
+        .routes(routes!(admin::reject));
     let router = setups(&state);
     if password {
         let (opaque_public, opaque_signed_in) = opaque_routes();
@@ -115,10 +125,12 @@ where
             .routes(routes!(sessions::revoke))
             .routes(routes!(sessions::revoke_others));
     }
+    let (signup_pending, decisions) = signup_routes(&state);
+    pending = pending.merge(signup_pending);
     let (extra_public, extra_signed_in, enrollment) = optional_routes(&state);
     public = public.merge(extra_public);
     signed_in = signed_in.merge(extra_signed_in);
-    let router = router.merge(enrollment);
+    let router = router.merge(enrollment).merge(decisions);
     let mut router = router
         .merge(public.route_layer(limited()))
         .merge(pending.route_layer(state.guard().admit_pending()))
@@ -129,8 +141,23 @@ where
     router.with_state(state)
 }
 
-/// The routes of OpenID Connect sign-in, the vault, email sign-in, and two-factor
-/// authentication, each only while it is on: the public ones (rate limited by the caller), the
+/// The routes of self-signup while it is on: the request (pending accounts too) and the decision
+/// page's (public with a token, a signed-in caller optional, rate limited).
+fn signup_routes(state: &AuthState) -> (OpenApiRouter<AuthState>, OpenApiRouter<AuthState>) {
+    if state.auth().signup().is_none() {
+        return (OpenApiRouter::default(), OpenApiRouter::default());
+    }
+    let pending = OpenApiRouter::default().routes(routes!(signup::submit));
+    let decisions = OpenApiRouter::default()
+        .routes(routes!(signup::review))
+        .routes(routes!(signup::decide))
+        .route_layer(state.guard().optional())
+        .route_layer(middleware::from_fn_with_state(state.clone(), limit));
+    (pending, decisions)
+}
+
+/// The routes of OpenID Connect sign-in, the vault, email sign-in, password recovery, and
+/// two-factor authentication, each only while it is on: the public ones (rate limited by the caller), the
 /// signed-in ones, and the enrollment routes of two-factor authentication with their own layers
 /// (signed in or with a challenge, rate limited).
 fn optional_routes(
@@ -154,6 +181,11 @@ fn optional_routes(
         let (start, account) = email_routes();
         public = public.merge(start);
         signed_in = signed_in.merge(account);
+    }
+    if auth.recovery().is_some() {
+        public = public
+            .routes(routes!(recovery::forgot))
+            .routes(routes!(recovery::reset));
     }
     if let Some(mfa) = auth.mfa() {
         public = public.routes(routes!(mfa::verify));

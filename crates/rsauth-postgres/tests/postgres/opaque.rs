@@ -4,6 +4,7 @@
 //! ones, credential changes of one account queue on its row, purge deletes expired states and
 //! enrollments, and deleting an account takes its record, states, and enrollment.
 
+use rsauth_core::Signups;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use sqlx::{Connection, PgConnection, PgPool};
 use crate::support::{at, create, new_user, record};
 
 const FIRST: RegisterPolicy = RegisterPolicy {
-    registration_open: false,
+    registration: Signups::Off,
     setup_token_ok: true,
 };
 
@@ -101,7 +102,7 @@ async fn signs_up_under_the_registration_rules(pool: PgPool) {
             new_user("alice", Role::User),
             record(2, 0),
             RegisterPolicy {
-                registration_open: true,
+                registration: Signups::Open,
                 setup_token_ok: false,
             },
         )

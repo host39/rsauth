@@ -256,7 +256,7 @@ impl OpaqueService {
     /// checked for its form only (whether it is taken shows at the finish).
     pub async fn register_start(&self, username: &str, request: &[u8]) -> AuthResult<OpaqueStep> {
         let username = Username::new(username)?;
-        if !self.config.registration_open() && self.ports.users.administrators().await? > 0 {
+        if !self.config.registration().allowed() && self.ports.users.administrators().await? > 0 {
             return Err(AuthError::RegistrationClosed);
         }
         let identifier = self.identifier();
@@ -296,7 +296,7 @@ impl OpaqueService {
             .record(upload)
             .ok_or_else(|| malformed("registrationRecord"))?;
         let policy = RegisterPolicy {
-            registration_open: self.config.registration_open(),
+            registration: self.config.registration(),
             setup_token_ok: self.setup.accepts(setup_token),
         };
         // Fail before the state is spent; the repository checks again under its lock.

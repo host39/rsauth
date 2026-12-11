@@ -167,7 +167,7 @@ async fn signs_in_by_email_without_a_framework() {
     use std::sync::Arc;
 
     use crate::ports::Ports;
-    use crate::{AuthMethod, BuildError, EmailAccounts, EmailConfig};
+    use crate::{AuthMethod, BuildError, EmailConfig, Signups};
     use rsauth_core::testing::FakeMailer;
 
     let config = || {
@@ -175,7 +175,7 @@ async fn signs_in_by_email_without_a_framework() {
             .methods(vec![AuthMethod::Email])
             .email(
                 EmailConfig::builder("https://app.example/auth/email", TEST_SECRET)
-                    .new_accounts(EmailAccounts::Open)
+                    .new_accounts(Signups::Open)
                     .build()
                     .expect("valid"),
             )

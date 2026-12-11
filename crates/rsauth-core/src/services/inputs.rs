@@ -4,6 +4,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
+use crate::config::Signups;
 use crate::entities::{Assertion, Session, User, UserPatch};
 use crate::error::AuthResult;
 use crate::values::{AuthMethod, DisplayName, FactorKind, Role, SessionToken, Username};
@@ -44,12 +45,16 @@ pub struct SetupStatus {
     /// No active administrator exists yet: the first one needs the setup token (with password
     /// registration, or the Microsoft setup route).
     pub needs_setup: bool,
-    /// Password sign-ups are open (always `false` while password sign-in is off).
-    pub registration_open: bool,
+    /// Who may register with a password (`AUTH_REGISTRATION`; always `off` while password
+    /// sign-in is off): a `pending` registration signs in to an account that waits for approval.
+    pub registration: Signups,
     /// The enabled sign-in methods, so a client shows only those.
     pub methods: Vec<AuthMethod>,
     /// Where a client signs in with OpenID Connect, while `oidc` is enabled.
     pub oidc: Option<OidcProvider>,
+    /// Password recovery by email is on (`AUTH_PASSWORD_RECOVERY_URL`), so a sign-in screen
+    /// offers "Forgot password".
+    pub password_recovery: bool,
 }
 
 /// The OpenID Connect provider a client signs in with: what a sign-in screen shows and what the

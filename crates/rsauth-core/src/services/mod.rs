@@ -24,12 +24,13 @@ mod opaque;
 mod sessions;
 mod setup;
 mod shared;
+mod signup;
 mod stepup;
 mod vault;
 
 pub use crate::services::admin::AdminService;
 pub use crate::services::auth::AuthService;
-pub use crate::services::email::{Delivery, EmailService};
+pub use crate::services::email::{Delivery, EmailService, RecoveryService};
 pub use crate::services::guard::{LoginGuard, Slot};
 pub use crate::services::inputs::{
     Enrollment, Invitee, MfaProof, MfaStep, MfaSummary, OidcProvider, OpaqueChange, OpaqueStep,
@@ -41,6 +42,7 @@ pub use crate::services::microsoft::MicrosoftService;
 pub use crate::services::oidc::OidcService;
 pub use crate::services::opaque::OpaqueService;
 pub use crate::services::sessions::SessionService;
+pub use crate::services::signup::{Decided, Notice, Review, SignupInput, SignupService};
 pub use crate::services::vault::{
     KdfInput, NewVault, Rotation, SlotInput, VaultChange, VaultService,
 };

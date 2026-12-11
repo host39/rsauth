@@ -40,8 +40,8 @@ pub struct InviteUserRequest {
     pub role: UserRole,
 }
 
-/// The answer to `POST /admin/users/invite` and `POST /admin/users/{id}/enroll`: the account and
-/// its enrollment. Give `enrollment` to the person only (for example in the fragment of a link
+/// The answer to `POST /admin/users/invite`, `POST /admin/users/{id}/enroll`, and
+/// `POST /auth/password/reset`: the account and its enrollment. Give `enrollment` to the person only (for example in the fragment of a link
 /// to the application's enrollment page, `https://app.example/enroll#<enrollment>`), who sets
 /// an OPAQUE password with `POST /auth/opaque/enroll/start` and `/finish`. Single use; a newer
 /// enrollment of the account replaces it.
@@ -53,7 +53,8 @@ pub struct EnrollmentResponse {
     pub user: UserResponse,
     /// The enrollment token, returned only here; the server keeps a hash.
     pub enrollment: String,
-    /// When `enrollment` stops working (`AUTH_OPAQUE_ENROLL_HOURS`, default 72 hours).
+    /// When `enrollment` stops working (`AUTH_OPAQUE_ENROLL_HOURS`, default 72 hours; after a
+    /// password recovery, `AUTH_EMAIL_TTL_MINUTES`).
     pub expires_at: DateTime<Utc>,
 }
 

@@ -37,6 +37,10 @@ opaque = ["dep:rsauth-opaque"]
 migrate = ["dep:rsauth-postgres", "dep:sqlx"]
 # Postgres storage for `RsAuth::builder().pool(...)`, with the startup schema check.
 postgres = ["crypto", "migrate"]
+# The built-in SMTP mailer (`rsauth::smtp`, ADR-013): lettre over TLS or STARTTLS with rustls on
+# aws-lc-rs (hybrid post-quantum key exchange first; building it needs a C compiler), configured
+# with the `AUTH_SMTP_*` variables. Off by default: applications may bring their own `Mailer`.
+smtp = ["dep:rsauth-smtp"]
 # In-memory fakes of every port (`rsauth::testing`), for application tests without Postgres.
 testing = ["rsauth-core/testing"]
 vault = ["dep:rsauth-vault"]
@@ -58,6 +62,7 @@ rsauth-microsoft = { workspace = true, optional = true }
 rsauth-oidc = { workspace = true, optional = true }
 rsauth-opaque = { workspace = true, optional = true }
 rsauth-postgres = { workspace = true, optional = true }
+rsauth-smtp = { workspace = true, optional = true }
 rsauth-vault = { workspace = true, optional = true }
 rsauth-webauthn = { workspace = true, optional = true }
 # Names `PgPool` in the builder; the application picks the TLS backend.

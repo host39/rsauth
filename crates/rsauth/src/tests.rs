@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use rsauth_core::Signups;
 use rsauth_core::testing::{FakeOpaque, Fakes};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -260,6 +261,6 @@ async fn the_default_configuration_needs_an_opaque_setup() {
         .build()
         .await
         .expect("built");
-    assert!(!auth.config().registration_open());
+    assert_eq!(auth.config().registration(), Signups::Off);
     assert_eq!(auth.config().rate_limit_per_minute(), 60);
 }

@@ -249,8 +249,9 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         advisory_lock(&mut tx, KEY).await?;
         let administrators = SqlxUserRepository::administrators_on(&mut tx, KEY).await?;
-        let role = policy.decide(administrators)?;
-        let user = SqlxUserRepository::add(&mut tx, user, role, false).await?;
+        let admission = policy.decide(administrators)?;
+        let user =
+            SqlxUserRepository::add(&mut tx, user, admission.role, admission.pending).await?;
         Self::upsert(&mut tx, user.id, &record, KEY).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(user)
@@ -286,6 +287,15 @@ impl OpaqueRepository for SqlxOpaqueRepository {
         let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
         SqlxUserRepository::hold(&mut tx, user, KEY).await?;
         SqlxUserRepository::forget(&mut tx, user, KEY).await?;
+        Self::offer(&mut tx, enrollment, KEY).await?;
+        tx.commit().await.map_err(internal(KEY))?;
+        Ok(())
+    }
+
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()> {
+        const KEY: &str = "rsauth.opaque-enrollments.offer.failed";
+        let mut tx = self.pool.begin().await.map_err(internal(KEY))?;
+        SqlxUserRepository::hold(&mut tx, enrollment.user_id, KEY).await?;
         Self::offer(&mut tx, enrollment, KEY).await?;
         tx.commit().await.map_err(internal(KEY))?;
         Ok(())

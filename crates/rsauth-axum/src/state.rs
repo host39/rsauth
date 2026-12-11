@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthError, AuthMethod, AuthResult, AuthService, EmailService, IpRange,
-    MfaService, MicrosoftService, OidcService, OpaqueService, RateLimiter, SessionService,
-    VaultService,
+    MfaService, MicrosoftService, OidcService, OpaqueService, RateLimiter, RecoveryService,
+    SessionService, SignupService, VaultService,
 };
 
 use crate::guard::Guard;
@@ -81,6 +81,21 @@ impl AuthState {
         self.auth.email().ok_or(AuthError::MethodDisabled {
             method: AuthMethod::Email.as_str(),
         })
+    }
+
+    /// Self-signup with administrator approval; `Forbidden` while it is off (its routes are not
+    /// mounted then).
+    pub fn signup(&self) -> AuthResult<&Arc<SignupService>> {
+        self.auth
+            .signup()
+            .ok_or_else(|| AuthError::forbidden("Self-signup is not enabled on this server."))
+    }
+
+    /// Password recovery by email; `Forbidden` while it is off (its routes are not mounted then).
+    pub fn recovery(&self) -> AuthResult<&Arc<RecoveryService>> {
+        self.auth
+            .recovery()
+            .ok_or_else(|| AuthError::forbidden("Password recovery is not enabled on this server."))
     }
 
     /// The end-to-end encryption vault; `Forbidden` while it is off (its routes are not mounted

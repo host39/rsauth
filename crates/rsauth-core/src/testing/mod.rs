@@ -94,5 +94,6 @@ impl Fakes {
         .webauthn(self.keys.clone())
         .opaque_records(self.store.clone())
         .opaque(self.opaque.clone())
+        .signups(self.store.clone())
     }
 }

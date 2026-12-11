@@ -95,6 +95,12 @@ pub trait OpaqueRepository: Send + Sync {
     /// `NotFound` when the account is missing.
     async fn reset(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()>;
 
+    /// A password recovery's enrollment: stores `enrollment` in place of any earlier one and
+    /// keeps the account's password until the enrollment is used (`enroll`), so a recovery
+    /// the person does not finish leaves the account as it was. `NotFound` when the account
+    /// is missing.
+    async fn offer(&self, enrollment: &OpaqueEnrollment) -> AuthResult<()>;
+
     /// The account and its enrollment stored under `hash`, if it has not expired at `at`.
     async fn enrollment(
         &self,

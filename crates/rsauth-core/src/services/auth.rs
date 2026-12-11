@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use crate::config::AuthConfig;
+use crate::config::{AuthConfig, Signups};
 use crate::entities::{Principal, User, UserPatch};
 use crate::error::{AuthError, AuthResult};
 use crate::ports::{Clock, Ports, UserRepository};
-use crate::services::email::EmailService;
+use crate::services::email::{EmailService, RecoveryService};
 use crate::services::guard::LoginGuard;
 use crate::services::inputs::{OidcProvider, SetupStatus};
 use crate::services::mfa::MfaService;
@@ -20,6 +20,8 @@ use crate::services::oidc::OidcService;
 use crate::services::opaque::OpaqueService;
 use crate::services::sessions::SessionService;
 use crate::services::setup::Setup;
+use crate::services::signup::SignupService;
+use crate::services::stepup::StepUp;
 use crate::services::vault::VaultService;
 use crate::values::{AuthMethod, DisplayName, UserId};
 
@@ -32,6 +34,8 @@ pub struct AuthService {
     microsoft: Option<Arc<MicrosoftService>>,
     oidc: Option<Arc<OidcService>>,
     email: Option<Arc<EmailService>>,
+    recovery: Option<Arc<RecoveryService>>,
+    signup: Option<Arc<SignupService>>,
     vault: Option<Arc<VaultService>>,
     mfa: Option<Arc<MfaService>>,
 }
@@ -112,6 +116,18 @@ impl AuthService {
             }
             _ => None,
         };
+        // Password recovery needs both methods: `email` mails, `password` is what it resets.
+        let recovery =
+            match (&email, &opaque) {
+                (Some(email), Some(_)) if config.recovery() => Some(Arc::new(
+                    RecoveryService::new(&ports, email.clone(), StepUp::new(&ports, &config))?,
+                )),
+                _ => None,
+            };
+        let signup = match config.signup() {
+            Some(settings) => Some(Arc::new(SignupService::new(&ports, settings)?)),
+            None => None,
+        };
         Ok(Self {
             users: ports.users,
             clock: ports.clock,
@@ -121,6 +137,8 @@ impl AuthService {
             microsoft,
             oidc,
             email,
+            recovery,
+            signup,
             vault,
             mfa,
         })
@@ -151,6 +169,18 @@ impl AuthService {
         self.email.as_ref()
     }
 
+    /// Password recovery by email, while `password` and `email` are enabled and
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set.
+    pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
+        self.recovery.as_ref()
+    }
+
+    /// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set:
+    /// a pending account's request, the approval mail, and the decision links.
+    pub fn signup(&self) -> Option<&Arc<SignupService>> {
+        self.signup.as_ref()
+    }
+
     /// The end-to-end encryption vault, while it is on (`AUTH_VAULT`, ADR-007).
     pub fn vault(&self) -> Option<&Arc<VaultService>> {
         self.vault.as_ref()
@@ -173,13 +203,18 @@ impl AuthService {
     pub async fn setup_status(&self) -> AuthResult<SetupStatus> {
         Ok(SetupStatus {
             needs_setup: self.users.administrators().await? == 0,
-            registration_open: self.opaque.is_some() && self.config.registration_open(),
+            registration: if self.opaque.is_some() {
+                self.config.registration()
+            } else {
+                Signups::Off
+            },
             methods: self.config.methods().to_vec(),
             oidc: self.config.oidc().map(|oidc| OidcProvider {
                 name: oidc.name().to_owned(),
                 issuer: oidc.issuer().to_owned(),
                 client_id: oidc.client_id().to_owned(),
             }),
+            password_recovery: self.recovery.is_some(),
         })
     }
 
@@ -273,6 +308,27 @@ impl AuthService {
         let user = self.users.update(id, &patch, self.clock.now()).await?;
         tracing::info!(user_id = %id, "rsauth.user.approved");
         Ok(user)
+    }
+
+    /// Rejects a pending account, without a signed-in caller: deletes it. `Forbidden` for an
+    /// account that is not pending, `NotFound` when it does not exist. With self-signup on,
+    /// `SignupService::reject` does the same and also tells the person.
+    pub async fn reject(&self, id: UserId) -> AuthResult<()> {
+        let user = self
+            .users
+            .get(id)
+            .await?
+            .ok_or(AuthError::not_found("User"))?;
+        if !user.is_pending() {
+            return Err(AuthError::forbidden(
+                "This account is not waiting for approval.",
+            ));
+        }
+        if !self.users.delete(id).await? {
+            return Err(AuthError::not_found("User"));
+        }
+        tracing::info!(user_id = %id, "rsauth.user.rejected");
+        Ok(())
     }
 
     /// Deletes expired sessions, the sign-in failures of usernames without an account that no

@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::extract::State;
 use rsauth_contracts::{
-    DetailsResponse, ErrorResponse, OidcProviderResponse, SetupStatusResponse,
+    DetailsResponse, ErrorResponse, OidcProviderResponse, SetupStatusResponse, Signups,
     UpdateProfileRequest, UserResponse,
 };
 use rsauth_core::DisplayName;
@@ -37,13 +37,14 @@ pub(crate) async fn setup(
     let status = state.auth().setup_status().await?;
     Ok(details(SetupStatusResponse {
         needs_setup: status.needs_setup,
-        registration_open: status.registration_open,
+        registration: Signups::from(status.registration),
         methods: to_methods(&status.methods),
         oidc: status.oidc.map(|oidc| OidcProviderResponse {
             name: oidc.name,
             issuer: oidc.issuer,
             client_id: oidc.client_id,
         }),
+        password_recovery: status.password_recovery,
     }))
 }
 

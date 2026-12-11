@@ -11,7 +11,8 @@ Reusable authentication and authorization for Rust applications on sqlx and Post
 - Sign-in methods chosen at startup (`AUTH_METHODS`: any of `password`, `microsoft`, `oidc`, and `email`). A method that is off has no routes, no service, and no token checks, so its code cannot be reached.
 - Microsoft Entra ID sign-in: the access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys, issuer, tenant, audience, scope, lifetime). The first sign-in of a person creates a pending account that the application or an administrator approves.
 - OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the web app runs the code flow with PKCE and exchanges the ID token once for an RsAuth session. Accounts are linked by issuer and subject, pending until approved like Microsoft ones.
-- Passwordless email sign-in: one mail holds a one-time code and a link, either of which signs in once. The application sends the mail through its own `Mailer`; RsAuth sends none itself.
+- Passwordless email sign-in: one mail holds a one-time code and a link, either of which signs in once. The mail goes through a `Mailer`: the application's own, or the built-in SMTP mailer of the opt-in `smtp` feature (`rsauth::smtp`, configured with `AUTH_SMTP_*`; see [ADR-013](./docs/adr/013-smtp-mailer.md)).
+- Password recovery by email (`AUTH_PASSWORD_RECOVERY_URL`, with `password` and `email` enabled): a mailed code or link resets the account to an OPAQUE enrollment through `POST /auth/password/forgot` and `/auth/password/reset`, so the server never sees the new password. See [ADR-013](./docs/adr/013-smtp-mailer.md).
 - An optional end-to-end encryption key vault (`AUTH_VAULT=true`, off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records, with the client side in `rsauth::vault` (feature `vault`). See [ADR-007](./docs/adr/007-e2ee-vault.md).
 - Username and password sign-in over OPAQUE, the only password protocol: the server never sees the password and stores no password hash; the server side and a Rust client are in `rsauth::opaque` (feature `opaque`, on by default), and browsers use `@serenity-kit/opaque`. See [ADR-011](./docs/adr/011-opaque-password-authentication.md).
 - Opaque bearer session tokens, stored only as SHA-256 hashes, so they are revocable immediately and need no signing keys.
@@ -179,12 +180,15 @@ Only the routes of the enabled sign-in methods exist (the Method column).
 
 | Route | Method | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET /auth/setup` | any | public | `{ needsSetup, registrationOpen, methods, oidc? }` |
+| `GET /auth/setup` | any | public | `{ needsSetup, registration, methods, oidc?, passwordRecovery }` |
 | `GET /auth/me` | any | user, pending too | The caller's account (`pending` says whether it waits for approval) |
 | `PATCH /auth/me` | any | user | Change the display name |
 | `GET /admin/users` | any | administrator | List (paged) |
 | `GET`, `PATCH`, `DELETE /admin/users/{id}` | any | administrator | Read, change (role, disabled, display name), delete |
 | `POST /admin/users/{id}/approve` | any | administrator | Approve a pending account |
+| `POST /admin/users/{id}/reject` | any | administrator | Reject (delete) a pending account |
+| `POST /auth/signup` | signup | pending | A pending account's request for approval (`email?`, `note?`); mails the administrators |
+| `POST /auth/signup/review` / `decide` | signup | public with a link token (administrator unless token-only) | The decision page: show the request, then approve or reject |
 | `POST /auth/logout` | password or oidc | user, pending too | Revokes the current session |
 | `GET /auth/sessions` | password or oidc | user | Own sessions, the current one flagged |
 | `DELETE /auth/sessions/{id}` | password or oidc | user | Revoke one |
@@ -193,6 +197,7 @@ Only the routes of the enabled sign-in methods exist (the Method column).
 | `POST /auth/opaque/register/start`, `/finish` | password | public | Registration (first account with `setupToken`; later ones while registration is open) |
 | `POST /auth/opaque/password/start`, `/finish` | password | user | Password change with the current password; revokes other sessions |
 | `POST /auth/opaque/enroll/start`, `/finish` | password | public | Sets a password with an administrator's single-use enrollment token |
+| `POST /auth/password/forgot`, `/reset` | password and email, recovery URL set | public | Recovery: mails a code and link; `reset` returns an enrollment token for `/auth/opaque/enroll/*` |
 | `POST /admin/users/invite` | password | administrator | Creates an account without a credential; returns an enrollment token |
 | `POST /admin/users/{id}/enroll` | password | administrator | Resets the password to a fresh enrollment token; unlocks, revokes sessions |
 | `POST /admin/users/{id}/unlock` | password | administrator | Clear a lockout |
@@ -212,7 +217,7 @@ Bodies use the RustInit template envelopes: `{ "data": ... }`, `{ "items": [...]
 
 ## Configuration
 
-`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), the email settings while `email` is enabled (`AUTH_EMAIL_LINK_URL`, `AUTH_EMAIL_SECRET`, `AUTH_EMAIL_SECRET_PREVIOUS`, `AUTH_EMAIL_PRODUCT_NAME`, `AUTH_EMAIL_NEW_ACCOUNTS`, `AUTH_EMAIL_TTL_MINUTES`, `AUTH_EMAIL_PER_HOUR`, `AUTH_EMAIL_IP_PER_HOUR`), `AUTH_OPAQUE_SETUP` (required) and `AUTH_OPAQUE_ENROLL_HOURS` while password sign-in is on, `AUTH_VAULT` (default `false`), `AUTH_REGISTRATION_OPEN`, `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, `AUTH_RATE_LIMIT_PER_MINUTE`, and `AUTH_RECENT_SIGNIN_MINUTES`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
+`AuthConfig::parse` reads `AUTH_METHODS` (default `password`), the Microsoft settings while `microsoft` is enabled (`AUTH_MICROSOFT_TENANT_ID`, `AUTH_MICROSOFT_CLIENT_ID`, `AUTH_MICROSOFT_CLOUD`, `AUTH_MICROSOFT_AUDIENCES`, `AUTH_MICROSOFT_CLIENTS`, `AUTH_MICROSOFT_SCOPE`, `AUTH_MICROSOFT_NEW_ACCOUNTS`), the OpenID Connect settings while `oidc` is enabled (`AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID`, `AUTH_OIDC_NAME`, `AUTH_OIDC_ALGORITHMS`, `AUTH_OIDC_CLOCK_SKEW_SECS`, `AUTH_OIDC_KEYS_URL`, `AUTH_OIDC_NEW_ACCOUNTS`), the email settings while `email` is enabled (`AUTH_EMAIL_LINK_URL`, `AUTH_EMAIL_SECRET`, `AUTH_EMAIL_SECRET_PREVIOUS`, `AUTH_PRODUCT_NAME`, `AUTH_EMAIL_NEW_ACCOUNTS`, `AUTH_EMAIL_TTL_MINUTES`, `AUTH_EMAIL_PER_HOUR`, `AUTH_EMAIL_IP_PER_HOUR`, `AUTH_PASSWORD_RECOVERY_URL`), `AUTH_OPAQUE_SETUP` (required) and `AUTH_OPAQUE_ENROLL_HOURS` while password sign-in is on, `AUTH_VAULT` (default `false`), `AUTH_REGISTRATION` (`off`, `pending`, `open`), the self-signup settings (`AUTH_SIGNUP_LINK_URL`, `AUTH_SIGNUP_NOTIFY`, `AUTH_SIGNUP_TTL_DAYS`, `AUTH_SIGNUP_TOKEN_ONLY`, `AUTH_SIGNUP_PER_HOUR`, `AUTH_SIGNUP_IP_PER_HOUR`), `AUTH_SETUP_TOKEN`, `AUTH_SESSION_TTL_DAYS`, `AUTH_SESSION_MAX_DAYS`, `AUTH_TRUSTED_PROXIES`, `AUTH_LOCKOUT_THRESHOLD`, `AUTH_LOCKOUT_MINUTES`, `AUTH_LOCKOUT_MAX_MINUTES`, `AUTH_IP_FAILURE_LIMIT`, `AUTH_RATE_LIMIT_PER_MINUTE`, and `AUTH_RECENT_SIGNIN_MINUTES`. The opt-in `smtp` feature adds `rsauth::smtp::SmtpConfig::parse`, which reads `AUTH_SMTP_URL`, `AUTH_SMTP_FROM`, `AUTH_SMTP_REPLY_TO`, `AUTH_SMTP_TIMEOUT_SECONDS`, `AUTH_SMTP_CHECK`, `AUTH_SMTP_ALLOW_PLAIN`, and `AUTH_SMTP_LOG`. Defaults and validation rules are in the [design](./docs/design/rsauth.md#configuration).
 
 ## Example Server
 
@@ -237,11 +242,12 @@ The example's tests (`cargo test -p example-server`) run the same application on
 
 | Path | Role |
 | --- | --- |
-| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` and `opaque` (default), `axum`, `microsoft`, `oidc`, `webauthn`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
+| `crates/rsauth` | Facade: the only supported Rust surface; features `postgres` and `opaque` (default), `axum`, `microsoft`, `oidc`, `smtp`, `webauthn`, and `vault` (opt-in), `migrate`, `contracts`, `crypto`, `testing`, `ts` |
 | `crates/rsauth-core` | Domain: value objects, entities, ports, services, `AuthError`, request helpers (`bearer`, `client_ip`) |
 | `crates/rsauth-crypto` | Session token issuer, HMAC-SHA256 keyed hasher, digest, and two-factor cipher |
 | `crates/rsauth-microsoft` | Microsoft Entra ID access token verifier and the HTTPS fetch of the tenant's signing keys |
 | `crates/rsauth-oidc` | OpenID Connect ID token verifier and the HTTPS fetch of the provider's discovery document and keys |
+| `crates/rsauth-smtp` | SMTP `Mailer` on lettre (rustls on aws-lc-rs, `AUTH_SMTP_*` settings, a development log mode); depends on the core only |
 | `crates/rsauth-webauthn` | WebAuthn verifier of security keys and passkeys (a second factor) on ring; pure Rust, no IO |
 | `crates/rsauth-opaque` | OPAQUE password authentication (the only password protocol) on `opaque-ke`: the server port and a Rust client; pure Rust, no IO |
 | `crates/rsauth-vault` | Client side of the key vault: data key, slots, seal, proof, recovery keys, record encryption; pure Rust, builds for WebAssembly |

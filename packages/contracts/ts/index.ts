@@ -50,12 +50,19 @@ import type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartR
 import type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
 import type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 import type { PasskeyResponse } from "#generated/PasskeyResponse";
+import type { PasswordResetRequest } from "#generated/PasswordResetRequest";
 import type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 import type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 import type { SessionResponse } from "#generated/SessionResponse";
 import type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 import type { SignInMethod } from "#generated/SignInMethod";
 import type { SignInResponse } from "#generated/SignInResponse";
+import type { SignupDecisionResponse } from "#generated/SignupDecisionResponse";
+import type { SignupReviewResponse } from "#generated/SignupReviewResponse";
+import type { SignupSubmitRequest } from "#generated/SignupSubmitRequest";
+import type { Signups } from "#generated/Signups";
+import type { SignupTokenRequest } from "#generated/SignupTokenRequest";
+import type { SignupVerdict } from "#generated/SignupVerdict";
 import type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 import type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 import type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -117,12 +124,19 @@ export type { OpaqueRegisterStartRequest } from "#generated/OpaqueRegisterStartR
 export type { OpaqueRegisterStartResponse } from "#generated/OpaqueRegisterStartResponse";
 export type { PasskeyRenameRequest } from "#generated/PasskeyRenameRequest";
 export type { PasskeyResponse } from "#generated/PasskeyResponse";
+export type { PasswordResetRequest } from "#generated/PasswordResetRequest";
 export type { RecoveryCodesResponse } from "#generated/RecoveryCodesResponse";
 export type { RotateVaultRequest } from "#generated/RotateVaultRequest";
 export type { SessionResponse } from "#generated/SessionResponse";
 export type { SetupStatusResponse } from "#generated/SetupStatusResponse";
 export type { SignInMethod } from "#generated/SignInMethod";
 export type { SignInResponse } from "#generated/SignInResponse";
+export type { SignupDecisionResponse } from "#generated/SignupDecisionResponse";
+export type { SignupReviewResponse } from "#generated/SignupReviewResponse";
+export type { SignupSubmitRequest } from "#generated/SignupSubmitRequest";
+export type { Signups } from "#generated/Signups";
+export type { SignupTokenRequest } from "#generated/SignupTokenRequest";
+export type { SignupVerdict } from "#generated/SignupVerdict";
 export type { TotpBeginRequest } from "#generated/TotpBeginRequest";
 export type { TotpConfirmRequest } from "#generated/TotpConfirmRequest";
 export type { TotpSetupResponse } from "#generated/TotpSetupResponse";
@@ -172,6 +186,11 @@ export const authRoutes = {
   setup: "/auth/setup",
   logout: "/auth/logout",
   me: "/auth/me",
+  passwordForgot: "/auth/password/forgot",
+  passwordReset: "/auth/password/reset",
+  signup: "/auth/signup",
+  signupReview: "/auth/signup/review",
+  signupDecide: "/auth/signup/decide",
   sessions: "/auth/sessions",
   session: (id: string) => `/auth/sessions/${encodeURIComponent(id)}`,
   revokeOtherSessions: "/auth/sessions/revoke-others",
@@ -179,6 +198,7 @@ export const authRoutes = {
   user: (id: string) => `/admin/users/${encodeURIComponent(id)}`,
   unlockUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/unlock`,
   approveUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/approve`,
+  rejectUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/reject`,
   inviteUser: "/admin/users/invite",
   enrollUser: (id: string) => `/admin/users/${encodeURIComponent(id)}/enroll`,
   microsoftSetup: "/auth/microsoft/setup",
@@ -270,6 +290,9 @@ export const SIGN_IN_METHODS = [
   "oidc",
   "email",
 ] as const satisfies readonly SignInMethod[];
+
+/** Who may create an account themselves (`AUTH_REGISTRATION`). */
+export const SIGNUPS = ["off", "pending", "open"] as const satisfies readonly Signups[];
 
 /** Every kind of second factor this release knows. */
 export const MFA_FACTORS = [
@@ -414,6 +437,9 @@ export const userResponseSchema = z.object({
 /** A known sign-in method. */
 export const signInMethodSchema = z.enum(SIGN_IN_METHODS) satisfies z.ZodType<SignInMethod>;
 
+/** Who may create an account themselves. */
+export const signupsSchema = z.enum(SIGNUPS) satisfies z.ZodType<Signups>;
+
 export const oidcProviderResponseSchema = z.object({
   name: z.string(),
   issuer: z.string(),
@@ -422,7 +448,8 @@ export const oidcProviderResponseSchema = z.object({
 
 export const setupStatusResponseSchema = z.object({
   needsSetup: z.boolean(),
-  registrationOpen: z.boolean(),
+  /** Who may sign up with a password: nobody, anyone pending approval, or anyone. */
+  registration: signupsSchema,
   /** Unknown methods (from a newer server) are skipped; an older server only had passwords. */
   methods: z
     .array(z.string())
@@ -432,6 +459,8 @@ export const setupStatusResponseSchema = z.object({
     ),
   /** The OpenID Connect provider, while the server enables `oidc`. */
   oidc: oidcProviderResponseSchema.optional(),
+  /** Password recovery by email is on (`/auth/password/forgot` and `/reset`). */
+  passwordRecovery: z.boolean(),
 }) satisfies z.ZodType<SetupStatusResponse>;
 
 export const microsoftSetupRequestSchema = z.object({
@@ -485,6 +514,37 @@ export const emailVerifyRequestSchema = z.union([
     token: z.string().min(1).max(128),
   }),
 ]) satisfies z.ZodType<EmailVerifyRequest>;
+
+/**
+ * `POST /auth/password/reset`: the address and code from the recovery mail, or the token from its
+ * link. The answer is an enrollment: register the new password with `/auth/opaque/enroll/*`.
+ */
+export const passwordResetRequestSchema = z.union([
+  z.object({
+    email: emailAddress,
+    code: z.string().min(1).max(32),
+    token: z.undefined().optional(),
+  }),
+  z.object({
+    email: z.undefined().optional(),
+    code: z.undefined().optional(),
+    token: z.string().min(1).max(128),
+  }),
+]) satisfies z.ZodType<PasswordResetRequest>;
+
+/** `POST /auth/signup`: what a pending account tells the administrators. */
+export const signupSubmitRequestSchema = z.object({
+  email: emailAddress.optional(),
+  note: z.string().trim().max(1000).optional(),
+}) satisfies z.ZodType<SignupSubmitRequest>;
+
+/** `POST /auth/signup/review` and `/decide`: the token from an approval link. */
+export const signupTokenRequestSchema = z.object({
+  token: z.string().min(1).max(256),
+}) satisfies z.ZodType<SignupTokenRequest>;
+
+/** What an approval link decides. */
+export const signupVerdictSchema = z.enum(["approve", "reject"]) satisfies z.ZodType<SignupVerdict>;
 
 /** `POST /auth/email/confirm`: the code mailed to the caller's new address. */
 export const emailConfirmRequestSchema = z.object({
@@ -1049,7 +1109,30 @@ export const signInBodySchema = detailsResponseSchema(signInResponseSchema);
  * `POST /auth/email/setup`, and `POST /auth/email/confirm`
  */
 export const userBodySchema = detailsResponseSchema(userResponseSchema);
-/** `POST /auth/email/start` and `POST /auth/email/change` (`202`) */
+
+export const signupReviewResponseSchema = z.object({
+  user: userResponseSchema,
+  verdict: signupVerdictSchema,
+  method: signInMethodSchema,
+  email: z.string().optional(),
+  emailVerified: z.boolean(),
+  note: z.string().optional(),
+  requestedAt: timestamp,
+  expiresAt: timestamp,
+}) satisfies z.ZodType<SignupReviewResponse>;
+
+export const signupDecisionResponseSchema = z.object({
+  user: userResponseSchema,
+  verdict: signupVerdictSchema,
+}) satisfies z.ZodType<SignupDecisionResponse>;
+
+/** `POST /auth/signup/review` */
+export const signupReviewBodySchema = detailsResponseSchema(signupReviewResponseSchema);
+/** `POST /auth/signup/decide` */
+export const signupDecisionBodySchema = detailsResponseSchema(signupDecisionResponseSchema);
+/**
+ * `POST /auth/email/start`, `POST /auth/email/change`, and `POST /auth/password/forgot` (`202`)
+ */
 export const emailStartBodySchema = detailsResponseSchema(emailStartResponseSchema);
 /** `GET /auth/sessions` */
 export const sessionListBodySchema = listResponseSchema(sessionResponseSchema);
@@ -1090,5 +1173,8 @@ export const opaquePasswordStartBodySchema = detailsResponseSchema(
 );
 /** `POST /auth/opaque/enroll/start` */
 export const opaqueEnrollStartBodySchema = detailsResponseSchema(opaqueEnrollStartResponseSchema);
-/** `POST /admin/users/invite` (`201`) and `POST /admin/users/{id}/enroll` */
+/**
+ * `POST /admin/users/invite` (`201`), `POST /admin/users/{id}/enroll`, and
+ * `POST /auth/password/reset`
+ */
 export const enrollmentBodySchema = detailsResponseSchema(enrollmentResponseSchema);

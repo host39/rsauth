@@ -2,6 +2,7 @@
 //! links by provider ids, one account per identity under concurrency, first-run setup decided
 //! once across sign-in methods, approval, and the cascade on delete.
 
+use rsauth_core::Signups;
 use std::sync::Arc;
 
 use rsauth_core::testing::{FAKE_TENANT, FakeVerifier, Fakes};
@@ -158,7 +159,7 @@ async fn setup_is_claimed_once_across_methods(pool: PgPool) {
     // A pending account is no administrator: setup stays open for both methods.
     assert_eq!(users.administrators().await.expect("counted"), 0);
     let first = RegisterPolicy {
-        registration_open: false,
+        registration: Signups::Off,
         setup_token_ok: true,
     };
     let root = SqlxOpaqueRepository::new(pool.clone())

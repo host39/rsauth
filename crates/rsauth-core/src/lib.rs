@@ -31,9 +31,9 @@ pub mod totp;
 pub mod values;
 
 pub use crate::config::{
-    AuthConfig, AuthConfigBuilder, ConfigError, EmailAccounts, EmailBuilder, EmailConfig,
-    MfaBuilder, MfaConfig, MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts,
-    OIDC_ALGORITHMS, OidcBuilder, OidcConfig, WebAuthnBuilder, WebAuthnConfig,
+    AuthConfig, AuthConfigBuilder, ConfigError, EmailBuilder, EmailConfig, MfaBuilder, MfaConfig,
+    MicrosoftBuilder, MicrosoftCloud, MicrosoftConfig, NewAccounts, OIDC_ALGORITHMS, OidcBuilder,
+    OidcConfig, SignupBuilder, SignupConfig, Signups, WebAuthnBuilder, WebAuthnConfig,
 };
 pub use crate::entities::{
     ALGORITHMS, Added, Assertion, Attestation, Ceremony, CeremonyPurpose, CreationOptions, EDDSA,
@@ -41,25 +41,25 @@ pub use crate::entities::{
     Rejection, Removal, RequestOptions, Verified, check_credential, check_prf,
 };
 pub use crate::entities::{
-    Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
-    MfaChallenge, MfaPurpose, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose, OpaqueRecord,
-    OpaqueState, Principal, Provider, Purpose, RegisterPolicy, Reservation, Session, Subject,
-    TotpFactor, User, UserPatch, Vault, VaultStatus,
+    Admission, Attempt, Challenge, ChallengeKey, Factors, Identity, IdentityKey, KeySlot, Lockout,
+    MAX_NOTE_CHARS, MfaChallenge, MfaPurpose, NewRecord, NewUser, OpaqueEnrollment, OpaquePurpose,
+    OpaqueRecord, OpaqueState, Principal, Provider, Purpose, RegisterPolicy, Reservation, Session,
+    SignupRequest, Subject, TotpFactor, User, UserPatch, Vault, VaultStatus, Verdict,
 };
 pub use crate::error::{AuthError, AuthResult, BoxError};
 pub use crate::ports::{
     Clock, Digest, EmailRepository, IdentityRepository, IdentityVerifier, KeyedHasher, Mail,
     Mailer, MfaCrypto, MfaRepository, OpaqueRepository, OpaqueServer, PasskeyRepository,
-    PasskeyVerifier, Ports, ReplayRepository, SessionRepository, SystemClock, TokenIssuer,
-    UserRepository, VaultRepository,
+    PasskeyVerifier, Ports, ReplayRepository, SessionRepository, SignupRepository, SystemClock,
+    TokenIssuer, UserRepository, VaultRepository,
 };
 pub use crate::request::{bearer, client_ip};
 pub use crate::services::{
-    AdminService, AuthService, Delivery, EmailService, Enrollment, Invitee, KdfInput, LoginGuard,
-    MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewVault, OidcProvider,
-    OidcService, OpaqueChange, OpaqueService, OpaqueStep, RateLimiter, Rotation, SessionService,
-    SetupStatus, SignIn, SignedIn, Slot, SlotInput, TotpSetup, UserChanges, VaultChange,
-    VaultService,
+    AdminService, AuthService, Decided, Delivery, EmailService, Enrollment, Invitee, KdfInput,
+    LoginGuard, MfaProof, MfaService, MfaStep, MfaSummary, MicrosoftService, NewVault, Notice,
+    OidcProvider, OidcService, OpaqueChange, OpaqueService, OpaqueStep, RateLimiter,
+    RecoveryService, Review, Rotation, SessionService, SetupStatus, SignIn, SignedIn, SignupInput,
+    SignupService, Slot, SlotInput, TotpSetup, UserChanges, VaultChange, VaultService,
 };
 pub use crate::values::{
     Assurance, AuthMethod, ChallengeId, ClientInfo, CredentialId, DisplayName, Email, FactorKind,

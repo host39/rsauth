@@ -18,13 +18,37 @@ The package ships TypeScript sources (`ts/index.ts`), not JavaScript. The applic
 
 ## Usage
 
-```ts
-import { authRoutes, errorResponseSchema, signInBodySchema } from "@rsauth/contracts";
+Password sign-in is OPAQUE only, in two round trips; the OPAQUE client (`@serenity-kit/opaque`) makes the messages, and the server never sees the password:
 
-const response = await fetch(`/api${authRoutes.login}`, {
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify({ username, password }),
+```ts
+import * as opaque from "@serenity-kit/opaque";
+import {
+  authRoutes,
+  errorResponseSchema,
+  opaqueLoginStartBodySchema,
+  signInBodySchema,
+} from "@rsauth/contracts";
+
+const post = (route: string, body: unknown) =>
+  fetch(`/api${route}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+const { clientLoginState, startLoginRequest } = opaque.client.startLogin({ password });
+const start = await post(authRoutes.opaqueLoginStart, { username, credentialRequest: startLoginRequest });
+if (!start.ok) throw errorResponseSchema.parse(await start.json());
+const step = opaqueLoginStartBodySchema.parse(await start.json()).data;
+const finished = opaque.client.finishLogin({
+  clientLoginState,
+  loginResponse: step.credentialResponse,
+  password,
+});
+if (!finished) throw new Error("Invalid username or password.");
+const response = await post(authRoutes.opaqueLoginFinish, {
+  login: step.login,
+  credentialFinalization: finished.finishLoginRequest,
 });
 if (!response.ok) throw errorResponseSchema.parse(await response.json());
 const { data } = signInBodySchema.parse(await response.json());

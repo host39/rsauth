@@ -1,4 +1,4 @@
-//! `Mailer`: how email sign-in gets its mail out. The application implements it (SMTP, a mail
+//! `Mailer`: how email sign-in, password recovery, and self-signup get their mail out. The application implements it (SMTP, a mail
 //! provider's API, a queue); RsAuth never sends mail itself.
 
 use std::fmt;
@@ -30,6 +30,7 @@ pub struct Mail {
     pub(crate) code: String,
     pub(crate) link: Option<String>,
     pub(crate) purpose: Purpose,
+    pub(crate) reject: Option<String>,
 }
 
 impl Mail {
@@ -69,8 +70,15 @@ impl Mail {
         self.link.as_deref()
     }
 
-    /// Whether the mail signs someone in, confirms a new address, or tells the previous address
-    /// that the account's address changed.
+    /// An approval mail's reject link ([`Purpose::Signup`]); [`Mail::link`] is its approve
+    /// link. `None` for every other mail. Secret.
+    pub fn reject_link(&self) -> Option<&str> {
+        self.reject.as_deref()
+    }
+
+    /// Whether the mail signs someone in, confirms a new address, tells the previous address
+    /// that the account's address changed, asks the administrators to decide on a signup, or
+    /// tells the person the decision.
     pub fn purpose(&self) -> Purpose {
         self.purpose
     }

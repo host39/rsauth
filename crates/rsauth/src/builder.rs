@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use rsauth_core::{
     AdminService, AuthConfig, AuthError, AuthMethod, AuthService, EmailService, Mailer, MfaService,
-    MicrosoftService, OidcService, OpaqueService, Ports, RateLimiter, SessionService, VaultService,
+    MicrosoftService, OidcService, OpaqueService, Ports, RateLimiter, RecoveryService,
+    SessionService, SignupService, VaultService,
 };
 
 /// Why [`RsAuthBuilder::build`] failed.
@@ -58,6 +59,11 @@ pub enum BuildError {
     /// the rsauth `opaque` feature (the OPAQUE server) is off.
     #[error("Password sign-in (OPAQUE) is enabled but {missing}")]
     OpaqueUnavailable { missing: &'static str },
+
+    /// Self-signup is on (`AUTH_SIGNUP_LINK_URL` is set) but no mailer is set, or custom ports
+    /// have no signup storage.
+    #[error("Self-signup is enabled but {missing}")]
+    SignupUnavailable { missing: &'static str },
 
     /// The services could not start (for example the database is unreachable).
     #[error(transparent)]
@@ -121,6 +127,17 @@ impl RsAuth {
     /// address), while `email` is enabled.
     pub fn email(&self) -> Option<&Arc<EmailService>> {
         self.auth.email()
+    }
+
+    /// Password recovery by email (ADR-013), while `password` and `email` are enabled and
+    /// `AUTH_PASSWORD_RECOVERY_URL` is set.
+    pub fn recovery(&self) -> Option<&Arc<RecoveryService>> {
+        self.auth.recovery()
+    }
+
+    /// Self-signup with administrator approval (ADR-014), while `AUTH_SIGNUP_LINK_URL` is set.
+    pub fn signup(&self) -> Option<&Arc<SignupService>> {
+        self.auth.signup()
     }
 
     /// The end-to-end encryption vault (ADR-007), while `AUTH_VAULT` is on.
@@ -257,9 +274,10 @@ impl RsAuthBuilder {
         self
     }
 
-    /// How email sign-in sends its mail: the application's [`Mailer`] (SMTP, a mail provider's
-    /// API, a queue). Required while `email` is enabled; unused otherwise. RsAuth never sends
-    /// mail itself.
+    /// How email sign-in and password recovery send their mail: the built-in SMTP mailer
+    /// (`crate::smtp::SmtpMailer`, feature `smtp`) or the application's own [`Mailer`] (a mail
+    /// provider's API, a queue). Required while `email` is enabled or self-signup is on
+    /// (`AUTH_SIGNUP_LINK_URL`); unused otherwise.
     #[must_use]
     pub fn mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
         self.mailer = Some(mailer);
@@ -355,7 +373,9 @@ impl RsAuthBuilder {
             _ => ports,
         };
         let ports = match self.mailer {
-            Some(mailer) if config.enabled(AuthMethod::Email) => ports.mailer(mailer),
+            Some(mailer) if config.enabled(AuthMethod::Email) || config.signup().is_some() => {
+                ports.mailer(mailer)
+            }
             _ => ports,
         };
         // Codes and link tokens are hashed with HMAC-SHA256 unless the ports bring their own.
@@ -501,6 +521,18 @@ impl RsAuthBuilder {
                 });
             }
         }
+        if config.signup().is_some() {
+            if ports.mailer.is_none() {
+                return Err(BuildError::SignupUnavailable {
+                    missing: "no mailer is set (RsAuthBuilder::mailer)",
+                });
+            }
+            if ports.signups.is_none() {
+                return Err(BuildError::SignupUnavailable {
+                    missing: "the ports have no signup storage (Ports::signups)",
+                });
+            }
+        }
         let limiter = RateLimiter::new(ports.clock.clone(), config.rate_limit_per_minute());
         let admin = AdminService::new(ports.clone(), &config);
         let auth = AuthService::new(ports, config).await?;
@@ -564,7 +596,8 @@ async fn check_schema(pool: &sqlx::PgPool, allow_newer: bool) -> Result<(), Buil
 /// Microsoft or OpenID Connect sign-in is enabled, the record of exchanged ID tokens while
 /// OpenID Connect sign-in is, email storage while email sign-in is, vault storage while the
 /// vault is on, two-factor storage while `AUTH_MFA` is on, security key storage while
-/// `AUTH_MFA_WEBAUTHN` is on too, and OPAQUE storage while password sign-in is enabled.
+/// `AUTH_MFA_WEBAUTHN` is on too, OPAQUE storage while password sign-in is enabled, and signup
+/// requests while `AUTH_SIGNUP_LINK_URL` is set.
 #[cfg(feature = "postgres")]
 fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     let ports = Ports::new(
@@ -603,6 +636,13 @@ fn postgres_ports(pool: sqlx::PgPool, config: &AuthConfig) -> Ports {
     };
     let ports = if config.enabled(AuthMethod::Password) {
         ports.opaque_records(Arc::new(rsauth_postgres::SqlxOpaqueRepository::new(
+            pool.clone(),
+        )))
+    } else {
+        ports
+    };
+    let ports = if config.signup().is_some() {
+        ports.signups(Arc::new(rsauth_postgres::SqlxSignupRepository::new(
             pool.clone(),
         )))
     } else {
