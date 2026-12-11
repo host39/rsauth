@@ -325,7 +325,7 @@ export default {
       to: HTTP_CLIENTS,
     })),
     ...LIBRARY_CRATES.filter(
-      (from) => from !== "rsauth" && !KEY_FETCHERS.includes(from) && !FETCH_USERS.includes(from),
+      (from) => from !== "rsauth" && !KEY_FETCHERS.includes(from) && !FETCH_USERS.includes(from)
     ).map((from) => ({
       name: "fetch-only-for-providers",
       severity: "error",
