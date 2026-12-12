@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-contracts"
-description = "RsAuth HTTP contracts: request and response DTOs with OpenAPI schemas and optional TypeScript bindings."
+description = "RSAuth HTTP contracts: request and response DTOs with OpenAPI schemas and optional TypeScript bindings."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

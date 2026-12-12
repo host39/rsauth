@@ -6,11 +6,11 @@ Accepted. Follow-ups 1, 3, 4, 7, and 8 are done (see [Follow-Ups](#follow-ups));
 
 ## Context
 
-RsAuth stores secrets for applications for years: password records, authenticator secrets, recovery codes, and the wraps of end-to-end encrypted vaults. It must run fast on servers, in browsers through WebAssembly, and on phones without AES instructions, and it must survive the move to post-quantum cryptography without a breaking change to stored data.
+RSAuth stores secrets for applications for years: password records, authenticator secrets, recovery codes, and the wraps of end-to-end encrypted vaults. It must run fast on servers, in browsers through WebAssembly, and on phones without AES instructions, and it must survive the move to post-quantum cryptography without a breaking change to stored data.
 
 [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), "Transition to Post-Quantum Cryptography Standards", is final (October 2026). Its tables deprecate the quantum-vulnerable public-key algorithms after 2030 and disallow them after 2035: RSA, ECDSA (112-bit classical strength and up), EdDSA, and finite-field and elliptic-curve Diffie-Hellman and MQV (Sections 4.1.1 and 4.1.2, Tables 2 and 4). It expects no transition away from the approved symmetric algorithms and hash functions with enough strength (Sections 2.1.3 and 4.1.3), but SHA-1 is deprecated and disallowed in validated modules after 2030 (Table 8). It allows hybrid key establishment through the composite technique of SP 800-56C with SP 800-227's combiners, and composite signatures that verify every component, as temporary measures (Section 3.2). The replacements it names are ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205), a FALCON-based signature standard in development, and HQC as a second KEM.
 
-The state of the libraries and drafts RsAuth would use, as of this decision:
+The state of the libraries and drafts RSAuth would use, as of this decision:
 
 - **TLS.** rustls on its aws-lc-rs provider offers the hybrid group `X25519MLKEM768` and lists it first with `prefer-post-quantum` ([ADR-010](./010-post-quantum-tls.md)); rustls 0.23.44 and later also verify ML-DSA certificates by default, though the Web PKI issues none yet. aws-lc-rs has ML-DSA under its `pqdsa` API and carries a FIPS 140-3 validated module with ML-KEM.
 - **Hybrid KEM.** [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) (X25519 plus ML-KEM-768) is a CFRG draft, at revision 11 in September 2026.
@@ -105,7 +105,7 @@ Gaps found by the inventory, to fix in their own changes (none is fixed by this 
 ### Positive
 
 - One written baseline that reviews and new features can check against, with every primitive, its size, and its place listed from the code.
-- Almost all of RsAuth is symmetric and already quantum-safe; the remaining public-key uses each have a named path, and the one harvestable classical secret (OPAQUE transcripts) is covered by hybrid TLS until a hybrid aPAKE exists.
+- Almost all of RSAuth is symmetric and already quantum-safe; the remaining public-key uses each have a named path, and the one harvestable classical secret (OPAQUE transcripts) is covered by hybrid TLS until a hybrid aPAKE exists.
 - Agility gaps are known before `1.0.0`, while formats may still change without a compatibility path, so a second algorithm after `1.0.0` can ship as an expand-only change.
 
 ### Negative

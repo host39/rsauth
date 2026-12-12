@@ -1,4 +1,4 @@
-# ADR-004: Functions First, Axum Opt-In, and the Name RsAuth
+# ADR-004: Functions First, Axum Opt-In, and the Name RSAuth
 
 ## Status
 
@@ -25,9 +25,11 @@ The repository was also renamed to `rsauth`, dropping the `lib-` prefix and shor
 - `AuthError` gives its HTTP status code as a plain number (`status`) and a message safe to show clients (`public_message`). The core still depends on no HTTP crate; the numbers are part of the library's contract, so every adapter answers the same way.
 - The facade's default features are `postgres` only. The Microsoft sign-in verifier ([ADR-003](./003-sign-in-methods.md)), which brings an HTTPS client, is the opt-in `microsoft` feature like the axum adapter. The axum adapter (routes, guard layer, extractors, `HttpError`) stays in the library as the opt-in `axum` feature, so axum applications share one tested implementation of the routes and of the HTTP contract that `@rsauth/contracts` describes.
 
-### The Name RsAuth
+### The Name RSAuth
 
 Everything that carried the old name follows the repository: the crates (`rsauth`, `rsauth-core`, and so on), the facade type (`RsAuth`), the npm package (`@rsauth/contracts`), log and error keys (`rsauth.*`), and OpenAPI schema names, tags, and operation ids. It happens before a second application adopts the library, while the cost is one application's upgrade.
+
+In prose, package descriptions, and the brand kit the name is written RSAuth. Identifiers keep their language's casing: the facade type stays `RsAuth` (Rust `UpperCamelCase`), and crate, package, and key names stay lowercase `rsauth`.
 
 Kept on purpose:
 
@@ -68,5 +70,5 @@ Kept on purpose:
 ## References
 
 - [ADR-001: Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
-- [RsAuth design spec](../design/rsauth.md)
+- [RSAuth design spec](../design/rsauth.md)
 - [Integration guide](../integration.md)

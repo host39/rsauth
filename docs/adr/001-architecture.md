@@ -6,7 +6,7 @@ Accepted. [ADR-004](./004-functions-first.md) makes `axum` opt-in, moves the sta
 
 ## Context
 
-RsAuth is the shared authentication and authorization library for the owner's Rust applications (axum, sqlx, Postgres). Each application adds it as a Cargo git dependency, so a security fix or a new sign-in method lands once and reaches every application through an upgrade.
+RSAuth is the shared authentication and authorization library for the owner's Rust applications (axum, sqlx, Postgres). Each application adds it as a Cargo git dependency, so a security fix or a new sign-in method lands once and reaches every application through an upgrade.
 
 That shapes the architecture in four ways:
 
@@ -82,7 +82,7 @@ Cargo already limits each crate to what its `Cargo.toml` lists; `make boundaries
 | Alternative | Why rejected |
 | --- | --- |
 | One crate with feature flags | Cannot enforce that the domain stays free of axum and sqlx, and every consumer compiles the whole thing to use part of it |
-| A standalone auth service (separate process with JWTs) | Another deployment, a network hop on every request, and key management for each application; RsAuth can add a JWT issuer later for services that need one |
+| A standalone auth service (separate process with JWTs) | Another deployment, a network hop on every request, and key management for each application; RSAuth can add a JWT issuer later for services that need one |
 | JWT access tokens instead of opaque sessions | Revocation needs a deny list or short lifetimes plus refresh tokens, and signing keys must be managed; opaque hashed tokens are simpler for first-party apps |
 | Tables in `public` with a name prefix | Collides more easily with application tables and mixes ownership; a schema makes the boundary explicit |
 | Sharing the application's `_sqlx_migrations` | The library's and application's migration versions would interleave in one history and could collide; upgrades would be harder to reason about |
@@ -91,6 +91,6 @@ Cargo already limits each crate to what its `Cargo.toml` lists; `make boundaries
 
 ## References
 
-- [RsAuth design spec](../design/rsauth.md)
+- [RSAuth design spec](../design/rsauth.md)
 - RustInit template ADR-001, Domain-Driven Design and Clean Architecture (`host39/template-rust-init`, `docs/adr/001-domain-driven-design.md`)
 - [sqlx `Migrator`](https://docs.rs/sqlx/0.9.1/sqlx/migrate/struct.Migrator.html)

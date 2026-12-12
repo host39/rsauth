@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-smtp"
-description = "RsAuth SMTP mailer: the core Mailer port over SMTP with lettre, rustls on aws-lc-rs, and a development log mode."
+description = "RSAuth SMTP mailer: the core Mailer port over SMTP with lettre, rustls on aws-lc-rs, and a development log mode."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

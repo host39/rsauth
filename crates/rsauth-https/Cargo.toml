@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-https"
-description = "RsAuth HTTPS fetch shared by the identity provider adapters: hyper and rustls on aws-lc-rs with hybrid post-quantum key exchange."
+description = "RSAuth HTTPS fetch shared by the identity provider adapters: hyper and rustls on aws-lc-rs with hybrid post-quantum key exchange."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-crypto"
-description = "RsAuth crypto adapters: session token issuer, HMAC-SHA256 keyed hasher, and the two-factor cipher."
+description = "RSAuth crypto adapters: session token issuer, HMAC-SHA256 keyed hasher, and the two-factor cipher."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

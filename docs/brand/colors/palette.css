@@ -1,0 +1,27 @@
+/* RSAuth brand kit v1 (December 2026). Builds on the Host39 palette (host39/.github brandkit/colors).
+   Every text token is 4.5:1 or more (WCAG AA) on canvas and surface in its theme; see README. */
+:root {
+  color-scheme: light dark;
+  --ra-canvas: light-dark(#F7F5F0, #1B242B); /* Page background: Host39 Paper / deep Ink */
+  --ra-surface: light-dark(#FFFFFF, #23303A); /* Cards and dialogs: white / Host39 Ink */
+  --ra-line: light-dark(#DCE3E8, #34424D); /* Dividers and borders: Host39 Mist */
+  --ra-fg: light-dark(#23303A, #ECE9E2); /* Body text */
+  --ra-muted: light-dark(#5E6B75, #A7B2BA); /* Secondary text */
+  --ra-accent: light-dark(#A94F33, #E8957F); /* Keyhole Ember: links, primary buttons, focus */
+  --ra-accent-hover: light-dark(#8F4229, #F0AD9A); /* Hover and pressed */
+  --ra-on-accent: light-dark(#FFFFFF, #1B242B); /* Text on an accent fill */
+  --ra-success: light-dark(#3F6E56, #8CC4A6); /* Signed in, verified: deeper and lighter Host39 Sage */
+  --ra-danger: light-dark(#B3261E, #F2948C); /* Locked out, failed sign-in */
+
+  /* Brand core: logo and artwork only. Ember is for shapes, never small text on Paper. */
+  --ra-brand-ink: #23303A;
+  --ra-brand-paper: #F7F5F0;
+  --ra-brand-ember: #E07A5F;
+  --ra-brand-ember-deep: #A94F33;
+
+  --ra-font-heading: "Outfit", "Inter", system-ui, sans-serif;
+  --ra-font-body: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --ra-font-code: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"]  { color-scheme: dark; }

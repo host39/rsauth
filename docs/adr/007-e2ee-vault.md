@@ -6,11 +6,11 @@ Accepted
 
 ## Context
 
-Applications on RsAuth want optional end-to-end encryption (E2EE): their clients encrypt records before upload, and the server stores ciphertext it cannot read (issues #8 and #9). Each application building its own key management means each one gets the hard parts (key wrapping, recovery, rollback, two devices racing) separately and slightly wrong. The shape follows GoAuth's E2EE design (a client-made data key, one key-encryption key per slot, opaque wraps on the server), adapted to RsAuth:
+Applications on RSAuth want optional end-to-end encryption (E2EE): their clients encrypt records before upload, and the server stores ciphertext it cannot read (issues #8 and #9). Each application building its own key management means each one gets the hard parts (key wrapping, recovery, rollback, two devices racing) separately and slightly wrong. The shape follows GoAuth's E2EE design (a client-made data key, one key-encryption key per slot, opaque wraps on the server), adapted to RSAuth:
 
 - **The server sees sign-in passwords.** Classic password sign-in sends the password to the server, and SSO accounts have none, so the sign-in password cannot protect data the server must not read. A slot unlocked by the sign-in password waited for OPAQUE (issue #12); [ADR-016](./016-vault-password-slots.md) adds it as the `password` kind, keyed by OPAQUE's export key, which the server never sees.
 - **Functions first, isolated capabilities.** Like a sign-in method ([ADR-003](./003-sign-in-methods.md)), the vault is chosen at startup, and while it is off no service, route, or table access exists.
-- **Generic.** RsAuth knows nothing about the application's records. It stores keys; the application stores its encrypted records in its own tables and asks RsAuth whether encryption is on and which key is current.
+- **Generic.** RSAuth knows nothing about the application's records. It stores keys; the application stores its encrypted records in its own tables and asks RSAuth whether encryption is on and which key is current.
 - **Hostile server.** The vault must stay safe against a reader of the database, and must let a client that holds the key detect a server that changes or drops its slots, and, with its own memory of the epoch, one that rolls them back.
 - **A stolen session token** must not be enough to turn encryption off or remove a user's way back in.
 
@@ -82,7 +82,7 @@ The npm package `@rsauth/vault` is `rsauth-vault` compiled to WebAssembly (crate
 ## Consequences
 
 - **Trust on first use.** A client that has never held the DEK cannot tell a genuine vault from one the server made up, or tell "no vault" from the truth. Applications should show each account's encryption state, and a client that knows a key must refuse a header that turns encryption off or changes the key without a valid seal.
-- **Microsoft sign-in callers cannot create a vault**, as RsAuth does not know when they signed in; they can still unlock and change one that exists.
+- **Microsoft sign-in callers cannot create a vault**, as RSAuth does not know when they signed in; they can still unlock and change one that exists.
 - **The proof is a long-lived bearer value.** Anyone who records it (the server itself, a TLS-terminating proxy) can make changes until the next rotation, though still not read data. Rotation replaces it.
 - **Rollback of records, deletion, and metadata** stay outside the vault's protection; they belong to the application's format.
 - **Data loss is final.** Losing every slot secret makes the data unreadable for everyone; clients should urge at least two slots of different kinds.

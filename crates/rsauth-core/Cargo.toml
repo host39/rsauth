@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-core"
-description = "RsAuth domain layer: value objects, entities, ports, services, and AuthError."
+description = "RSAuth domain layer: value objects, entities, ports, services, and AuthError."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

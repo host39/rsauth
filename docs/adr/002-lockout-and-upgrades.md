@@ -2,11 +2,11 @@
 
 ## Status
 
-Accepted for brute-force protection. The upgrade policy is **deferred until after the first release past 1.0.0**: until then RsAuth keeps no backward compatibility (no expand then contract, deprecation periods, rollbacks across releases, or upgrade testing), the migrations were squashed into one baseline, and the upgrade harness, its CI job, and `allow_newer_schema` were removed ([#31](https://github.com/host39/rsauth/issues/31)). The reasoning below stays as the plan for after 1.0.
+Accepted for brute-force protection. The upgrade policy is **deferred until after the first release past 1.0.0**: until then RSAuth keeps no backward compatibility (no expand then contract, deprecation periods, rollbacks across releases, or upgrade testing), the migrations were squashed into one baseline, and the upgrade harness, its CI job, and `allow_newer_schema` were removed ([#31](https://github.com/host39/rsauth/issues/31)). The reasoning below stays as the plan for after 1.0.
 
 ## Context
 
-Two properties of RsAuth outweigh most others: it must stop password guessing, and applications must be able to upgrade it without fear. Both are decided once in the library and inherited by every application, so they are recorded together here.
+Two properties of RSAuth outweigh most others: it must stop password guessing, and applications must be able to upgrade it without fear. Both are decided once in the library and inherited by every application, so they are recorded together here.
 
 **Brute-force protection.** Username and password is the only sign-in method in v0.1, so online guessing is the main threat. The forces:
 
@@ -90,7 +90,7 @@ Three layers, all on by default and configurable:
 ## References
 
 - [ADR-001: Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
-- [RsAuth design spec](../design/rsauth.md): "Brute-Force Protection" and "Upgrades and Compatibility"
+- [RSAuth design spec](../design/rsauth.md): "Brute-Force Protection" and "Upgrades and Compatibility"
 - [Changelog](../../CHANGELOG.md): "Upgrade Notes"
 - [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
 - [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)

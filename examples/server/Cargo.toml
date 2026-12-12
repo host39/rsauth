@@ -1,6 +1,6 @@
 [package]
 name = "example-server"
-description = "Minimal axum application that uses RsAuth through the facade crate."
+description = "Minimal axum application that uses RSAuth through the facade crate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

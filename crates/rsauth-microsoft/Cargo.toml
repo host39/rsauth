@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-microsoft"
-description = "RsAuth Microsoft sign-in adapter: Microsoft Entra ID access token verification with the tenant's signing keys."
+description = "RSAuth Microsoft sign-in adapter: Microsoft Entra ID access token verification with the tenant's signing keys."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

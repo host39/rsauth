@@ -1,6 +1,6 @@
 # Integration Guide
 
-How a sqlx + Postgres application adopts RsAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, email sign-in, the key vault, two-factor authentication, and OPAQUE password authentication. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
+How a sqlx + Postgres application adopts RSAuth, step by step: the Rust dependency, the migrate step, the database contract, configuration, calling the services, the optional axum adapter, error mapping, tests, the web client, Microsoft sign-in, OpenID Connect sign-in, email sign-in, the key vault, two-factor authentication, and OPAQUE password authentication. The design behind each step is in [design/rsauth.md](./design/rsauth.md).
 
 The library is functions first. Every operation is a method on its services, and the request helpers (`bearer`, `client_ip`, `AuthError::status`, `AuthError::public_message`) work on plain strings, so an application on any HTTP framework, gRPC, or no server at all uses it the same way (step 5). Axum applications can also turn on the `axum` feature for ready routes, a guard layer, and extractors (step 6).
 
@@ -603,7 +603,7 @@ The token is a bearer credential: whoever holds it acts as the user until it exp
 
 ## 11. Microsoft Sign-In
 
-With `microsoft` in `AUTH_METHODS`, the web app signs people in with Microsoft Entra ID (for example with MSAL) and sends the Microsoft access token for the API as `Authorization: Bearer` on every request. The guard checks the token each time; there is no sign-in route and no RsAuth session for these callers. Password sign-in can stay on beside it or be turned off (`AUTH_METHODS=microsoft`), in which case none of its routes exist and session tokens are refused without a lookup.
+With `microsoft` in `AUTH_METHODS`, the web app signs people in with Microsoft Entra ID (for example with MSAL) and sends the Microsoft access token for the API as `Authorization: Bearer` on every request. The guard checks the token each time; there is no sign-in route and no RSAuth session for these callers. Password sign-in can stay on beside it or be turned off (`AUTH_METHODS=microsoft`), in which case none of its routes exist and session tokens are refused without a lookup.
 
 ### Register the Application in Entra ID
 
@@ -612,7 +612,7 @@ One single-tenant app registration serves both the web app and the API:
 1. **App registrations, New registration**: accounts in this organizational directory only. Note the Application (client) id and the Directory (tenant) id.
 2. **Authentication**: add a **Single-page application** redirect URI for each web origin. Leave implicit grant (access and ID tokens) off; MSAL uses the authorization code flow with PKCE.
 3. **Expose an API**: Application ID URI `api://<client-id>`, and a scope `access_as_user` (or another name, then set `AUTH_MICROSOFT_SCOPE`).
-4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RsAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
+4. **Manifest**: set `accessTokenAcceptedVersion` (or `api.requestedAccessTokenVersion`) to `2`. RSAuth accepts only v2.0 tokens (`iss` `https://login.microsoftonline.com/<tenant-id>/v2.0`); a v1.0 token is refused.
 5. **Token configuration** (optional): add the `email` optional claim if `preferred_username` does not hold an address in your tenant. The username of a new account comes from the email's local part, the display name from `name`.
 6. To limit who may sign in, turn on **Assignment required** on the enterprise application and assign users or groups. Everyone else gets no token for the API.
 7. Set the scope's **Who can consent** to admins only, so other apps cannot get tokens for the API on a user's consent alone, and list the apps you expect in `AUTH_MICROSOFT_CLIENTS`.
@@ -731,7 +731,7 @@ Against a real database, pass a verifier of your own to `RsAuth::builder().pool(
 
 ## 12. OpenID Connect Sign-In
 
-With `oidc` in `AUTH_METHODS`, people sign in at a standard OpenID Connect provider (Authelia, Keycloak, authentik, and others), configured by its issuer URL. The web app runs the authorization code flow with PKCE against the provider itself, then exchanges the ID token it gets for an RsAuth session at `POST /auth/oidc/session`. From then on it sends the session token as `Authorization: Bearer`, exactly like a password session: the sessions can be listed, revoked, and signed out, and the provider's tokens never reach the API again. The reasons are in [ADR-005](./adr/005-openid-connect.md).
+With `oidc` in `AUTH_METHODS`, people sign in at a standard OpenID Connect provider (Authelia, Keycloak, authentik, and others), configured by its issuer URL. The web app runs the authorization code flow with PKCE against the provider itself, then exchanges the ID token it gets for an RSAuth session at `POST /auth/oidc/session`. From then on it sends the session token as `Authorization: Bearer`, exactly like a password session: the sessions can be listed, revoked, and signed out, and the provider's tokens never reach the API again. The reasons are in [ADR-005](./adr/005-openid-connect.md).
 
 ### Register the Client at the Provider
 
@@ -794,7 +794,7 @@ AUTH_OIDC_ISSUER_ALIASES=accounts.google.com
 AUTH_OIDC_HOSTED_DOMAINS=example.com
 ```
 
-Google publishes its keys on another origin than the issuer, hence `AUTH_OIDC_KEYS_URL`, and its ID tokens state the issuer with or without `https://`, hence the alias. `AUTH_OIDC_HOSTED_DOMAINS` checks the `hd` claim, which Google sets for Workspace and Cloud Identity accounts only; consumer accounts have no `hd` and are refused while it is set. The `hd` request parameter of Google's authorization URL only preselects an account and is no check: the server's `hd` check is. Google requires a client secret at its token endpoint even with PKCE for "Web application" clients, so a web app without a back end of its own may need a library or a small token proxy for the code exchange; RsAuth needs only the resulting ID token and nonce.
+Google publishes its keys on another origin than the issuer, hence `AUTH_OIDC_KEYS_URL`, and its ID tokens state the issuer with or without `https://`, hence the alias. `AUTH_OIDC_HOSTED_DOMAINS` checks the `hd` claim, which Google sets for Workspace and Cloud Identity accounts only; consumer accounts have no `hd` and are refused while it is set. The `hd` request parameter of Google's authorization URL only preselects an account and is no check: the server's `hd` check is. Google requires a client secret at its token endpoint even with PKCE for "Web application" clients, so a web app without a back end of its own may need a library or a small token proxy for the code exchange; RSAuth needs only the resulting ID token and nonce.
 
 ### Sign In From the Web App
 
@@ -877,7 +877,7 @@ The first sign-in of someone without an account creates one (role `user`), linke
 
 While no active administrator exists, the operator signs in with OpenID Connect and calls `POST /auth/oidc/setup` (`authRoutes.oidcSetup`) with the session token and `{ "setupToken": "..." }`: their account becomes an approved administrator.
 
-Changing `AUTH_OIDC_ISSUER` changes every account link: people get new accounts on their next sign-in. Revoking someone at the provider does not end their RsAuth sessions; disable the account in RsAuth as well.
+Changing `AUTH_OIDC_ISSUER` changes every account link: people get new accounts on their next sign-in. Revoking someone at the provider does not end their RSAuth sessions; disable the account in RSAuth as well.
 
 ### Test Without a Provider
 
@@ -901,13 +901,13 @@ Against a real database, pass a verifier of your own to `RsAuth::builder().pool(
 
 ## 13. Email Sign-In
 
-With `email` in `AUTH_METHODS`, people sign in without a password: they enter their email address, and RsAuth mails them one challenge that they redeem in either of two ways, by typing the **code** (`ABCD-EFGH`, on any device) or by opening the **link** (one click, on the device that opens it). Either one ends in a normal RsAuth session, the same as a password sign-in. RsAuth never sends mail itself: the application implements the `Mailer` port with whatever it already uses. The reasons are in [ADR-006](./adr/006-email-sign-in.md).
+With `email` in `AUTH_METHODS`, people sign in without a password: they enter their email address, and RSAuth mails them one challenge that they redeem in either of two ways, by typing the **code** (`ABCD-EFGH`, on any device) or by opening the **link** (one click, on the device that opens it). Either one ends in a normal RSAuth session, the same as a password sign-in. RSAuth never sends mail itself: the application implements the `Mailer` port with whatever it already uses. The reasons are in [ADR-006](./adr/006-email-sign-in.md).
 
 ### Implement the Mailer
 
 `Mailer` has one method. `Mail` carries the recipient (`to()`), `subject()`, plain `text()`, and `html()` ready to send, and the `code()` and `link()` on their own for applications that render their own template (`link()` is `None` for an address change, whose mail holds a code only). `purpose()` tells the kinds apart: `SignIn`, `Change`, and `Changed`, the notice to an account's previous address after its address changed, which has no code (`code()` is empty) and no link. A failure is logged as `rsauth.email.delivery-failed`; the person sees the same answer either way and can ask again.
 
-With SMTP through [`lettre`](https://crates.io/crates/lettre), in the application's own crate (RsAuth does not depend on it; check the `lettre` documentation of your version for the exact builder calls):
+With SMTP through [`lettre`](https://crates.io/crates/lettre), in the application's own crate (RSAuth does not depend on it; check the `lettre` documentation of your version for the exact builder calls):
 
 ```rust,ignore
 use async_trait::async_trait;
@@ -996,7 +996,7 @@ The mails name the product from `AUTH_PRODUCT_NAME`. The mailer installs no rust
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RsAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
+| `AUTH_EMAIL_LINK_URL` | required | The application's page that the link opens; RSAuth appends `#token=<token>` as a fragment, so the token stays out of server and proxy logs (`https`; `http` only to `localhost`, `127.0.0.1`, or `[::1]`; no fragment) |
 | `AUTH_EMAIL_SECRET` | required | Server secret that keys the HMAC-SHA256 hashes codes and link tokens are stored as, so a copy of the database alone does not reveal codes. At least 32 bytes of random text (`openssl rand -base64 32`), the same on every instance, kept in the secret store with the database password, never in the database. Weak values (short, few distinct characters, whitespace, placeholder words such as `changeme` or `secret`) fail at startup |
 | `AUTH_EMAIL_SECRET_PREVIOUS` | empty | The secret before a rotation: challenges issued under it still verify, new ones use `AUTH_EMAIL_SECRET`. To rotate, move the old value here and set a new `AUTH_EMAIL_SECRET` on every instance; remove this one after `AUTH_EMAIL_TTL_MINUTES` |
 | `AUTH_PRODUCT_NAME` | empty | Named in the subject and text of the mails ("Your sign-in code for My App"); without it the mails name no product |
@@ -1037,7 +1037,7 @@ Every failed redemption answers `401 INVALID_CODE` ("The code or link is invalid
 
 ### Host the Link Page
 
-RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app. Mail security scanners open links before people do, so the page must not redeem the token on load:
+RSAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app. Mail security scanners open links before people do, so the page must not redeem the token on load:
 
 - Show a button ("Continue signing in"), and POST `{ token }` to `/auth/email/verify` only when it is pressed. Never on load, not even from script.
 - Send `Referrer-Policy: no-referrer` with the page, and remove the token from the address bar right away (`history.replaceState(null, "", location.pathname)`).
@@ -1047,7 +1047,7 @@ RsAuth serves no HTML, so `AUTH_EMAIL_LINK_URL` points at a page of the web app.
 
 Password, Microsoft, and OpenID Connect accounts have no email until the person confirms one. Signed in, they call `POST /auth/email/change` with `{ email }` (`202`, a mail with a code only) and then `POST /auth/email/confirm` with `{ code }`, which answers the updated user.
 
-Because a confirmed address can then sign in, `change` needs a recent sign-in: the session must have been created within `AUTH_RECENT_SIGNIN_MINUTES` (10 by default). Otherwise it answers `401 REAUTH_REQUIRED` ("Sign in again to continue."); the web app asks the person to sign in again (the old session keeps working for everything else) and retries with the new session. Callers without a session (Microsoft sign-in checks a token on every request, so RsAuth does not know when the person signed in) always get `REAUTH_REQUIRED` here; pending accounts get `403 ACCOUNT_PENDING`. `change` also works while `AUTH_EMAIL_NEW_ACCOUNTS=off`, since it confirms an address for an existing account, but it cannot be used to mail arbitrary addresses at volume: the per-IP start limit, the per-mailbox limit, and a per-account limit (`AUTH_EMAIL_PER_HOUR` changes an hour) all apply. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
+Because a confirmed address can then sign in, `change` needs a recent sign-in: the session must have been created within `AUTH_RECENT_SIGNIN_MINUTES` (10 by default). Otherwise it answers `401 REAUTH_REQUIRED` ("Sign in again to continue."); the web app asks the person to sign in again (the old session keeps working for everything else) and retries with the new session. Callers without a session (Microsoft sign-in checks a token on every request, so RSAuth does not know when the person signed in) always get `REAUTH_REQUIRED` here; pending accounts get `403 ACCOUNT_PENDING`. `change` also works while `AUTH_EMAIL_NEW_ACCOUNTS=off`, since it confirms an address for an existing account, but it cannot be used to mail arbitrary addresses at volume: the per-IP start limit, the per-mailbox limit, and a per-account limit (`AUTH_EMAIL_PER_HOUR` changes an hour) all apply. From then on they can also sign in by email; an account is only ever found by an address it confirmed. An address that another account confirmed fails at `confirm` with `409 EMAIL_TAKEN`. When the account had a verified address before, that address gets a notice of the change (the new address masked), so a change made from a stolen session does not go unnoticed. Without axum: `email.change(&principal, address, &client)` and `email.confirm(&principal, code, &client)`.
 
 ### First Administrator
 
@@ -1096,7 +1096,7 @@ With the `testing` feature, `Fakes::new().mailer` is a `FakeMailer`: `fakes.port
 
 ## 14. Encrypting Application Data
 
-With `AUTH_VAULT=true`, RsAuth stores a per-account key vault so the application's clients can encrypt records before upload and the server keeps only ciphertext it cannot read. RsAuth stores keys, never records: the application keeps its encrypted records in its own tables (here `widgets`, referencing `auth.users (id)`) and asks RsAuth which key is current. The design, byte formats, and limits are in [ADR-007](./adr/007-e2ee-vault.md).
+With `AUTH_VAULT=true`, RSAuth stores a per-account key vault so the application's clients can encrypt records before upload and the server keeps only ciphertext it cannot read. RSAuth stores keys, never records: the application keeps its encrypted records in its own tables (here `widgets`, referencing `auth.users (id)`) and asks RSAuth which key is current. The design, byte formats, and limits are in [ADR-007](./adr/007-e2ee-vault.md).
 
 ### Turn It On
 
@@ -1111,7 +1111,7 @@ rsauth = { workspace = true, default-features = false, features = ["vault"] }
 getrandom = "0.4.3" # or any source of secure randomness
 ```
 
-Creating a vault needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED` otherwise; Microsoft callers, whose sign-in time RsAuth does not know, cannot create one). Every later write needs the proof of key possession, so a stolen session token cannot remove slots, add its own, rotate, or turn encryption off. A slot unlocked by the sign-in password is not offered: people pick an encryption passphrase (at least 12 characters), a recovery key, or a security key.
+Creating a vault needs a sign-in within `AUTH_RECENT_SIGNIN_MINUTES` (`401 REAUTH_REQUIRED` otherwise; Microsoft callers, whose sign-in time RSAuth does not know, cannot create one). Every later write needs the proof of key possession, so a stolen session token cannot remove slots, add its own, rotate, or turn encryption off. A slot unlocked by the sign-in password is not offered: people pick an encryption passphrase (at least 12 characters), a recovery key, or a security key.
 
 ### Create a Vault
 
@@ -1144,7 +1144,7 @@ let body = serde_json::to_string(&request)?;
 let exported = keys.export(); // Keys::import(&text) reads it back
 ```
 
-A passphrase slot uses Argon2id with the library's defaults (64 MiB, 10 passes, one lane, about a second in a laptop browser) and a fresh salt. Encourage at least two slots of different kinds: losing every secret makes the data unreadable for everyone, and RsAuth cannot recover it. Security keys add a slot with the credential's WebAuthn PRF output, bound to the credential's relying party id: `keys.security_key(&mut random, &id, "Blue key", &prf::Target::new(&credential_id, &prf_salt)?, &output, "example.com")`, with `prf_salt` from `rsauth::vault::new_prf_salt` (see "Security Keys and Passkeys" below).
+A passphrase slot uses Argon2id with the library's defaults (64 MiB, 10 passes, one lane, about a second in a laptop browser) and a fresh salt. Encourage at least two slots of different kinds: losing every secret makes the data unreadable for everyone, and RSAuth cannot recover it. Security keys add a slot with the credential's WebAuthn PRF output, bound to the credential's relying party id: `keys.security_key(&mut random, &id, "Blue key", &prf::Target::new(&credential_id, &prf_salt)?, &output, "example.com")`, with `prf_salt` from `rsauth::vault::new_prf_salt` (see "Security Keys and Passkeys" below).
 
 ### Unlock It
 
@@ -1218,7 +1218,7 @@ let plain = keys.open_record("my-app/record/v1", "widgets", &widget_id, &sealed)
 
 The sealed value starts with its algorithm id (one byte, `rsauth::vault::RECORD_ALGORITHM`, XChaCha20-Poly1305), then the 24-byte nonce and the ciphertext: store it whole. Opening refuses another algorithm id (`VaultError::UnknownAlgorithm`), so a later algorithm can run beside this one ([ADR-018](./adr/018-crypto-baseline.md)). `Keys::encrypt` and `Keys::decrypt` take the fields themselves; put everything that names the data in them, at least its kind and id.
 
-On the application's server, ask RsAuth which key is current and refuse everything else while a vault exists:
+On the application's server, ask RSAuth which key is current and refuse everything else while a vault exists:
 
 ```rust
 if let Some(vault) = auth.vault() {
@@ -1525,7 +1525,7 @@ Without it, a server with password sign-in on does not start (`build()` fails wi
 
 ### Browsers
 
-Use [`@serenity-kit/opaque`](https://github.com/serenity-kit/opaque) 1.x with its **defaults**: no custom identifiers, and the default `keyStretching` (`"memory-constrained"`: Argon2id with `t = 3`, `m = 64 MiB`, `p = 4`). These match RsAuth's suite exactly (ristretto255, 3DH, SHA-512; base64url messages), and a test opens a record the package made. Other key stretching settings or identifiers make records the server cannot open. The server never sees the password, so check it in the client (12 to 256 bytes in UTF-8, `newPasswordSchema` in `@rsauth/contracts`) before registering.
+Use [`@serenity-kit/opaque`](https://github.com/serenity-kit/opaque) 1.x with its **defaults**: no custom identifiers, and the default `keyStretching` (`"memory-constrained"`: Argon2id with `t = 3`, `m = 64 MiB`, `p = 4`). These match RSAuth's suite exactly (ristretto255, 3DH, SHA-512; base64url messages), and a test opens a record the package made. Other key stretching settings or identifiers make records the server cannot open. The server never sees the password, so check it in the client (12 to 256 bytes in UTF-8, `newPasswordSchema` in `@rsauth/contracts`) before registering.
 
 ```ts
 import * as opaque from "@serenity-kit/opaque";

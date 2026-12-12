@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-webauthn"
-description = "RsAuth WebAuthn adapter: registration and assertion checks of security keys and passkeys on ring, without OpenSSL."
+description = "RSAuth WebAuthn adapter: registration and assertion checks of security keys and passkeys on ring, without OpenSSL."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

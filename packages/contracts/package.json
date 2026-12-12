@@ -1,7 +1,7 @@
 {
   "name": "@rsauth/contracts",
   "version": "0.1.0",
-  "description": "RsAuth HTTP contracts: TypeScript types generated from the Rust DTOs, plus Zod schemas.",
+  "description": "RSAuth HTTP contracts: TypeScript types generated from the Rust DTOs, plus Zod schemas.",
   "private": true,
   "license": "MIT",
   "repository": {

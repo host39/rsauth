@@ -1,7 +1,7 @@
 {
   "name": "@rsauth/vault",
   "version": "0.1.0",
-  "description": "RsAuth end-to-end encryption vault, client side (ADR-007): rsauth-vault compiled to WebAssembly with a typed wrapper.",
+  "description": "RSAuth end-to-end encryption vault, client side (ADR-007): rsauth-vault compiled to WebAssembly with a typed wrapper.",
   "private": true,
   "license": "MIT",
   "repository": {

@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-axum"
-description = "RsAuth HTTP adapter for axum: router, guard layer, extractors, and error mapping."
+description = "RSAuth HTTP adapter for axum: router, guard layer, extractors, and error mapping."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

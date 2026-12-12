@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-This directory captures significant technical decisions for RsAuth. Each ADR records **why** a choice was made, not how it is implemented today. The working spec is [docs/design/rsauth.md](../design/rsauth.md).
+This directory captures significant technical decisions for RSAuth. Each ADR records **why** a choice was made, not how it is implemented today. The working spec is [docs/design/rsauth.md](../design/rsauth.md).
 
 To add a new ADR:
 
@@ -13,7 +13,7 @@ To add a new ADR:
 - [001 - Layered Crates and Storage in the `auth` Schema](./001-architecture.md)
 - [002 - Brute-Force Protection and Upgrade Policy](./002-lockout-and-upgrades.md)
 - [003 - Sign-In Methods Chosen at Startup, and Microsoft Sign-In](./003-sign-in-methods.md)
-- [004 - Functions First, Axum Opt-In, and the Name RsAuth](./004-functions-first.md)
+- [004 - Functions First, Axum Opt-In, and the Name RSAuth](./004-functions-first.md)
 - [005 - OpenID Connect Sign-In by Issuer URL](./005-openid-connect.md)
 - [006 - Passwordless Email Sign-In with a Code and a Link](./006-email-sign-in.md)
 - [007 - End-to-End Encryption Key Vault](./007-e2ee-vault.md)

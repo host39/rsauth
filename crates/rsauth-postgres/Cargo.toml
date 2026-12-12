@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-postgres"
-description = "RsAuth Postgres adapters: sqlx repositories and embedded migrations in schema auth."
+description = "RSAuth Postgres adapters: sqlx repositories and embedded migrations in schema auth."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-vault"
-description = "RsAuth end-to-end encryption vault, client side (ADR-007): data key, slot keys, wraps, seal, proof, recovery keys, and record encryption. Pure Rust on RustCrypto, randomness passed in, no IO; builds for WebAssembly."
+description = "RSAuth end-to-end encryption vault, client side (ADR-007): data key, slot keys, wraps, seal, proof, recovery keys, and record encryption. Pure Rust on RustCrypto, randomness passed in, no IO; builds for WebAssembly."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

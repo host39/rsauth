@@ -6,7 +6,7 @@ Accepted (part 1: authenticator app codes, recovery codes, the second sign-in st
 
 ## Context
 
-A stolen or guessed password, or a mailbox someone else reads, is enough to take over an account today. Applications ask for a second factor (issue #11). The design follows GoAuth's MFA (factors, login states, step-up, lockout, recovery codes that need a primary factor), adapted to RsAuth:
+A stolen or guessed password, or a mailbox someone else reads, is enough to take over an account today. Applications ask for a second factor (issue #11). The design follows GoAuth's MFA (factors, login states, step-up, lockout, recovery codes that need a primary factor), adapted to RSAuth:
 
 - **Functions first** ([ADR-004](./004-functions-first.md)): every step must be reachable without axum, and the login states must be plain Rust values an application on any framework can answer.
 - **Isolation** ([ADR-003](./003-sign-in-methods.md), [ADR-007](./007-e2ee-vault.md)): while the feature is off, nothing of it runs, no table is touched, and every existing answer stays byte-for-byte the same.
@@ -39,7 +39,7 @@ A stolen or guessed password, or a mailbox someone else reads, is enough to take
 
 ### Which Sign-Ins Need It
 
-- MFA applies to the first factors `password` and `email`. Microsoft and OpenID Connect sign-in leave MFA to the identity provider in this part. A later option can either require RsAuth's factor on top of a provider sign-in or accept the provider's `amr` / `acr` claims as `aal2`; both need their own threat model.
+- MFA applies to the first factors `password` and `email`. Microsoft and OpenID Connect sign-in leave MFA to the identity provider in this part. A later option can either require RSAuth's factor on top of a provider sign-in or accept the provider's `amr` / `acr` claims as `aal2`; both need their own threat model.
 - Enrollment, step-up, and every MFA change need a session established with a covered method; a Microsoft or OpenID Connect caller gets `403`.
 
 ### Sign-In States
