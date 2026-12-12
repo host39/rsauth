@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-RsAuth: a reusable authentication and authorization library for Rust applications on sqlx and Postgres. It is functions first: applications add the `rsauth` crate, run its migrations, and call its services and request helpers from any HTTP framework (or none); axum applications can turn on the opt-in `axum` feature to mount its router and guard. Sign-in methods (`password`, `microsoft`, `oidc`, `email`, `passkey`) are chosen at startup with `AUTH_METHODS`; each has its own service, built only while enabled. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior, and [ADR-004](./docs/adr/004-functions-first.md) for why axum is opt-in.
+RSAuth: a reusable authentication and authorization library for Rust applications on sqlx and Postgres. It is functions first: applications add the `rsauth` crate, run its migrations, and call its services and request helpers from any HTTP framework (or none); axum applications can turn on the opt-in `axum` feature to mount its router and guard. Sign-in methods (`password`, `microsoft`, `oidc`, `email`, `passkey`) are chosen at startup with `AUTH_METHODS`; each has its own service, built only while enabled. The design is [docs/design/rsauth.md](./docs/design/rsauth.md); read it before changing behavior, and [ADR-004](./docs/adr/004-functions-first.md) for why axum is opt-in.
 
 ## Commands
 

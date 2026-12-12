@@ -10,7 +10,7 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 
 - **Isolation.** When a server runs only Microsoft sign-in, a flaw in password sign-in (hashing, lockout, sessions) must be impossible to trigger there, and the other way round. Turning a method off must remove it, not hide it behind a flag that every request still passes through.
 - **Choice at startup.** The operator picks the methods with configuration, without rebuilding the application.
-- **How web clients already work.** Single-page applications sign in with MSAL and hold a Microsoft access token for the application's API scope; the API checks that token against the tenant's published signing keys on every request. Applications moving to RsAuth keep that flow.
+- **How web clients already work.** Single-page applications sign in with MSAL and hold a Microsoft access token for the application's API scope; the API checks that token against the tenant's published signing keys on every request. Applications moving to RSAuth keep that flow.
 - **Who may use the application.** The library knows nothing about the application. Some applications let everyone in the tenant in; some want an administrator to approve each new person; some collect more details first. The library has to create an account it can refer to, and leave the decision to the application.
 - **Outbound requests.** v0.1 made no outbound HTTP calls and kept `reqwest` out. Checking Microsoft tokens needs the tenant's signing keys, which Microsoft publishes over HTTPS and rotates.
 
@@ -26,7 +26,7 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 
 ### Microsoft Sign-In
 
-- **Access tokens on every request, no RsAuth session.** The guard checks the Microsoft token each time and builds the `Principal` from the database, as for sessions. Revoking access means disabling the account in RsAuth (effective on the next request) or in Entra ID (effective when the token expires, about an hour).
+- **Access tokens on every request, no RSAuth session.** The guard checks the Microsoft token each time and builds the `Principal` from the database, as for sessions. Revoking access means disabling the account in RSAuth (effective on the next request) or in Entra ID (effective when the token expires, about an hour).
 - **Strict checks.** Only RS256; the key comes from the tenant's key set by `kid`; then `ver` `2.0`, `iss` of the configured tenant, `tid`, `aud` (client id, `api://<client-id>`, or configured extras), `azp` among the allowed client apps when `AUTH_MICROSOFT_CLIENTS` is set, `exp` and `nbf` with a minute of skew, `scp` with the configured scope (so app-only tokens fail), and a GUID `oid`. Claims are parsed only after the signature checks out. Only single-tenant registrations are supported.
 - **Accounts by stable ids.** `auth.identities` links (provider, tenant id, object id) to `auth.users (id)`. Email and name only seed a new account's username and display name; they never select an account.
 - **Pending accounts.** The first token of someone without an account creates one with role `user` and `pending_since` set (or approved at once with `AUTH_MICROSOFT_NEW_ACCOUNTS=active`). The guard answers pending accounts `403 ACCOUNT_PENDING` except on `GET /auth/me` and on application routes behind `guard().admit_pending()`. The application approves with `AuthService::approve`, or an administrator with `POST /admin/users/{id}/approve`.
@@ -40,7 +40,7 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 
 - A deployment with one method contains no reachable code of the other: no routes, no objects, no token parsing. Tests seal the disabled method's ports and fail if any of them is called.
 - Existing MSAL clients work unchanged: they send the same access token they sent before.
-- The application decides what a new person may do, without RsAuth knowing about its registration steps.
+- The application decides what a new person may do, without RSAuth knowing about its registration steps.
 - The library still makes only one kind of outbound request, to one host per deployment, through crates already in the dependency tree.
 
 ### Negative
@@ -57,9 +57,9 @@ Applications need sign-in with Microsoft Entra ID (single sign-on with the organ
 
 ## Alternatives Considered
 
-- **Exchanging the Microsoft token for a RsAuth session.** One verification at sign-in, revocable sessions, and the session list for every method. Rejected for now: clients would change from the MSAL flow they use today, and the session path would run for Microsoft callers too. It can be added later as another route of Microsoft sign-in.
+- **Exchanging the Microsoft token for a RSAuth session.** One verification at sign-in, revocable sessions, and the session list for every method. Rejected for now: clients would change from the MSAL flow they use today, and the session path would run for Microsoft callers too. It can be added later as another route of Microsoft sign-in.
 - **Cargo features per method.** Removes a disabled method's code from the binary. Not chosen: the operator should pick methods without a rebuild. The runtime isolation above already keeps the code unreachable.
-- **A general JWT crate (`jsonwebtoken`).** Newer versions need a choice between aws-lc-rs (a C build) and RustCrypto's `rsa`; the parts RsAuth needs are small, and pinning RS256 by hand leaves no algorithm to confuse.
+- **A general JWT crate (`jsonwebtoken`).** Newer versions need a choice between aws-lc-rs (a C build) and RustCrypto's `rsa`; the parts RSAuth needs are small, and pinning RS256 by hand leaves no algorithm to confuse.
 - **`reqwest` for the key fetch.** Simpler code and built-in proxy support, but a large new dependency tree; hyper and rustls are already there.
 - **Creating approved accounts by default.** Rejected as the default: an application that forgets to restrict who may sign in in Entra ID would let everyone in the tenant in. `active` is one setting away.
 

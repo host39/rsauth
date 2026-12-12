@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-opaque"
-description = "RsAuth OPAQUE adapter (ADR-011): the server side of RFC 9807 OPAQUE-3DH on opaque-ke, and a Rust client of the same cipher suite."
+description = "RSAuth OPAQUE adapter (ADR-011): the server side of RFC 9807 OPAQUE-3DH on opaque-ke, and a Rust client of the same cipher suite."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

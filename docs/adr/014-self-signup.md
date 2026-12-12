@@ -6,7 +6,7 @@ Accepted. Builds on the pending accounts of [ADR-003](./003-sign-in-methods.md) 
 
 ## Context
 
-Applications that use RsAuth want people to ask for an account themselves and an administrator to let them in from an email, the same way for every sign-in method (issue #18). Pending accounts already existed for OpenID Connect, Microsoft, and email sign-in, but password registration was either closed or open, a pending account could not say who it was, nobody was told about it, approval needed the administration API, there was no reject, and the person was never told the outcome.
+Applications that use RSAuth want people to ask for an account themselves and an administrator to let them in from an email, the same way for every sign-in method (issue #18). Pending accounts already existed for OpenID Connect, Microsoft, and email sign-in, but password registration was either closed or open, a pending account could not say who it was, nobody was told about it, approval needed the administration API, there was no reject, and the person was never told the outcome.
 
 ## Decision
 
@@ -17,7 +17,7 @@ Applications that use RsAuth want people to ask for an account themselves and an
 - **Always a signed-in administrator.** Review and decision always need a signed-in active administrator; there is no token-only mode. Access to an administrator's mailbox alone should not let anyone in, and with single sign-on the extra sign-in is usually one click.
 - **Reject deletes.** Rejecting deletes the pending account (and its request). There is no cool-down record: the same person can ask again, and an administrator who wants to stop that disables the account instead of rejecting it. `POST /admin/users/{id}/reject` and `AuthService::reject` refuse accounts that are not pending.
 - **The person is told.** After a decision (link or administration API, while signup is on) the person gets a short mail at the request's address, or the account's verified address. A typed address is shown to the administrator as not verified before they decide.
-- **Authelia.** Authelia keeps its users in a users file or LDAP and, as far as its current documentation shows, has no self-registration. Approval works unchanged for people who already have an Authelia user (`oidc`, pending on first sign-in). For new people the recommended setup is `oidc` plus `email` with `AUTH_EMAIL_NEW_ACCOUNTS=pending`: they sign up with a magic link, ask, and are approved; RsAuth stores no password for them. Creating users in Authelia's backend on approval would put identity-provider write access into RsAuth and is left to a separate issue.
+- **Authelia.** Authelia keeps its users in a users file or LDAP and, as far as its current documentation shows, has no self-registration. Approval works unchanged for people who already have an Authelia user (`oidc`, pending on first sign-in). For new people the recommended setup is `oidc` plus `email` with `AUTH_EMAIL_NEW_ACCOUNTS=pending`: they sign up with a magic link, ask, and are approved; RSAuth stores no password for them. Creating users in Authelia's backend on approval would put identity-provider write access into RSAuth and is left to a separate issue.
 
 ## Consequences
 

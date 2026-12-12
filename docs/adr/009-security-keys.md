@@ -22,7 +22,7 @@ WebAuthn needs CBOR and COSE parsing, attestation formats, and signature checks 
 
 - `rsauth-webauthn` implements the core port `PasskeyVerifier` with checks written for it on `ring` (SHA-256, ECDSA P-256, Ed25519, RSA) and `serde_json`: a strict CBOR reader (definite lengths, no tags or floats, bounded depth and size, unique keys), COSE keys, authenticator data, client data, and the attestation formats `none` and `packed`. No OpenSSL, no IO, no other new crate. It must not depend on database, HTTP, or other adapter crates (`make boundaries`).
 - Algorithms: ES256 (`-7`), EdDSA (`-8`), and RS256 (`-257`, keys of at least 2048 bits), offered in that order.
-- **Attestation is not trusted.** The options ask for `attestation: "none"`. A `packed` statement is checked for consistency (self attestation with the credential's own key, or an `x5c` leaf whose key signs), but the certificate chain is never checked against trust anchors: RsAuth takes no decision on which authenticator models are acceptable. Other formats are refused.
+- **Attestation is not trusted.** The options ask for `attestation: "none"`. A `packed` statement is checked for consistency (self attestation with the credential's own key, or an `x5c` leaf whose key signs), but the certificate chain is never checked against trust anchors: RSAuth takes no decision on which authenticator models are acceptable. Other formats are refused.
 
 ### What Is Checked
 
@@ -86,7 +86,7 @@ The vault's `security_key` slots ([ADR-007](./007-e2ee-vault.md)) wrap the data 
 - **Hand-written checks** mean this crate carries the parsing risk a mature library would share with more users. The parsers are strict and bounded, every check has a refusal test with a software authenticator, and the dependency set stays small. RS256 is tested for parsing only, since `ring` cannot generate RSA keys for a test authenticator; ES256 and EdDSA are tested end to end.
 - **Recorded ceremonies** (`crates/rsauth-webauthn/tests/recorded.rs`, sources in `tests/fixtures/README.md`) guard against a mistake the verifier and the tests' own encoders share. They cover ES256 only: the W3C Level 3 test vectors for `none` and for `packed` self attestation (relying party `example.org`, each a registration and an assertion of the same credential, signature counter 0, backup flags set), and one `packed` attestation with an `x5c` certificate signed by a separate root, made once with Python's `cryptography` (user verification, counter 1, no backup flags). For each, the registration verifies, the registered key verifies the assertion, and another origin, relying party id, or challenge, the registration's client data in an assertion, a changed signature byte, or a changed attestation signature is refused. EdDSA, RS256, authenticators that send a user handle or extensions, and real hardware captures are not among them.
 - **One open ceremony per account and purpose** lets anyone who can start one for the account replace the owner's: whoever knows the password (a new sign-in challenge) can cancel the owner's sign-in ceremony, and any session of the account can cancel another session's step-up or registration ceremony, so the owner's finish answers `INVALID_CODE` and must begin again. It is a denial of service only (no ceremony is taken over, since the binding is checked when it is taken), by someone who already holds the password or a session; keying ceremonies by binding as well would remove it at the cost of one row per open challenge or session. Revoking the sessions and changing the password ends it.
-- **No attestation trust**: an application cannot restrict accounts to certified authenticator models. That would need trust anchors and policy RsAuth does not have.
+- **No attestation trust**: an application cannot restrict accounts to certified authenticator models. That would need trust anchors and policy RSAuth does not have.
 - **User verification is not required** for the second factor, so a stolen unlocked security key plus the password passes. A PIN-protected key raises it to `user_verified=true`, which the logs show.
 - **Counterless authenticators** (synced passkeys answer zero) get no clone detection; this is the WebAuthn behavior for them.
 
@@ -116,7 +116,7 @@ The vault's `security_key` slots ([ADR-007](./007-e2ee-vault.md)) wrap the data 
 | Ceremony state in a signed client cookie or token | Needs a second secret and cannot be made single use without server state anyway |
 | Several open ceremonies per account and purpose | More storage and a flood vector for no gain; a person finishes one ceremony at a time |
 | Requiring user verification for the second factor | Refuses many U2F keys that have no PIN, for little gain over the password as first factor |
-| Checking attestation chains against the FIDO Metadata Service | A policy and an outbound fetch RsAuth does not want to own |
+| Checking attestation chains against the FIDO Metadata Service | A policy and an outbound fetch RSAuth does not want to own |
 
 ## References
 

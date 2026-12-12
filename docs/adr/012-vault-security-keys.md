@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (the RsAuth side of issue #10: storage, the client library, and the browser package). Native authenticator APIs (Windows WebAuthn, CTAP2 over HID, Android Credential Manager, Apple `ASAuthorization`) and a manual test matrix on hardware follow.
+Accepted (the RSAuth side of issue #10: storage, the client library, and the browser package). Native authenticator APIs (Windows WebAuthn, CTAP2 over HID, Android Credential Manager, Apple `ASAuthorization`) and a manual test matrix on hardware follow.
 
 ## Context
 

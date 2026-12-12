@@ -1,6 +1,6 @@
 [package]
 name = "rsauth-oidc"
-description = "RsAuth OpenID Connect sign-in adapter: ID token verification with the provider's discovered signing keys."
+description = "RSAuth OpenID Connect sign-in adapter: ID token verification with the provider's discovered signing keys."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

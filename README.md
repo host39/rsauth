@@ -1,4 +1,4 @@
-# RsAuth
+# RSAuth
 
 Reusable authentication and authorization for Rust applications on sqlx and Postgres. An application adds the `rsauth` crate, runs its migrations, and calls its services from whatever serves its requests: any HTTP framework, or none. Axum applications can also turn on the optional axum adapter for ready routes and a guard layer. Every application becomes a client of this library, so security fixes and new sign-in methods land once.
 
@@ -10,7 +10,7 @@ Reusable authentication and authorization for Rust applications on sqlx and Post
 
 - Sign-in methods chosen at startup (`AUTH_METHODS`: any of `password`, `microsoft`, `oidc`, and `email`). A method that is off has no routes, no service, and no token checks, so its code cannot be reached.
 - Microsoft Entra ID sign-in: the access token a web app gets with MSAL is checked on every request (RS256 with the tenant's published keys, issuer, tenant, audience, scope, lifetime). The first sign-in of a person creates a pending account that the application or an administrator approves.
-- OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the web app runs the code flow with PKCE and exchanges the ID token once for an RsAuth session. Accounts are linked by issuer and subject, pending until approved like Microsoft ones.
+- OpenID Connect sign-in with any standards-compliant provider (Authelia and others), configured by issuer URL: the web app runs the code flow with PKCE and exchanges the ID token once for an RSAuth session. Accounts are linked by issuer and subject, pending until approved like Microsoft ones.
 - Passwordless email sign-in: one mail holds a one-time code and a link, either of which signs in once. The mail goes through a `Mailer`: the application's own, or the built-in SMTP mailer of the opt-in `smtp` feature (`rsauth::smtp`, configured with `AUTH_SMTP_*`; see [ADR-013](./docs/adr/013-smtp-mailer.md)).
 - Password recovery by email (`AUTH_PASSWORD_RECOVERY_URL`, with `password` and `email` enabled): a mailed code or link resets the account to an OPAQUE enrollment through `POST /auth/password/forgot` and `/auth/password/reset`, so the server never sees the new password. See [ADR-013](./docs/adr/013-smtp-mailer.md).
 - An optional end-to-end encryption key vault (`AUTH_VAULT=true`, off by default): clients wrap a data key they made into slots (passphrase, recovery key, security key) and the server stores only opaque wraps; applications encrypt their own records, with the client side in `rsauth::vault` (feature `vault`). See [ADR-007](./docs/adr/007-e2ee-vault.md).
